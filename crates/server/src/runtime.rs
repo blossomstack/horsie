@@ -945,6 +945,12 @@ impl ServerState {
         if !is_maintainer && sess.parent_session_id.is_some() {
             return;
         }
+        // Materialize inline base64 attachments to the session's attachments directory BEFORE
+        // broadcasting CommsFeedItemCreated so SSE subscribers never race JSONL persistence
+        // or pending-message dequeue.
+        if !attachments.is_empty() {
+            crate::routes::comms::persist_inline_session_attachments(&self.store, &sess.id, msg);
+        }
         let space_name = self
             .store
             .get_space(&sess.space_id)
@@ -1051,6 +1057,9 @@ impl ServerState {
                 let icon = (space_id == horsie_core::ROOT_SPACE_ID).then(|| "🤖".to_string());
                 (fallback.clone(), fallback, icon)
             });
+        if !attachments.is_empty() {
+            crate::routes::comms::persist_inline_session_attachments(&self.store, session_id, msg);
+        }
         let record = horsie_extensions::CommsFeedItemRecord {
             id: msg.id.clone(),
             source_kind: "maintainer_to_user".to_string(),

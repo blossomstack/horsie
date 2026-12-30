@@ -5,9 +5,11 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use horsie_core::{
     AgentError, BotMeta, ContentBlock, MESSAGE_ORIGIN_COMPACTION, MESSAGE_ORIGIN_HUMAN, Message,
-    Result, Role, new_id,
+    Result, Role, SessionEntry, new_id,
 };
 
 /// One-time migration marker for backfilling `comms_feed_items` from `inter_space_messages`
@@ -499,6 +501,15 @@ pub struct CommsAttachmentRecord {
     pub is_image: bool,
 }
 
+/// Inline attachment payload resolved from a Comms-eligible session message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineCommsAttachment {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 /// Unified feed item returned by `GET /api/v1/comms/feed` and emitted over SSE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommsFeedItemRecord {
@@ -720,6 +731,9 @@ pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
     for block in &msg.content {
         match block {
             ContentBlock::Image(img) => {
+                if img.id.trim().is_empty() {
+                    continue;
+                }
                 let size_bytes = img
                     .source_path
                     .as_ref()
@@ -736,6 +750,9 @@ pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
                 });
             }
             ContentBlock::File(file) => {
+                if file.id.trim().is_empty() {
+                    continue;
+                }
                 out.push(CommsAttachmentRecord {
                     id: file.id.clone(),
                     filename: file.filename.clone(),
@@ -749,6 +766,42 @@ pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
         }
     }
     out
+}
+
+fn extract_inline_attachment_from_message(
+    msg: &Message,
+    attachment_id: &str,
+) -> Option<InlineCommsAttachment> {
+    for block in &msg.content {
+        match block {
+            ContentBlock::Image(img) if img.id == attachment_id => {
+                if !img.data_base64.trim().is_empty() {
+                    return Some(InlineCommsAttachment {
+                        id: img.id.clone(),
+                        filename: img.filename.clone().unwrap_or_else(|| "image".to_string()),
+                        mime_type: img.media_type.clone(),
+                        data_base64: img.data_base64.clone(),
+                    });
+                }
+            }
+            ContentBlock::File(file) if file.id == attachment_id => {
+                if let Some(b64) = file
+                    .data_base64
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Some(InlineCommsAttachment {
+                        id: file.id.clone(),
+                        filename: file.filename.clone(),
+                        mime_type: file.media_type.clone(),
+                        data_base64: b64.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Builds a [`CommsFeedItemRecord`] from an [`InterSpaceMessageRecord`] using space/bot metadata.
@@ -1383,6 +1436,127 @@ impl SessionStore {
             })?);
         }
         Ok(out)
+    }
+
+    /// Resolves an inline base64 attachment (`ContentBlock::Image` or `ContentBlock::File`)
+    /// referenced by a Comms feed item (`comms_feed_items`) from the owning session's JSONL
+    /// transcript or queued `pending_messages`.
+    ///
+    /// Strictly scoped to attachments that appear on a persisted `comms_feed_items` row so
+    /// non-Comms messages (e.g. subagent or internal synthetic turns) are never exposed.
+    pub fn find_comms_inline_attachment(
+        &self,
+        attachment_id: &str,
+    ) -> Result<Option<InlineCommsAttachment>> {
+        let id = attachment_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+
+        let needle = format!("\"{id}\"");
+        let (session_order, session_msg_ids): (Vec<String>, HashMap<String, BTreeSet<String>>) = {
+            let conn = self.lock_db();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, recipient_session_id, attachments_json
+                     FROM comms_feed_items
+                     WHERE recipient_session_id IS NOT NULL
+                       AND attachments_json != '[]'
+                       AND instr(attachments_json, ?1) > 0
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 20",
+                )
+                .map_err(|e| {
+                    AgentError::Storage(format!(
+                        "failed to prepare comms inline attachment query: {e}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map(params![needle], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| {
+                    AgentError::Storage(format!("failed to query comms inline attachments: {e}"))
+                })?;
+
+            let mut order = Vec::new();
+            let mut by_session: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for row in rows {
+                let (msg_id, session_id, attachments_json) = row.map_err(|e| {
+                    AgentError::Storage(format!("failed to read comms inline attachment row: {e}"))
+                })?;
+                if let Ok(attachments) =
+                    serde_json::from_str::<Vec<CommsAttachmentRecord>>(&attachments_json)
+                {
+                    if attachments.iter().any(|att| att.id == id) {
+                        let entry = by_session.entry(session_id.clone()).or_insert_with(|| {
+                            order.push(session_id);
+                            BTreeSet::new()
+                        });
+                        entry.insert(msg_id);
+                    }
+                }
+            }
+            (order, by_session)
+        };
+
+        for session_id in session_order {
+            let preferred_ids = &session_msg_ids[&session_id];
+            if let Some(meta) = self.get_session(&session_id)? {
+                if meta.jsonl_path.exists() {
+                    let file = File::open(&meta.jsonl_path)?;
+                    let reader = BufReader::new(file);
+                    let mut fallback: Option<InlineCommsAttachment> = None;
+                    for line in reader.lines() {
+                        let line = line?;
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || !trimmed.contains(id) {
+                            continue;
+                        }
+                        if let Ok(SessionEntry::Message { message }) =
+                            serde_json::from_str::<SessionEntry>(trimmed)
+                        {
+                            if let Some(found) = extract_inline_attachment_from_message(&message, id)
+                            {
+                                if preferred_ids.contains(&message.id) {
+                                    return Ok(Some(found));
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some(found);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(found) = fallback {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+
+            // Cover messages queued while the session is mid-turn (before JSONL flush).
+            if let Ok(pending) = self.list_pending_messages(&session_id) {
+                let mut fallback: Option<InlineCommsAttachment> = None;
+                for message in &pending {
+                    if let Some(found) = extract_inline_attachment_from_message(message, id) {
+                        if preferred_ids.contains(&message.id) {
+                            return Ok(Some(found));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(found);
+                        }
+                    }
+                }
+                if let Some(found) = fallback {
+                    return Ok(Some(found));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     /// Returns the distinct, sorted space IDs that have sent or received a message in `thread_id`.
@@ -2092,5 +2266,135 @@ mod tests {
         assert_eq!(persisted_indicator.source_kind, "compaction");
         assert_eq!(persisted_indicator.sender_type, "system");
         assert_eq!(persisted_indicator.sender_name, "System");
+    }
+
+    #[test]
+    fn find_comms_inline_attachment_resolves_jsonl_pending_and_enforces_comms_scope() {
+        let dir = TempDir::new("ti-comms-inline-att");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let space = store
+            .create_space("Photos")
+            .expect("create space");
+        let bot = store
+            .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
+            .expect("ensure bot");
+
+        // 1. Historical JSONL message with inline base64 ImageAttachment (uppercase UUID like iOS).
+        let ios_img_id = "550E8400-E29B-41D4-A716-446655440000";
+        let mut msg = Message::new(
+            Role::User,
+            vec![
+                ContentBlock::Text {
+                    text: "Check this photo".into(),
+                },
+                ContentBlock::Image(horsie_core::ImageAttachment {
+                    id: ios_img_id.into(),
+                    media_type: "image/jpeg".into(),
+                    data_base64: "/9j/4AAQSkZJRg==".into(),
+                    filename: Some("photo.jpg".into()),
+                    source_path: None,
+                }),
+                // Empty ID should be skipped by extract_comms_attachments.
+                ContentBlock::Image(horsie_core::ImageAttachment {
+                    id: "   ".into(),
+                    media_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                    filename: Some("empty-id.png".into()),
+                    source_path: None,
+                }),
+            ],
+        );
+        msg.origin = Some(MESSAGE_ORIGIN_HUMAN.into());
+        let extracted = extract_comms_attachments(&msg);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].id, ios_img_id);
+
+        store
+            .append_message(&bot.session_id, &msg)
+            .expect("append jsonl message");
+        store
+            .backfill_comms_feed_from_history()
+            .expect("backfill comms feed");
+
+        let found = store
+            .find_comms_inline_attachment(ios_img_id)
+            .expect("lookup jsonl inline image")
+            .expect("inline image should be found");
+        assert_eq!(found.id, ios_img_id);
+        assert_eq!(found.filename, "photo.jpg");
+        assert_eq!(found.mime_type, "image/jpeg");
+        assert_eq!(found.data_base64, "/9j/4AAQSkZJRg==");
+
+        // 2. Queued message in pending_messages (before JSONL flush).
+        let pending_img_id = "660E8400-E29B-41D4-A716-446655440001";
+        let mut pending_msg = Message::new(
+            Role::User,
+            vec![ContentBlock::Image(horsie_core::ImageAttachment {
+                id: pending_img_id.into(),
+                media_type: "image/png".into(),
+                data_base64: "iVBORw0KGgo=".into(),
+                filename: Some("queued.png".into()),
+                source_path: None,
+            })],
+        );
+        pending_msg.origin = Some(MESSAGE_ORIGIN_HUMAN.into());
+        store
+            .enqueue_pending_message(&bot.session_id, &pending_msg)
+            .expect("enqueue pending message");
+        store
+            .insert_comms_feed_item(&CommsFeedItemRecord {
+                id: pending_msg.id.clone(),
+                source_kind: "user_to_maintainer".into(),
+                created_at: pending_msg.created_at.to_rfc3339(),
+                sender_type: "user".into(),
+                sender_name: "You".into(),
+                sender_icon: None,
+                sender_space_id: None,
+                sender_space_name: None,
+                recipient_alias: "@Photos".into(),
+                recipient_space_id: Some(space.id.clone()),
+                recipient_space_name: Some("Photos".into()),
+                recipient_session_id: Some(bot.session_id.clone()),
+                recipient_session_title: None,
+                subject: None,
+                body: String::new(),
+                kind: None,
+                thread_id: None,
+                hop_count: None,
+                attachments: extract_comms_attachments(&pending_msg),
+                routed_by: None,
+            })
+            .expect("insert pending comms feed item");
+
+        let found_pending = store
+            .find_comms_inline_attachment(pending_img_id)
+            .expect("lookup pending inline image")
+            .expect("pending inline image should be found");
+        assert_eq!(found_pending.id, pending_img_id);
+        assert_eq!(found_pending.filename, "queued.png");
+        assert_eq!(found_pending.mime_type, "image/png");
+
+        // 3. Inline image in a message NOT mirrored into comms_feed_items must not be served.
+        let private_img_id = "770E8400-E29B-41D4-A716-446655440002";
+        let private_msg = Message::new(
+            Role::User,
+            vec![ContentBlock::Image(horsie_core::ImageAttachment {
+                id: private_img_id.into(),
+                media_type: "image/jpeg".into(),
+                data_base64: "/9j/4AAQSkZJRg==".into(),
+                filename: Some("private.jpg".into()),
+                source_path: None,
+            })],
+        );
+        store
+            .append_message(&bot.session_id, &private_msg)
+            .expect("append private message");
+        assert!(
+            store
+                .find_comms_inline_attachment(private_img_id)
+                .expect("lookup unmirrored image")
+                .is_none(),
+            "unmirrored session attachment must not be exposed"
+        );
     }
 }
