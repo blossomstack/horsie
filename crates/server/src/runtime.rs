@@ -673,6 +673,25 @@ impl ServerState {
             }
         }));
 
+        match state
+            .store
+            .dismiss_open_approval_user_inbox_items(Some("Expired on server restart"))
+        {
+            Ok(count) if count > 0 => {
+                tracing::info!(
+                    count,
+                    "dismissed stale open approval user inbox items on startup"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to dismiss stale open approval user inbox items on startup"
+                );
+            }
+        }
+
         state.spawn_agent_event_bridge();
         if spawn_background_loops {
             state.spawn_background_loops();
@@ -2624,6 +2643,74 @@ impl ServerState {
         self.emit_comms_feed_item_created(&record);
     }
 
+    /// Surfaces a pending tool approval (`AgentEvent::ApprovalRequested`) for a non-archived
+    /// coding session as an auto-resolving User Inbox ("For Me") item with a one-tap
+    /// `horsie://session/<id>` link. Bot sessions are already mirrored into Comms.
+    fn record_coding_approval_user_inbox_item(&self, request: &horsie_core::ApprovalRequest) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let is_root_bot = request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+            || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
+        if horsie_extensions::is_maintainer_bot_session_id(&request.session_id) || is_root_bot {
+            return;
+        }
+        let sess = match self.store.get_session(&request.session_id) {
+            Ok(Some(sess)) if sess.archived_at.is_none() => sess,
+            _ => return,
+        };
+        let title = format_approval_user_inbox_title(&request.tool_name, &sess.title);
+        let summary = format_approval_user_inbox_summary(request);
+        match self
+            .store
+            .upsert_user_inbox_item(horsie_extensions::UpsertUserInboxItem {
+                space_id: sess.space_id,
+                bot_id: None,
+                session_id: Some(request.session_id.clone()),
+                title,
+                summary,
+                kind: horsie_extensions::UserInboxKind::Approval,
+                urgency: horsie_extensions::UserInboxUrgency::High,
+                link: Some(format!("horsie://session/{}", request.session_id)),
+                dedup_key: Some(format!("approval:{}", request.id)),
+            }) {
+            Ok(item) => {
+                self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %request.session_id,
+                    approval_id = %request.id,
+                    error = %err,
+                    "failed to upsert coding approval user inbox item"
+                );
+            }
+        }
+    }
+
+    /// Auto-dismisses the User Inbox item associated with a resolved coding-session approval
+    /// without waking the space maintainer or emitting a Comms feed item.
+    fn dismiss_coding_approval_user_inbox_item(&self, approval_id: &str) {
+        let dedup_key = format!("approval:{approval_id}");
+        match self
+            .store
+            .dismiss_user_inbox_by_dedup_key(&dedup_key, Some("Approval resolved"))
+        {
+            Ok(items) => {
+                for item in items {
+                    self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    approval_id = %approval_id,
+                    error = %err,
+                    "failed to auto-dismiss coding approval user inbox item"
+                );
+            }
+        }
+    }
+
     /// Mirrors a user's `ask_user` answer (or decline) into Comms Group Chat strictly for
     /// maintainer bot sessions and the built-in Horsie root bot (never regular coding sessions).
     pub(crate) fn record_question_answer_comms_feed_item(
@@ -2740,6 +2827,13 @@ impl ServerState {
                                 }
                                 if let AgentEvent::ApprovalRequested { ref request } = ev {
                                     state.record_approval_comms_feed_item(request);
+                                    state.record_coding_approval_user_inbox_item(request);
+                                }
+                                if let AgentEvent::ApprovalResolved {
+                                    ref approval_id, ..
+                                } = ev
+                                {
+                                    state.dismiss_coding_approval_user_inbox_item(approval_id);
                                 }
                                 if let Some(kind) = waiting_for_input_kind(&ev) {
                                     let msg = state.record_session_waiting_for_input(sid, kind);
@@ -3695,6 +3789,40 @@ fn agent_event_session_id(ev: &AgentEvent) -> &str {
 pub const QUESTION_SOURCE_KIND: &str = "question";
 pub const APPROVAL_SOURCE_KIND: &str = "approval";
 const MAX_COMMS_QUESTION_OPTIONS: usize = 6;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn format_approval_user_inbox_title(tool_name: &str, session_title: &str) -> String {
+    let short_tool = truncate_chars(tool_name, 48);
+    let trimmed_session = session_title.trim();
+    if trimmed_session.is_empty() {
+        format!("Approval needed: {short_tool}")
+    } else {
+        let short_session = truncate_chars(trimmed_session, 48);
+        format!("Approval needed: {short_tool} · {short_session}")
+    }
+}
+
+fn format_approval_user_inbox_summary(request: &horsie_core::ApprovalRequest) -> String {
+    let brief = format_approval_brief(&request.tool_name, &request.arguments);
+    let reason = request.reason.trim();
+    let has_brief = !brief.trim().is_empty() && brief != request.tool_name;
+    let combined = match (has_brief, !reason.is_empty()) {
+        (true, true) => format!("{brief} — {reason}"),
+        (true, false) => brief,
+        (false, true) => reason.to_string(),
+        (false, false) => brief,
+    };
+    truncate_chars(&combined, 240)
+}
 
 fn format_approval_comms_body(request: &horsie_core::ApprovalRequest) -> String {
     let brief = format_approval_brief(&request.tool_name, &request.arguments);

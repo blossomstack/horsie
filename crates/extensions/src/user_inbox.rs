@@ -697,6 +697,103 @@ impl SessionStore {
             .map_err(|e| AgentError::Storage(format!("commit user_inbox auto_resolve: {e}")))?;
         Ok(resolved)
     }
+
+    /// Marks any `open` user inbox items with an exact `dedup_key` match as `dismissed`.
+    /// Returns the newly dismissed records.
+    pub fn dismiss_user_inbox_by_dedup_key(
+        &self,
+        dedup_key: &str,
+        note: Option<&str>,
+    ) -> Result<Vec<UserInboxItemRecord>, UserInboxError> {
+        let trimmed = dedup_key.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox dismiss_by_dedup tx: {e}")))?;
+
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM user_inbox_items
+                     WHERE status = 'open' AND dedup_key = ?1",
+                )
+                .map_err(|e| AgentError::Storage(format!("prepare dismiss_by_dedup lookup: {e}")))?;
+            let rows = stmt
+                .query_map(params![trimmed], |row| row.get::<_, String>(0))
+                .map_err(|e| AgentError::Storage(format!("query dismiss_by_dedup lookup: {e}")))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(
+                    r.map_err(|e| AgentError::Storage(format!("read dismiss_by_dedup id: {e}")))?,
+                );
+            }
+            out
+        };
+
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut dismissed = Vec::with_capacity(ids.len());
+        for id in &ids {
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET status = 'dismissed',
+                     resolution_note = COALESCE(resolution_note, ?1),
+                     resolved_at = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![note, now, now, id],
+            )
+            .map_err(|e| AgentError::Storage(format!("dismiss_by_dedup user_inbox item: {e}")))?;
+            if let Some(rec) = get_by_id_conn(&tx, id)? {
+                dismissed.push(rec);
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox dismiss_by_dedup: {e}")))?;
+        Ok(dismissed)
+    }
+
+    /// Auto-dismisses any stale `open` user inbox items whose `dedup_key` starts with
+    /// `approval:` (used on server startup because in-memory approval brokers do not persist
+    /// across restarts). Never touches normal user inbox items.
+    pub fn dismiss_open_approval_user_inbox_items(
+        &self,
+        note: Option<&str>,
+    ) -> Result<usize, UserInboxError> {
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn).map_err(|e| {
+            AgentError::Storage(format!("begin user_inbox startup approval cleanup tx: {e}"))
+        })?;
+        let count = tx
+            .execute(
+                "UPDATE user_inbox_items
+                 SET status = 'dismissed',
+                     resolution_note = COALESCE(resolution_note, ?1),
+                     resolved_at = ?2,
+                     updated_at = ?3
+                 WHERE status = 'open'
+                   AND dedup_key LIKE 'approval:%'",
+                params![note, now, now],
+            )
+            .map_err(|e| {
+                AgentError::Storage(format!("dismiss open approval user_inbox items: {e}"))
+            })?;
+        tx.commit().map_err(|e| {
+            AgentError::Storage(format!("commit user_inbox startup approval cleanup: {e}"))
+        })?;
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -851,5 +948,94 @@ mod tests {
             ),
             Err(UserInboxError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn dismiss_by_dedup_key_and_startup_approval_cleanup() {
+        let (_dir, store) = temp_store("approval-cleanup");
+        let space = store.create_space("Dev").unwrap();
+
+        let normal = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: None,
+                title: "Review PR".to_string(),
+                summary: "Needs human look".to_string(),
+                kind: UserInboxKind::Review,
+                urgency: UserInboxUrgency::Normal,
+                link: Some("horsie://page/p1".to_string()),
+                dedup_key: Some("pr:42".to_string()),
+            })
+            .unwrap();
+
+        let appr_1 = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-1".to_string()),
+                title: "Approval needed: bash".to_string(),
+                summary: "ls -la".to_string(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::High,
+                link: Some("horsie://session/sess-1".to_string()),
+                dedup_key: Some("approval:req-1".to_string()),
+            })
+            .unwrap();
+
+        let appr_2 = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-2".to_string()),
+                title: "Approval needed: write_file".to_string(),
+                summary: "Cargo.toml".to_string(),
+                kind: UserInboxKind::Approval,
+                urgency: UserInboxUrgency::High,
+                link: Some("horsie://session/sess-2".to_string()),
+                dedup_key: Some("approval:req-2".to_string()),
+            })
+            .unwrap();
+
+        let dismissed = store
+            .dismiss_user_inbox_by_dedup_key("approval:req-1", Some("Approval resolved"))
+            .unwrap();
+        assert_eq!(dismissed.len(), 1);
+        assert_eq!(dismissed[0].id, appr_1.id);
+        assert_eq!(dismissed[0].status, UserInboxStatus::Dismissed);
+        assert_eq!(
+            dismissed[0].resolution_note.as_deref(),
+            Some("Approval resolved")
+        );
+        assert!(dismissed[0].resolved_at.is_some());
+
+        // Calling again on an already-dismissed key is a no-op
+        assert!(
+            store
+                .dismiss_user_inbox_by_dedup_key("approval:req-1", Some("Again"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Normal item and appr_2 are still open
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 2);
+
+        // Startup cleanup dismisses only open approval:* items
+        let cleaned = store
+            .dismiss_open_approval_user_inbox_items(Some("Expired on server restart"))
+            .unwrap();
+        assert_eq!(cleaned, 1);
+
+        let appr_2_after = store.get_user_inbox_item(&appr_2.id).unwrap().unwrap();
+        assert_eq!(appr_2_after.status, UserInboxStatus::Dismissed);
+        assert_eq!(
+            appr_2_after.resolution_note.as_deref(),
+            Some("Expired on server restart")
+        );
+
+        let normal_after = store.get_user_inbox_item(&normal.id).unwrap().unwrap();
+        assert_eq!(normal_after.status, UserInboxStatus::Open);
+        assert!(normal_after.resolved_at.is_none());
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 1);
     }
 }

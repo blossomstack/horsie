@@ -2130,3 +2130,164 @@ async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
+    use horsie_core::{AgentEvent, ApprovalDecision, ApprovalRequest, PolicyDecisionSource};
+    use horsie_extensions::{
+        BUILTIN_HORSIE_SESSION_ID, UserInboxKind, UserInboxStatus, UserInboxUrgency,
+    };
+    use horsie_server::runtime::APPROVAL_SOURCE_KIND;
+
+    let data = TempDir::new("horsie-coding-approval-inbox");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        data.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let space = store.create_space("App").expect("create space");
+    let maintainer = store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .expect("ensure maintainer");
+    let coding_sess = store
+        .create_session_in_space(&space.id, Some("Fix login bug".into()), "demo", "demo-1")
+        .expect("create coding session");
+    let _root = store
+        .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+        .expect("ensure root bot");
+
+    // 1. Coding session ApprovalRequested creates 1 open User Inbox item.
+    let approval_id = "appr-coding-inbox-1".to_string();
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: ApprovalRequest {
+            id: approval_id.clone(),
+            session_id: coding_sess.id.clone(),
+            tool_call_id: "tc-coding-1".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({ "command": "cargo test" }),
+            reason: "Needs approval to run command.".into(),
+            source: PolicyDecisionSource::Rule,
+        },
+    });
+
+    let _created_ev = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 1)
+    })
+    .await;
+
+    let open_items = store
+        .list_user_inbox_items(Some(UserInboxStatus::Open), Some(&space.id), None, None)
+        .expect("list open user inbox");
+    assert_eq!(open_items.len(), 1);
+    let item = &open_items[0];
+    assert_eq!(item.kind, UserInboxKind::Approval);
+    assert_eq!(item.urgency, UserInboxUrgency::High);
+    assert_eq!(item.dedup_key.as_deref(), Some("approval:appr-coding-inbox-1"));
+    assert_eq!(
+        item.link.as_deref(),
+        Some(format!("horsie://session/{}", coding_sess.id).as_str())
+    );
+    assert_eq!(item.session_id.as_deref(), Some(coding_sess.id.as_str()));
+    assert!(item.title.contains("bash"));
+    assert!(item.title.contains("Fix login bug"));
+    assert!(item.summary.contains("cargo test"));
+    assert!(item.summary.contains("Needs approval to run command."));
+
+    // 2. Bot session approvals mirror to Comms and do NOT create User Inbox items.
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: ApprovalRequest {
+            id: "appr-maint-inbox-1".into(),
+            session_id: maintainer.session_id.clone(),
+            tool_call_id: "tc-maint-1".into(),
+            tool_name: "horsie_mcp_servers".into(),
+            arguments: serde_json::json!({ "action": "list" }),
+            reason: "Maintainer approval".into(),
+            source: PolicyDecisionSource::Rule,
+        },
+    });
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: ApprovalRequest {
+            id: "appr-root-inbox-1".into(),
+            session_id: BUILTIN_HORSIE_SESSION_ID.into(),
+            tool_call_id: "tc-root-1".into(),
+            tool_name: "horsie_secrets".into(),
+            arguments: serde_json::json!({ "action": "list" }),
+            reason: "Root approval".into(),
+            source: PolicyDecisionSource::Rule,
+        },
+    });
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.source_kind == APPROVAL_SOURCE_KIND
+                && e.item.recipient_session_id.as_deref() == Some(BUILTIN_HORSIE_SESSION_ID))
+    })
+    .await;
+
+    assert_eq!(
+        store.count_open_user_inbox_items(None).expect("count open"),
+        1,
+        "bot approvals must not be duplicated into User Inbox"
+    );
+
+    // Clear any existing comms feed count baseline before resolving.
+    let comms_before = store
+        .list_comms_feed(None, None, 50)
+        .expect("list comms before resolve")
+        .len();
+    let bot_inbox_before = store
+        .list_bot_inbox_messages(&maintainer.id, false, 100)
+        .expect("list bot inbox before resolve")
+        .into_iter()
+        .filter(|m| m.event_type == "user_inbox_resolved")
+        .count();
+
+    // 3. ApprovalResolved auto-dismisses the User Inbox item with zero noise.
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalResolved {
+        session_id: coding_sess.id.clone(),
+        approval_id: approval_id.clone(),
+        decision: ApprovalDecision::AllowOnce,
+    });
+
+    let _dismissed_ev = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e)
+            if e.item_id.as_deref() == Some(item.id.as_str()) && e.open_count == 0)
+    })
+    .await;
+
+    let item_after = store
+        .get_user_inbox_item(&item.id)
+        .expect("get item after resolve")
+        .expect("item exists");
+    assert_eq!(item_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(item_after.resolution_note.as_deref(), Some("Approval resolved"));
+    assert!(item_after.resolved_at.is_some());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let comms_after = store
+        .list_comms_feed(None, None, 50)
+        .expect("list comms after resolve")
+        .len();
+    assert_eq!(
+        comms_after, comms_before,
+        "auto-dismissing coding approval must not emit a Comms feed item"
+    );
+
+    let bot_inbox_after = store
+        .list_bot_inbox_messages(&maintainer.id, false, 100)
+        .expect("list bot inbox after resolve")
+        .into_iter()
+        .filter(|m| m.event_type == "user_inbox_resolved")
+        .count();
+    assert_eq!(
+        bot_inbox_after, bot_inbox_before,
+        "auto-dismissing coding approval must not wake the maintainer bot"
+    );
+
+    let _ = handle.shutdown().await;
+}
