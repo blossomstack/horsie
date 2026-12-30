@@ -78,11 +78,7 @@ pub struct PendingCommsAttachment {
 
 impl PendingCommsAttachment {
     pub fn label(&self) -> String {
-        if self.is_image {
-            format!("🖼 {}", self.filename)
-        } else {
-            format!("📄 {}", self.filename)
-        }
+        self.filename.clone()
     }
 }
 
@@ -418,6 +414,26 @@ pub fn sender_display_name(item: &CommsFeedItem) -> String {
         "user" => "You".to_string(),
         _ => "Agent".to_string(),
     }
+}
+
+/// Returns whether the `→ @recipient` routing target should be shown in a Comms bubble header.
+///
+/// Omits redundant `→ @You` (case-insensitive, with or without leading `@`) on non-user bubbles
+/// and empty recipients on any bubble. Keeps agent→agent routing (`Marketing → @Engineering`) and
+/// user→agent targets (`→ @Engineering, @Marketing`).
+pub fn should_show_recipient(item: &CommsFeedItem) -> bool {
+    let raw = item.recipient_alias.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let is_user = item.sender_type.trim().eq_ignore_ascii_case("user");
+    if !is_user {
+        let normalized = raw.trim_start_matches('@').trim();
+        if normalized.is_empty() || normalized.eq_ignore_ascii_case("you") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Build the clickable inline `@alias` recipient pill text.
@@ -1186,6 +1202,31 @@ mod tests {
         item.sender_type = "user".to_string();
         assert_eq!(sender_display_icon(&item), "👤");
         assert_eq!(sender_display_name(&item), "You");
+    }
+
+    #[test]
+    fn should_show_recipient_omits_you_on_agent_bubbles() {
+        let mut item = sample_item("r1", None, None, Some("sp-1"), "hello");
+        item.sender_type = "bot".to_string();
+
+        item.recipient_alias = "@You".to_string();
+        assert!(!should_show_recipient(&item));
+
+        item.recipient_alias = "  you  ".to_string();
+        assert!(!should_show_recipient(&item));
+
+        item.recipient_alias = "   ".to_string();
+        assert!(!should_show_recipient(&item));
+
+        item.recipient_alias = "@Engineering".to_string();
+        assert!(should_show_recipient(&item));
+
+        item.sender_type = "user".to_string();
+        item.recipient_alias = "@Engineering".to_string();
+        assert!(should_show_recipient(&item));
+
+        item.recipient_alias = "  ".to_string();
+        assert!(!should_show_recipient(&item));
     }
 
     #[test]

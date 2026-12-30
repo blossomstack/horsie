@@ -4,6 +4,7 @@ use gpui::{
     App, ClipboardEntry, Context, Entity, FocusHandle, ImageFormat, KeyBinding, KeyDownEvent,
     ScrollHandle, SharedString, Subscription, Window, actions, div, img, prelude::*, px, rgb, rgba,
 };
+use crate::bot_avatar::render_bot_avatar;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Paste};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use horsie_core::ImageAttachment;
@@ -142,6 +143,8 @@ pub struct QuickSwitchItem {
     pub is_active: bool,
     pub recency_rank: usize,
     pub target: QuickSwitchTarget,
+    pub avatar_path: Option<PathBuf>,
+    pub fallback_icon: Option<String>,
     title_lower: String,
     combined_lower: String,
 }
@@ -186,9 +189,22 @@ impl QuickSwitchItem {
             is_active,
             recency_rank,
             target,
+            avatar_path: None,
+            fallback_icon: None,
             title_lower,
             combined_lower,
         }
+    }
+
+    pub fn with_avatar(
+        mut self,
+        avatar_path: Option<PathBuf>,
+        fallback_icon: impl Into<String>,
+    ) -> Self {
+        self.avatar_path = avatar_path;
+        let fb = fallback_icon.into();
+        self.fallback_icon = if fb.trim().is_empty() { None } else { Some(fb) };
+        self
     }
 
     pub fn with_keywords(mut self, keywords: impl AsRef<str>) -> Self {
@@ -422,14 +438,42 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
 /// Raycast-style 24x24 rounded-square icon badge grouped by item type.
 /// Sessions use a light, low-noise tint since there can be many of them.
 pub fn render_kind_icon_badge(kind: QuickSwitchKind, is_running: bool) -> impl IntoElement {
-    let (bg, fg, icon_name) = match kind {
-        QuickSwitchKind::Space => (rgba(0xf59e0bf2), rgb(0xffffff), IconName::Folder),
-        QuickSwitchKind::Session => (rgba(0x94a3b82b), rgb(0x94a3b8), IconName::SquareTerminal),
-        QuickSwitchKind::Issue => (rgba(0x10b9812b), rgb(0x10b981), IconName::Calendar),
-        QuickSwitchKind::Bot => (rgba(0x8b5cf6f2), rgb(0xffffff), IconName::Bot),
-        QuickSwitchKind::Issues => (rgba(0x10b981f2), rgb(0xffffff), IconName::Calendar),
-        QuickSwitchKind::Settings => (rgba(0x3b82f6f2), rgb(0xffffff), IconName::Settings),
-        QuickSwitchKind::Action => (rgba(0xf43f5ef2), rgb(0xffffff), IconName::Plus),
+    let (bg, fg, icon_el) = match kind {
+        QuickSwitchKind::Space => (
+            rgba(0xf59e0bf2),
+            rgb(0xffffff),
+            Icon::new(IconName::Folder).xsmall(),
+        ),
+        QuickSwitchKind::Session => (
+            rgba(0x94a3b82b),
+            rgb(0x94a3b8),
+            Icon::new(IconName::SquareTerminal).xsmall(),
+        ),
+        QuickSwitchKind::Issue => (
+            rgba(0x10b9812b),
+            rgb(0x10b981),
+            Icon::new(gpui_kit::assets::IconName::ListTodo).xsmall(),
+        ),
+        QuickSwitchKind::Bot => (
+            rgba(0x8b5cf6f2),
+            rgb(0xffffff),
+            Icon::new(IconName::Bot).xsmall(),
+        ),
+        QuickSwitchKind::Issues => (
+            rgba(0x10b981f2),
+            rgb(0xffffff),
+            Icon::new(gpui_kit::assets::IconName::ListTodo).xsmall(),
+        ),
+        QuickSwitchKind::Settings => (
+            rgba(0x3b82f6f2),
+            rgb(0xffffff),
+            Icon::new(IconName::Settings).xsmall(),
+        ),
+        QuickSwitchKind::Action => (
+            rgba(0xf43f5ef2),
+            rgb(0xffffff),
+            Icon::new(IconName::Plus).xsmall(),
+        ),
     };
 
     div()
@@ -442,7 +486,7 @@ pub fn render_kind_icon_badge(kind: QuickSwitchKind, is_running: bool) -> impl I
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(icon_name).xsmall().text_color(fg))
+        .child(icon_el.text_color(fg))
         .when(is_running, |el| {
             el.child(
                 div()
@@ -1140,20 +1184,20 @@ impl Render for QuickSwitcherWindow {
                         )
                     })
                     .when_some(self.compose_mode.clone(), |el, mode| {
-                        let (bg, icon, label) = match mode {
+                        let (bg, icon_el, label) = match mode {
                             ComposeMode::Space { space_name, .. } => (
                                 rgba(0xf59e0bf2),
-                                IconName::Folder,
+                                Icon::new(IconName::Folder).xsmall(),
                                 format!("New in {space_name}"),
                             ),
                             ComposeMode::Issue { space_name, .. } => (
                                 rgba(0x10b981f2),
-                                IconName::Calendar,
+                                Icon::new(gpui_kit::assets::IconName::ListTodo).xsmall(),
                                 format!("New issue in {space_name}"),
                             ),
                             ComposeMode::Bot { bot_name, .. } => (
                                 rgba(0x8b5cf6f2),
-                                IconName::Bot,
+                                Icon::new(IconName::Bot).xsmall(),
                                 format!("Message {bot_name}"),
                             ),
                         };
@@ -1170,7 +1214,7 @@ impl Render for QuickSwitcherWindow {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(Icon::new(icon).xsmall())
+                                .child(icon_el)
                                 .child(label),
                         )
                     })
@@ -1416,7 +1460,52 @@ impl Render for QuickSwitcherWindow {
                                         .gap_3()
                                         .min_w_0()
                                         .flex_1()
-                                        .child(render_kind_icon_badge(item.kind, item.is_running))
+                                        .child(
+                                            if (is_space || is_bot)
+                                                && (item.avatar_path.is_some()
+                                                    || item.fallback_icon.is_some())
+                                            {
+                                                let fallback = item
+                                                    .fallback_icon
+                                                    .as_deref()
+                                                    .unwrap_or("🤖");
+                                                div()
+                                                    .relative()
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .flex_shrink_0()
+                                                    .child(render_bot_avatar(
+                                                        SharedString::from(format!(
+                                                            "fqs-avatar-{}",
+                                                            item.id
+                                                        )),
+                                                        item.avatar_path.clone(),
+                                                        fallback,
+                                                        24.0,
+                                                        theme.border.into(),
+                                                        theme.secondary.into(),
+                                                        theme.foreground.into(),
+                                                    ))
+                                                    .when(item.is_running, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom(px(-2.0))
+                                                                .right(px(-2.0))
+                                                                .w(px(8.0))
+                                                                .h(px(8.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(0x22c55e))
+                                                                .border_1()
+                                                                .border_color(rgb(0x18181b)),
+                                                        )
+                                                    })
+                                                    .into_any_element()
+                                            } else {
+                                                render_kind_icon_badge(item.kind, item.is_running)
+                                                    .into_any_element()
+                                            },
+                                        )
                                         .child(
                                             div()
                                                 .flex()
