@@ -1339,6 +1339,7 @@ pub fn to_api_settings(v: &ServerSettings) -> settings::Settings {
         v.max_subagents_per_session as u64,
         Some(to_api_notifications_config(&v.notifications)),
         Some(v.fleet_maintainer_instructions_md.clone()),
+        Some(v.root_bot_autonomy.as_str().to_string()),
     )
 }
 

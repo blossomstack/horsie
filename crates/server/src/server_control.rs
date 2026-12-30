@@ -806,6 +806,12 @@ impl Tool for TiServerControlTool {
         }
     }
 
+    /// Server lifecycle control is ALWAYS a hard-stop that requires explicit user confirmation
+    /// in an attended turn and can never be bypassed by `root_bot_autonomy == "full"`.
+    fn is_hard_stop_confirmation(&self, _call: &ToolCall) -> bool {
+        true
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_SERVER_CONTROL_TOOL_NAME.to_string(),

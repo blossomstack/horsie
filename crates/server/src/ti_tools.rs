@@ -8,8 +8,8 @@ use horsie_core::{
 use horsie_extensions::{
     BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CustomMcpServerConfig,
     MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, McpManager,
-    McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, SessionStore,
-    mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
+    McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, RootBotAutonomy,
+    SessionStore, mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
     set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
 };
 use horsie_providers::detect_adc_status;
@@ -463,6 +463,29 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
     })
 }
 
+/// Hard-stop actions that MUST ALWAYS require explicit user confirmation in an attended turn
+/// and can NEVER be bypassed by `root_bot_autonomy == "full"`.
+fn hard_stop_ti_action(call: &ToolCall) -> bool {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    match call.name.as_str() {
+        "horsie_spaces" => action == "delete",
+        "horsie_bots" => action == "delete",
+        "horsie_settings" => {
+            action == "update"
+                && call
+                    .arguments
+                    .get("root_bot_autonomy")
+                    .is_some_and(|v| !v.is_null())
+        }
+        _ => false,
+    }
+}
+
 
 // ============================================================================
 // Gate Hook: restrict all `ti_*` management tools to the built-in Ti Agent bot
@@ -534,10 +557,14 @@ impl Tool for TiSettingsTool {
         destructive_ti_action(call)
     }
 
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_settings".to_string(),
-            description: "Inspect or update general Horsie application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id, fleet_maintainer_instructions_md).".to_string(),
+            description: "Inspect or update general Horsie application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id, fleet_maintainer_instructions_md, root_bot_autonomy).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -573,6 +600,11 @@ impl Tool for TiSettingsTool {
                     "fleet_maintainer_instructions_md": {
                         "type": "string",
                         "description": "Shared base instructions Markdown injected into every Space Maintainer bot (max 64 KiB; empty string clears it)."
+                    },
+                    "root_bot_autonomy": {
+                        "type": "string",
+                        "enum": ["confirm", "full"],
+                        "description": "Revocable root bot autonomy mode ('confirm' default, or 'full'). Changing this setting is a hard-stop that always requires explicit user confirmation."
                     }
                 },
                 "required": ["action"]
@@ -597,6 +629,7 @@ impl Tool for TiSettingsTool {
                     "max_subagents_per_session": s.max_subagents_per_session,
                     "last_space_id": s.last_space_id,
                     "fleet_maintainer_instructions_md": s.fleet_maintainer_instructions_md,
+                    "root_bot_autonomy": s.root_bot_autonomy.as_str(),
                     "data_dir": self.admin.data_dir.display().to_string(),
                 });
                 Ok(ToolResult::text(
@@ -680,6 +713,20 @@ impl Tool for TiSettingsTool {
                     None => None,
                 };
 
+                let root_bot_autonomy = match call.arguments.get("root_bot_autonomy") {
+                    Some(v) if !v.is_null() => match v.as_str().and_then(RootBotAutonomy::parse_strict) {
+                        Some(mode) => Some(mode),
+                        None => {
+                            return Ok(ToolResult::error(
+                                &call.id,
+                                &call.name,
+                                "Invalid root_bot_autonomy: must be 'confirm' or 'full'.",
+                            ));
+                        }
+                    },
+                    _ => None,
+                };
+
                 let updated = match self.admin.save_settings_with(|s| {
                     if let Some(ref t) = theme {
                         s.theme = t.clone();
@@ -698,6 +745,9 @@ impl Tool for TiSettingsTool {
                     }
                     if let Some(ref md) = fleet_instructions {
                         s.fleet_maintainer_instructions_md = md.clone();
+                    }
+                    if let Some(autonomy) = root_bot_autonomy {
+                        s.root_bot_autonomy = autonomy;
                     }
                 }) {
                     Ok(s) => s,
@@ -726,6 +776,7 @@ impl Tool for TiSettingsTool {
                     "max_subagents_per_session": updated.max_subagents_per_session,
                     "last_space_id": updated.last_space_id,
                     "fleet_maintainer_instructions_md": updated.fleet_maintainer_instructions_md,
+                    "root_bot_autonomy": updated.root_bot_autonomy.as_str(),
                 });
                 Ok(ToolResult::text(
                     &call.id,
@@ -759,6 +810,10 @@ impl Tool for TiSpacesTool {
     /// get the user's go-ahead in an attended turn (`ask_user`).
     fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
         destructive_ti_action(call)
+    }
+
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -1196,6 +1251,10 @@ impl Tool for TiProvidersTool {
         destructive_ti_action(call)
     }
 
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_providers".to_string(),
@@ -1414,6 +1473,10 @@ impl Tool for TiModelsTool {
         destructive_ti_action(call)
     }
 
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_models".to_string(),
@@ -1567,6 +1630,10 @@ impl Tool for TiBotsTool {
     /// get the user's go-ahead in an attended turn (`ask_user`).
     fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
         destructive_ti_action(call)
+    }
+
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {
@@ -2222,6 +2289,10 @@ impl Tool for TiSessionsTool {
         destructive_ti_action(call)
     }
 
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_sessions".to_string(),
@@ -2715,6 +2786,10 @@ impl Tool for TiMcpServersTool {
     /// mode, and blocked in unattended runs. `list` and `reload` do not require confirmation.
     fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
         destructive_ti_action(call)
+    }
+
+    fn is_hard_stop_confirmation(&self, call: &ToolCall) -> bool {
+        hard_stop_ti_action(call)
     }
 
     fn definition(&self) -> ToolDefinition {

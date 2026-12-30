@@ -59,6 +59,12 @@ pub trait Tool: Send + Sync {
     fn confirmation_required(&self, _call: &ToolCall) -> Option<String> {
         None
     }
+    /// Returns `true` when this confirmation-gated call is a hard-stop that must ALWAYS
+    /// require explicit user confirmation in an attended turn and can NEVER be bypassed
+    /// (even when `root_bot_autonomy == "full"`).
+    fn is_hard_stop_confirmation(&self, _call: &ToolCall) -> bool {
+        false
+    }
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
 }
 
