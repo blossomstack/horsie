@@ -347,6 +347,14 @@ impl TurnAccumulator {
             .collect()
     }
 
+    /// Number of tool calls currently in flight (started and not yet finished).
+    pub fn in_flight_tool_call_count(&self) -> usize {
+        self.started
+            .iter()
+            .filter(|id| !self.finished.contains(*id))
+            .count()
+    }
+
     /// Closes the pending assistant message, if any.
     pub fn flush(&mut self, usage: Option<Usage>) -> Option<Message> {
         if self.blocks.is_empty() {

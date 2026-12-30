@@ -62,9 +62,31 @@ const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_AUTH_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
 /// Default idle TTL for kept-alive `agy acp` processes.
 const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Default idle-hang watchdog timeout for active `agy acp` turns (10 minutes).
+pub const DEFAULT_IDLE_HANG_TIMEOUT: Duration = Duration::from_secs(600);
+/// Environment variable overriding [`DEFAULT_IDLE_HANG_TIMEOUT`] in seconds.
+pub const ACP_IDLE_HANG_TIMEOUT_ENV: &str = "HORSIE_ACP_IDLE_HANG_TIMEOUT_SECS";
+/// Stable error message marker emitted when the ACP idle-hang watchdog terminates a wedged turn.
+pub const ACP_IDLE_HANG_ERROR_MARKER: &str = "ACP turn idle-hang watchdog";
+/// Internal JSON-RPC error code used when a turn is aborted by the ACP idle-hang watchdog.
+const RPC_IDLE_HANG_TIMEOUT: i64 = -32099;
 /// Maximum size of prior Ti session history handed off when starting a fresh agy conversation
 /// (e.g. after switching a session or bot from Claude Code / Native / Pi to Antigravity).
 const MAX_HANDOFF_HISTORY_BYTES: usize = 24 * 1024;
+
+/// Returns `true` when an error message came from the ACP idle-hang watchdog.
+pub fn is_acp_idle_hang_message(msg: &str) -> bool {
+    msg.contains(ACP_IDLE_HANG_ERROR_MARKER)
+}
+
+fn default_idle_hang_timeout() -> Duration {
+    std::env::var(ACP_IDLE_HANG_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_IDLE_HANG_TIMEOUT)
+}
 
 type Conn = AcpConnection<ChildStdin>;
 
@@ -72,6 +94,8 @@ type Conn = AcpConnection<ChildStdin>;
 struct AgyTimings {
     auth_retry_backoff: Duration,
     idle_ttl: Duration,
+    idle_hang_timeout: Duration,
+    cancel_grace: Duration,
 }
 
 impl Default for AgyTimings {
@@ -79,8 +103,16 @@ impl Default for AgyTimings {
         Self {
             auth_retry_backoff: DEFAULT_AUTH_RETRY_BACKOFF,
             idle_ttl: DEFAULT_IDLE_TTL,
+            idle_hang_timeout: default_idle_hang_timeout(),
+            cancel_grace: CANCEL_GRACE,
         }
     }
+}
+
+struct ActiveWorker {
+    cancel: CancellationToken,
+    force_kill: CancellationToken,
+    pid: Option<u32>,
 }
 
 /// External [`AgentRuntime`] backed by the Antigravity CLI (`agy acp`).
@@ -93,7 +125,7 @@ pub struct AgyRuntime {
     config_resolver: ExternalAgentConfigResolver,
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
-    active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    active_workers: Mutex<HashMap<String, ActiveWorker>>,
     steer_notifiers: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     kept_alive: Arc<Mutex<HashMap<String, KeptAliveEntry>>>,
     next_kept_alive_gen: AtomicU64,
@@ -211,12 +243,12 @@ pub fn build_acp_mcp_servers(
     out
 }
 
-struct ActiveCancelGuard<'a> {
-    map: &'a Mutex<HashMap<String, CancellationToken>>,
+struct ActiveWorkerGuard<'a> {
+    map: &'a Mutex<HashMap<String, ActiveWorker>>,
     session_id: String,
 }
 
-impl Drop for ActiveCancelGuard<'_> {
+impl Drop for ActiveWorkerGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
             guard.remove(&self.session_id);
@@ -245,6 +277,10 @@ enum PromptEnd {
     Done(Value),
     Failed(RpcError),
     Cancelled,
+    IdleHang {
+        idle_duration: Duration,
+        worker_pid: Option<u32>,
+    },
 }
 
 /// Identity key for reusing a kept-alive `agy acp` process across turns.
@@ -332,6 +368,7 @@ impl LiveAgyProcess {
 
 struct KeptAliveEntry {
     generation: u64,
+    pid: Option<u32>,
     take: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Option<LiveAgyProcess>>,
 }
@@ -406,12 +443,58 @@ impl AgyRuntime {
             config_resolver,
             pending_messages_drainer: RwLock::new(None),
             events,
-            active_cancels: Mutex::new(HashMap::new()),
+            active_workers: Mutex::new(HashMap::new()),
             steer_notifiers: Mutex::new(HashMap::new()),
             kept_alive: Arc::new(Mutex::new(HashMap::new())),
             next_kept_alive_gen: AtomicU64::new(1),
             timings: Mutex::new(AgyTimings::default()),
         })
+    }
+
+    /// Overrides the idle-hang watchdog timeout for active ACP turns.
+    pub fn set_idle_hang_timeout(&self, timeout: Duration) {
+        self.timings
+            .lock()
+            .expect("timings poisoned")
+            .idle_hang_timeout = timeout;
+    }
+
+    /// Returns the configured idle-hang watchdog timeout for active ACP turns.
+    pub fn idle_hang_timeout(&self) -> Duration {
+        self.timings
+            .lock()
+            .expect("timings poisoned")
+            .idle_hang_timeout
+    }
+
+    /// Overrides the grace period waited after `session/cancel` before force-killing the worker.
+    pub fn set_cancel_grace(&self, grace: Duration) {
+        self.timings.lock().expect("timings poisoned").cancel_grace = grace;
+    }
+
+    /// Returns the grace period waited after `session/cancel` before force-killing the worker.
+    pub fn cancel_grace(&self) -> Duration {
+        self.timings.lock().expect("timings poisoned").cancel_grace
+    }
+
+    /// Forcefully cancels any active turn (bypassing `session/cancel` grace) and terminates/evicts
+    /// any active or kept-alive `agy acp` worker for `session_id`. Returns the worker PID if one
+    /// was known.
+    pub async fn force_reset_worker(&self, session_id: &str) -> Option<u32> {
+        let active_pid = {
+            let guard = self.active_workers.lock().expect("active_workers poisoned");
+            if let Some(worker) = guard.get(session_id) {
+                worker.force_kill.cancel();
+                worker.cancel.cancel();
+                worker.pid
+            } else {
+                None
+            }
+        };
+        self.question_broker.cancel_session(session_id);
+        self.approval_broker.cancel_session(session_id);
+        let parked_pid = self.discard_kept_alive_with_pid(session_id).await;
+        active_pid.or(parked_pid)
     }
 
     async fn take_entry(mut entry: KeptAliveEntry) -> Option<LiveAgyProcess> {
@@ -436,10 +519,23 @@ impl AgyRuntime {
         Self::take_entry(entry).await
     }
 
-    async fn discard_kept_alive(&self, session_id: &str) {
-        if let Some(proc) = self.take_kept_alive(session_id).await {
+    async fn discard_kept_alive_with_pid(&self, session_id: &str) -> Option<u32> {
+        let entry = self
+            .kept_alive
+            .lock()
+            .expect("kept_alive poisoned")
+            .remove(session_id)?;
+        let pid = entry.pid;
+        if let Some(proc) = Self::take_entry(entry).await {
+            let actual_pid = proc.child.id().or(pid);
             proc.kill().await;
+            return actual_pid;
         }
+        pid
+    }
+
+    async fn discard_kept_alive(&self, session_id: &str) {
+        let _ = self.discard_kept_alive_with_pid(session_id).await;
     }
 
     async fn park_kept_alive(
@@ -474,6 +570,7 @@ impl AgyRuntime {
                 parked_cfg.unattended = true;
                 bridge.set_turn(&parked_cfg, &CancellationToken::new());
             }
+            let pid = proc.child.id();
             let task = tokio::spawn(watch_idle_agy(
                 pool_weak,
                 sid.clone(),
@@ -486,6 +583,7 @@ impl AgyRuntime {
                 sid,
                 KeptAliveEntry {
                     generation,
+                    pid,
                     take: Some(take_tx),
                     task,
                 },
@@ -898,6 +996,8 @@ impl AgyRuntime {
         agy_session: &str,
         prompt: Vec<Value>,
         cancel: &CancellationToken,
+        force_kill: &CancellationToken,
+        worker_pid: Option<u32>,
         steer_notify: &tokio::sync::Notify,
     ) -> PromptEnd {
         let session_id = config.session_id.as_str();
@@ -908,8 +1008,11 @@ impl AgyRuntime {
             )
             .await;
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        let mut last_activity_at = tokio::time::Instant::now();
         let mut inbound_open = true;
         loop {
+            let idle_hang_timeout = self.idle_hang_timeout();
+            let watchdog_deadline = last_activity_at + idle_hang_timeout;
             let deadline = async {
                 match cancel_deadline {
                     Some(d) => tokio::time::sleep_until(d).await,
@@ -918,9 +1021,16 @@ impl AgyRuntime {
             };
             tokio::select! {
                 biased;
+                _ = force_kill.cancelled() => {
+                    return PromptEnd::Cancelled;
+                }
                 _ = cancel.cancelled(), if cancel_deadline.is_none() => {
-                    let _ = conn.notify("session/cancel", json!({"sessionId": agy_session})).await;
-                    cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        conn.notify("session/cancel", json!({"sessionId": agy_session})),
+                    )
+                    .await;
+                    cancel_deadline = Some(tokio::time::Instant::now() + self.cancel_grace());
                 }
                 _ = deadline => return PromptEnd::Cancelled,
                 msg = inbound.recv(), if inbound_open => {
@@ -928,6 +1038,7 @@ impl AgyRuntime {
                         inbound_open = false;
                         continue;
                     };
+                    last_activity_at = tokio::time::Instant::now();
                     match msg.method.as_str() {
                         "session/update" => {
                             if let Some(update) = msg.params.get("update") {
@@ -945,11 +1056,13 @@ impl AgyRuntime {
                                     // Drop superseded receiver; agy immediately resolves the prior
                                     // prompt with `end_turn` on handoff and continues under next_rx.
                                     response = next_rx;
+                                    last_activity_at = tokio::time::Instant::now();
                                 }
                             }
                         }
                         "session/request_permission" => {
                             self.answer_permission(conn, msg, config, cancel).await;
+                            last_activity_at = tokio::time::Instant::now();
                         }
                         _ => {
                             if let Some(id) = msg.id {
@@ -964,6 +1077,42 @@ impl AgyRuntime {
                         .await
                     {
                         response = next_rx;
+                        last_activity_at = tokio::time::Instant::now();
+                    }
+                }
+                _ = tokio::time::sleep_until(watchdog_deadline), if cancel_deadline.is_none() => {
+                    let in_flight = acc.in_flight_tool_call_count();
+                    let waiting = self.is_waiting_for_input(session_id);
+                    if in_flight > 0 || waiting {
+                        tracing::debug!(
+                            session_id,
+                            worker_pid = ?worker_pid,
+                            in_flight_tool_calls = in_flight,
+                            waiting_for_input = waiting,
+                            "ACP idle-hang watchdog deferred while waiting on tool call or user input"
+                        );
+                        last_activity_at = tokio::time::Instant::now();
+                    } else {
+                        let idle_duration = last_activity_at.elapsed();
+                        let bot_id = self
+                            .store
+                            .get_bot_by_session_id(session_id)
+                            .ok()
+                            .flatten()
+                            .map(|b| b.id);
+                        tracing::warn!(
+                            session_id,
+                            bot_id = bot_id.as_deref().unwrap_or(""),
+                            worker_pid = ?worker_pid,
+                            idle_secs = idle_duration.as_secs(),
+                            idle_ms = idle_duration.as_millis() as u64,
+                            timeout_secs = idle_hang_timeout.as_secs(),
+                            "ACP turn idle-hang watchdog triggered; terminating wedged agy acp worker"
+                        );
+                        return PromptEnd::IdleHang {
+                            idle_duration,
+                            worker_pid,
+                        };
                     }
                 }
                 res = &mut response => {
@@ -1303,10 +1452,10 @@ impl AgentRuntime for AgyRuntime {
     }
 
     async fn cancel_session_resources(&self, session_id: &str) {
-        if let Ok(guard) = self.active_cancels.lock()
-            && let Some(token) = guard.get(session_id)
+        if let Ok(guard) = self.active_workers.lock()
+            && let Some(worker) = guard.get(session_id)
         {
-            token.cancel();
+            worker.cancel.cancel();
         }
         self.question_broker.cancel_session(session_id);
         self.approval_broker.cancel_session(session_id);
@@ -1343,12 +1492,20 @@ impl AgentRuntime for AgyRuntime {
         }
 
         let turn_cancel = cancel.child_token();
-        self.active_cancels
+        let force_kill = CancellationToken::new();
+        self.active_workers
             .lock()
-            .expect("active_cancels poisoned")
-            .insert(session_id.clone(), turn_cancel.clone());
-        let _cancel_guard = ActiveCancelGuard {
-            map: &self.active_cancels,
+            .expect("active_workers poisoned")
+            .insert(
+                session_id.clone(),
+                ActiveWorker {
+                    cancel: turn_cancel.clone(),
+                    force_kill: force_kill.clone(),
+                    pid: None,
+                },
+            );
+        let _worker_guard = ActiveWorkerGuard {
+            map: &self.active_workers,
             session_id: session_id.clone(),
         };
 
@@ -1515,6 +1672,17 @@ impl AgentRuntime for AgyRuntime {
             }
         };
 
+        let worker_pid = proc.child.id();
+        if let Ok(mut guard) = self.active_workers.lock()
+            && let Some(worker) = guard.get_mut(&session_id)
+        {
+            worker.pid = worker_pid;
+        }
+        if turn_cancel.is_cancelled() || force_kill.is_cancelled() {
+            let _ = proc.kill().await;
+            return self.finish_interrupted(&session_id).await;
+        }
+
         let agy_session_id = proc.key.external_session_id.clone();
         let outcome = self
             .drive_prompts(
@@ -1525,6 +1693,8 @@ impl AgentRuntime for AgyRuntime {
                 &agy_session_id,
                 user_messages,
                 &turn_cancel,
+                &force_kill,
+                worker_pid,
             )
             .await;
 
@@ -1637,6 +1807,11 @@ impl AgyRuntime {
                 )));
             }
         };
+        if let Ok(mut guard) = self.active_workers.lock()
+            && let Some(worker) = guard.get_mut(session_id)
+        {
+            worker.pid = child.id();
+        }
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1878,6 +2053,8 @@ impl AgyRuntime {
         agy_session: &str,
         user_messages: Vec<Message>,
         cancel: &CancellationToken,
+        force_kill: &CancellationToken,
+        worker_pid: Option<u32>,
     ) -> std::result::Result<StopReason, RpcError> {
         let session_id = config.session_id.as_str();
         let steer_notify = Arc::new(tokio::sync::Notify::new());
@@ -1903,6 +2080,8 @@ impl AgyRuntime {
                     agy_session,
                     prompt,
                     cancel,
+                    force_kill,
+                    worker_pid,
                     &steer_notify,
                 )
                 .await
@@ -1913,6 +2092,25 @@ impl AgyRuntime {
                             .await;
                     }
                     return Ok(StopReason::Interrupted);
+                }
+                PromptEnd::IdleHang {
+                    idle_duration,
+                    worker_pid,
+                } => {
+                    if let Some(msg) = acc.flush(None) {
+                        self.append_and_persist_message(session_id, history, msg)
+                            .await;
+                    }
+                    let pid_str = worker_pid
+                        .map(|p| format!(" (worker pid {p})"))
+                        .unwrap_or_default();
+                    return Err(RpcError {
+                        code: RPC_IDLE_HANG_TIMEOUT,
+                        message: format!(
+                            "{ACP_IDLE_HANG_ERROR_MARKER}: turn had no activity for {}s{pid_str}; terminated wedged agy acp worker",
+                            idle_duration.as_secs(),
+                        ),
+                    });
                 }
                 PromptEnd::Failed(err) => {
                     if let Some(msg) = acc.flush(None) {
@@ -3442,6 +3640,393 @@ for line in sys.stdin:
             .count();
         assert_eq!(user_count, 1, "EOT_RACE_MSG must be delivered exactly once");
         assert!(store.list_pending_messages(&session_id).unwrap().is_empty());
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_hang_watchdog_kills_wedged_worker_and_emits_error_and_turn_end() {
+        let dir = temp_dir("ti-agy-watchdog-hang");
+        let script_body = r#"#!/bin/sh
+DIR="$(dirname "$0")"
+echo "$$" >> "$DIR/pids.log"
+COUNT_FILE="$DIR/spawns.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/resume"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-wd-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      if [ "$N" -eq 1 ]; then
+        # Simulate agy acp deadlock: never send session/prompt response or updates.
+        :
+      else
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-wd-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh-worker-ok"}}}}'
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      fi ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        runtime.set_idle_hang_timeout(Duration::from_millis(200));
+
+        let mut events = runtime.event_sender().subscribe();
+        let mut history = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("wedge turn")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("idle-hang watchdog must fire promptly")
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            is_acp_idle_hang_message(&msg),
+            "expected idle-hang error marker, got: {msg}"
+        );
+
+        let mut saw_error = false;
+        let mut saw_turn_end_error = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                AgentEvent::Error { message, .. } if is_acp_idle_hang_message(&message) => {
+                    saw_error = true;
+                }
+                AgentEvent::TurnEnd {
+                    stop_reason: StopReason::Error,
+                    ..
+                } => {
+                    saw_turn_end_error = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_error, "expected AgentEvent::Error on idle-hang");
+        assert!(
+            saw_turn_end_error,
+            "expected AgentEvent::TurnEnd(Error) on idle-hang"
+        );
+
+        let pids: Vec<u32> = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 1);
+        assert!(
+            !pid_is_alive(pids[0]),
+            "wedged worker PID {} must be killed and reaped",
+            pids[0]
+        );
+
+        // Next turn must spawn a fresh worker (wedged worker was evicted from kept_alive).
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("second turn")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(matches!(
+            &history.last().unwrap().content[0],
+            ContentBlock::Text { text } if text == "fresh-worker-ok"
+        ));
+        let pids2: Vec<u32> = std::fs::read_to_string(dir.join("pids.log"))
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(pids2.len(), 2, "expected fresh spawn on second turn: {pids2:?}");
+        assert_ne!(pids2[0], pids2[1]);
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_hang_watchdog_does_not_fire_during_streaming_activity() {
+        let dir = temp_dir("ti-agy-watchdog-stream");
+        let script_body = r#"#!/bin/sh
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-stream-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      for i in 1 2 3 4; do
+        sleep 0.1
+        echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-stream-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"c$i-\"}}}}"
+      done
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        // Total stream time ~400ms > 250ms timeout, but gap between chunks (~100ms) < 250ms.
+        runtime.set_idle_hang_timeout(Duration::from_millis(250));
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("stream slowly")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("active streaming must reset idle-hang watchdog");
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(matches!(
+            &history.last().unwrap().content[0],
+            ContentBlock::Text { text } if text == "c1-c2-c3-c4-"
+        ));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_hang_watchdog_does_not_fire_while_tool_call_in_flight() {
+        let dir = temp_dir("ti-agy-watchdog-tool");
+        let script_body = r#"#!/bin/sh
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-tool-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-tool-1","update":{"sessionUpdate":"tool_call","toolCallId":"build-1","name":"run_command","title":"cargo build","status":"pending","rawInput":{"CommandLine":"cargo build"}}}}'
+      sleep 0.45
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-tool-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"build-1","status":"completed","rawOutput":{"output":"built ok","exit_code":0}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-tool-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"build complete"}}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        // Tool takes 450ms with zero intermediate notifications (> 180ms idle-hang timeout).
+        runtime.set_idle_hang_timeout(Duration::from_millis(180));
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("run long build")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("in-flight tool call must suppress idle-hang watchdog");
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(matches!(
+            &history.last().unwrap().content[0],
+            ContentBlock::Text { text } if text == "build complete"
+        ));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_hang_watchdog_does_not_fire_while_waiting_for_ask_user() {
+        let dir = temp_dir("ti-agy-watchdog-ask-user");
+        let release_file = dir.join("release.flag");
+        let script_body = format!(
+            r#"#!/bin/sh
+RELEASE="{}"
+id_of() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}" ;;
+    *'"method":"session/new"'*) echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agy-ask-1\"}}}}" ;;
+    *'"method":"session/set_'*) echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}" ;;
+    *'"method":"session/prompt"'*)
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-ask-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"asking"}}}}}}}}'
+      while [ ! -f "$RELEASE" ]; do sleep 0.05; done
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-ask-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":" answered"}}}}}}}}'
+      echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}" ;;
+  esac
+done
+"#,
+            release_file.display()
+        );
+        let script = write_script(&dir, &script_body);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        runtime.set_idle_hang_timeout(Duration::from_millis(180));
+
+        // Register a pending ask_user question on the session's QuestionBroker.
+        let qb = runtime.question_broker().unwrap();
+        let events_tx = runtime.event_sender();
+        let q_cancel = CancellationToken::new();
+        let q_sid = session_id.clone();
+        let q_id = new_id();
+        let q_id_for_answer = q_id.clone();
+        let q_handle = tokio::spawn({
+            let qb = qb.clone();
+            async move {
+                qb.ask(
+                    horsie_core::QuestionRequest {
+                        id: q_id,
+                        session_id: q_sid,
+                        tool_call_id: "tc-ask-1".into(),
+                        prompt: "Proceed?".into(),
+                        options: Vec::new(),
+                        allow_multiple: false,
+                        allow_freeform: true,
+                    },
+                    &events_tx,
+                    q_cancel,
+                )
+                .await
+            }
+        });
+
+        // Wait until question is registered as pending.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while qb.pending_for_session(&session_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("question should become pending");
+
+        // Release after 450ms (> 2x idle_hang_timeout) so the watchdog would have fired if not suppressed.
+        let release_clone = release_file.clone();
+        let qb_clone = qb.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = qb_clone.submit_answer(horsie_core::QuestionAnswer {
+                question_id: q_id_for_answer,
+                selected_options: Vec::new(),
+                freeform_text: Some("yes".into()),
+                declined: false,
+            });
+            std::fs::write(&release_clone, "go").unwrap();
+        });
+
+        let mut history = Vec::new();
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("need user input")],
+                CancellationToken::new(),
+            )
+            .await
+            .expect("waiting on ask_user must suppress idle-hang watchdog");
+        assert_eq!(stop, StopReason::EndTurn);
+        let _ = q_handle.await;
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_reset_worker_kills_wedged_active_worker_bypassing_cancel_grace() {
+        let dir = temp_dir("ti-agy-force-reset");
+        let script_body = r#"#!/bin/sh
+DIR="$(dirname "$0")"
+echo "$$" > "$DIR/worker.pid"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-wedge-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-wedge-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wedged"}}}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      # Intentionally ignore session/cancel to simulate a wedged worker.
+      ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        // Long cancel_grace so we prove force_reset_worker bypasses it.
+        runtime.set_cancel_grace(Duration::from_secs(30));
+
+        let mut events = runtime.event_sender().subscribe();
+        let rt_for_turn = runtime.clone();
+        let sid_for_turn = session_id.clone();
+        let dir_for_turn = dir.clone();
+        let turn_handle = tokio::spawn(async move {
+            let mut history = Vec::new();
+            rt_for_turn
+                .run_turn_with_messages(
+                    &run_config(&sid_for_turn, &dir_for_turn, PermissionMode::FullAuto),
+                    &mut history,
+                    vec![Message::user_text("wedge")],
+                    CancellationToken::new(),
+                )
+                .await
+        });
+
+        // Wait until worker emits "wedged" chunk so we know it is inside run_prompt.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(AgentEvent::TextDelta { delta, .. }) if delta == "wedged" => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("events closed"),
+                }
+            }
+        })
+        .await
+        .expect("expected 'wedged' delta");
+
+        let expected_pid: u32 = std::fs::read_to_string(dir.join("worker.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid_is_alive(expected_pid));
+
+        let killed_pid = runtime.force_reset_worker(&session_id).await;
+        assert_eq!(killed_pid, Some(expected_pid));
+
+        let stop = tokio::time::timeout(Duration::from_secs(2), turn_handle)
+            .await
+            .expect("force_reset_worker must bypass 30s cancel_grace")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop, StopReason::Interrupted);
+        assert!(
+            !pid_is_alive(expected_pid),
+            "wedged worker PID {expected_pid} must be dead after force_reset_worker"
+        );
 
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
