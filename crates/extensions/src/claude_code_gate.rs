@@ -810,6 +810,7 @@ fn evaluate_regular_session_bash_inner(
     let mut pre_cd_state_for_or: Option<(Vec<PathBuf>, bool)> = None;
     let mut safe_loop_vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut loop_var_stack: Vec<Option<String>> = Vec::new();
+    let mut ifs_modified = false;
 
     for stmt in statements {
         // In `cd <dir> || <fallback>`, `<fallback>` runs only when `cd` fails, so it executes
@@ -903,7 +904,15 @@ fn evaluate_regular_session_bash_inner(
 
         let mut next_pre_cd_for_or: Option<(Vec<PathBuf>, bool)> = None;
         let is_mutating = match &analyzed_stages {
-            None => true, // Fail-closed on parse errors / unbalanced quotes / complex constructs.
+            None => {
+                // Fail-closed on parse errors / unbalanced quotes / complex constructs:
+                // invalidate tracked loop variables since an unparsed statement may mutate them.
+                safe_loop_vars.clear();
+                if stmt.raw.contains("IFS") {
+                    ifs_modified = true;
+                }
+                true
+            }
             Some(stages) if stages.is_empty() => false,
             Some(stages) => {
                 let single_stage = stages.len() == 1;
@@ -924,6 +933,7 @@ fn evaluate_regular_session_bash_inner(
                             &st.leaked_from_subst,
                             vars,
                             &mut safe_loop_vars,
+                            &mut ifs_modified,
                             home,
                             data_dir_str,
                         );
@@ -936,6 +946,7 @@ fn evaluate_regular_session_bash_inner(
                         vars,
                         &mut safe_loop_vars,
                         &mut loop_var_stack,
+                        &mut ifs_modified,
                         exported_var_names,
                     ) {
                         StageOutcome::ReadOnly => {}
@@ -959,6 +970,13 @@ fn evaluate_regular_session_bash_inner(
                             }
                         }
                         StageOutcome::Mutating => {
+                            // Any mutating statement (e.g. `read`, `printf -v`, `mapfile`,
+                            // `unset`, `eval`, etc.) may mutate shell variables even before
+                            // `cd <own_bin>`, so invalidate all tracked safe loop variables.
+                            safe_loop_vars.clear();
+                            if stmt.raw.contains("IFS") {
+                                ifs_modified = true;
+                            }
                             all_read_only = false;
                         }
                     }
@@ -2276,6 +2294,7 @@ fn record_subst_leaked_vars(
     leaked: &[String],
     vars: &mut HashMap<String, Vec<String>>,
     safe_loop_vars: &mut HashMap<String, Vec<String>>,
+    ifs_modified: &mut bool,
     home: &str,
     data_dir_str: &str,
 ) {
@@ -2317,6 +2336,10 @@ fn record_subst_leaked_vars(
     {
         let var_name = &slice[1].text;
         safe_loop_vars.remove(var_name);
+        if var_name == "IFS" {
+            *ifs_modified = true;
+            safe_loop_vars.clear();
+        }
         for cand in leaked {
             record_var_values(vars, var_name, cand, home, data_dir_str);
         }
@@ -2331,6 +2354,10 @@ fn record_subst_leaked_vars(
     {
         for w in &slice[1..] {
             if let Some((name, rhs)) = parse_var_assignment(w) {
+                if name == "IFS" {
+                    *ifs_modified = true;
+                    safe_loop_vars.clear();
+                }
                 if rhs.contains(CMD_SUBST_PLACEHOLDER) {
                     safe_loop_vars.remove(name);
                     for cand in leaked {
@@ -2344,6 +2371,10 @@ fn record_subst_leaked_vars(
 
     for w in slice {
         if let Some((name, rhs)) = parse_var_assignment(w) {
+            if name == "IFS" {
+                *ifs_modified = true;
+                safe_loop_vars.clear();
+            }
             if rhs.contains(CMD_SUBST_PLACEHOLDER) {
                 safe_loop_vars.remove(name);
                 for cand in leaked {
@@ -2370,11 +2401,17 @@ fn is_safe_literal_for_word(word: &ParsedWord, ctx: &StageClassifyCtx<'_>) -> bo
     if word.has_unquoted_dollar
         || word.text.is_empty()
         || word.text.starts_with('-')
-        || word.text.starts_with('~')
+        || word.text.starts_with('+')
+        || word.text.starts_with('/')
         || word.text.contains(CMD_SUBST_PLACEHOLDER)
+        || !word
+            .text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        || Path::new(&word.text)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
         || word.text.contains("..")
-        || word.text.contains(['*', '?', '[', ']'])
-        || word.text.chars().any(char::is_whitespace)
     {
         return false;
     }
@@ -2398,6 +2435,7 @@ fn classify_and_track_stage(
     vars: &mut HashMap<String, Vec<String>>,
     safe_loop_vars: &mut HashMap<String, Vec<String>>,
     loop_var_stack: &mut Vec<Option<String>>,
+    ifs_modified: &mut bool,
     exported_var_names: &mut HashSet<String>,
 ) -> StageOutcome {
     // Strip leading unquoted shell control-flow keywords (`if`, `then`, `else`, `elif`,
@@ -2455,9 +2493,10 @@ fn classify_and_track_stage(
     }
 
     // Track `for <var> in <items...>` loop variable assignments.
-    // Only treat the `for` header as read-only (and bind `safe_loop_vars`) when every item
-    // is a safe literal word (no command substitution, no `$` expansion, no globs, no `..`
-    // path traversal, no foreign/root `bin/` or gate paths).
+    // Only treat the `for` header as read-only (and bind `safe_loop_vars`) when `IFS` has not
+    // been modified and every item is a safe literal relative filename token (no command
+    // substitution, no `$` expansion, no globs, no `..` path traversal, no foreign/root `bin/`
+    // or gate paths).
     if !slice[0].was_quoted
         && slice[0].text == "for"
         && slice.len() >= 3
@@ -2468,10 +2507,15 @@ fn classify_and_track_stage(
     {
         let var_name = &slice[1].text;
         let items = &slice[3..];
+        if var_name == "IFS" {
+            *ifs_modified = true;
+            safe_loop_vars.clear();
+        }
         for item in items {
             record_var_values(vars, var_name, &item.text, ctx.home, ctx.data_dir_str);
         }
-        let is_safe_header = !has_subst
+        let is_safe_header = !*ifs_modified
+            && !has_subst
             && !stage.has_dynamic_exec
             && !stage.has_unsafe_output_redirection()
             && !ctx.stmt_unknown_cwd
@@ -2507,17 +2551,27 @@ fn classify_and_track_stage(
                 && slice[1..]
                     .iter()
                     .any(|w| w.text.starts_with('-') && w.text.contains('x')));
+        // Declarations can shadow, alias (`-n`), or mutate variables; invalidate tracked
+        // safe loop variables conservatively.
+        safe_loop_vars.clear();
         for w in &slice[1..] {
             if let Some((name, rhs)) = parse_var_assignment(w) {
-                safe_loop_vars.remove(name);
+                if name == "IFS" {
+                    *ifs_modified = true;
+                }
                 record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
                 if is_export {
                     exported_var_names.insert(name.to_string());
                 }
-            } else if is_export && is_valid_shell_var_name(&w.text) {
-                // `export BIN` / `export "BIN"` / `declare -x 'BIN'` exposes an already-assigned
-                // or subsequently-assigned variable to child processes.
-                exported_var_names.insert(w.text.clone());
+            } else if is_valid_shell_var_name(&w.text) {
+                if w.text == "IFS" {
+                    *ifs_modified = true;
+                }
+                if is_export {
+                    // `export BIN` / `export "BIN"` / `declare -x 'BIN'` exposes an already-assigned
+                    // or subsequently-assigned variable to child processes.
+                    exported_var_names.insert(w.text.clone());
+                }
             }
         }
         pop_done(done_count, loop_var_stack, safe_loop_vars);
@@ -2533,6 +2587,10 @@ fn classify_and_track_stage(
     while cmd_idx < slice.len() {
         if let Some((name, rhs)) = parse_var_assignment(&slice[cmd_idx]) {
             safe_loop_vars.remove(name);
+            if name == "IFS" {
+                *ifs_modified = true;
+                safe_loop_vars.clear();
+            }
             record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
             cmd_idx += 1;
         } else {
@@ -2612,10 +2670,12 @@ fn classify_and_track_stage(
 
     let is_ro = match prog {
         "[" | "[[" | "test" | "true" | "false" | ":" | "ls" | "cat" | "head" | "tail" | "echo"
-        | "printf" | "stat" | "file" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df"
-        | "du" | "ps" | "wc" | "tree" | "readlink" | "realpath" | "basename" | "dirname" | "id"
-        | "printenv" | "cut" | "tr" | "diff" | "cmp" | "md5" | "md5sum" | "shasum"
-        | "sha256sum" | "cksum" | "rg" | "grep" | "egrep" | "fgrep" | "jq" => true,
+        | "stat" | "file" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df" | "du" | "ps"
+        | "wc" | "tree" | "readlink" | "realpath" | "basename" | "dirname" | "id" | "printenv"
+        | "cut" | "tr" | "diff" | "cmp" | "md5" | "md5sum" | "shasum" | "sha256sum" | "cksum"
+        | "rg" | "grep" | "egrep" | "fgrep" | "jq" => true,
+        // `printf -v <var>` mutates shell variables -> never treat as read-only.
+        "printf" => !has_subst && is_read_only_printf_command(&slice[cmd_idx + 1..]),
         // Flag-dependent commands: never classify as read-only when arguments contain `$(...)`
         // (prevents flag smuggling like `find <protected> $(echo -delete)` or `curl $(echo -o) ...`).
         "env" => !has_subst && args.is_empty(),
@@ -2652,6 +2712,7 @@ fn classify_and_track_stage(
                     &slice[cmd_idx + 1..],
                     ctx,
                     safe_loop_vars,
+                    *ifs_modified,
                 )
         }
         _ => false,
@@ -2663,6 +2724,27 @@ fn classify_and_track_stage(
     } else {
         StageOutcome::Mutating
     }
+}
+
+/// Returns `true` ONLY for `printf` invocations that do not use `-v` (variable assignment)
+/// or dynamic option flags.
+fn is_read_only_printf_command(word_args: &[ParsedWord]) -> bool {
+    for w in word_args {
+        if w.text == "--" {
+            return !w.has_unquoted_dollar;
+        }
+        if w.text.starts_with('-') && w.text != "-" {
+            // Reject `-v`, `-v<var>`, and any unknown option flags.
+            return false;
+        }
+        if w.has_unquoted_dollar {
+            // Reject unquoted `$VAR` in leading option position (e.g. `F=-v; printf $F ...`).
+            return false;
+        }
+        // First non-option argument is the format string; remaining args are values.
+        return true;
+    }
+    true
 }
 
 /// Strictly expands ONLY exact `$var` or `${var}` references for variables bound in
@@ -2761,6 +2843,7 @@ fn is_read_only_shell_syntax_check(
     word_args: &[ParsedWord],
     ctx: &StageClassifyCtx<'_>,
     safe_loop_vars: &HashMap<String, Vec<String>>,
+    ifs_modified: bool,
 ) -> bool {
     if ctx.stmt_unknown_cwd || word_args.is_empty() {
         return false;
@@ -2790,7 +2873,7 @@ fn is_read_only_shell_syntax_check(
             i += 1;
             continue;
         }
-        if w.text.starts_with('-') {
+        if w.text.starts_with('-') || w.text.starts_with('+') {
             return false;
         }
         break;
@@ -2803,13 +2886,17 @@ fn is_read_only_shell_syntax_check(
     let script_word = &word_args[i];
     if script_word.text.is_empty()
         || script_word.text == "-"
-        || (!saw_double_dash && script_word.text.starts_with('-'))
+        || (!saw_double_dash
+            && (script_word.text.starts_with('-') || script_word.text.starts_with('+')))
         || script_word.text.contains(CMD_SUBST_PLACEHOLDER)
     {
         return false;
     }
 
     let expanded_targets = if script_word.has_unquoted_dollar {
+        if ifs_modified {
+            return false;
+        }
         let Some(expanded) = expand_safe_loop_vars_strict(
             &script_word.text,
             safe_loop_vars,
@@ -2837,6 +2924,7 @@ fn is_read_only_shell_syntax_check(
     for target in &expanded_targets {
         if target.is_empty()
             || target == "-"
+            || (!saw_double_dash && (target.starts_with('-') || target.starts_with('+')))
             || contains_unexpanded_var(target)
             || target.contains(CMD_SUBST_PLACEHOLDER)
             || target.contains(['*', '?', '[', ']'])
@@ -5983,6 +6071,11 @@ mod tests {
                 "cd {} && for f in appshelf helper; do diff -u /tmp/bin-bak/\"$f.sh\" \"$f.sh\" || true; done",
                 own_bin.display()
             ),
+            // Safe printf (no -v) inside a read-only for loop
+            format!(
+                "cd {} && for f in appshelf helper; do bash -n \"$f.sh\" && printf '%s ok\\n' \"$f\"; done",
+                own_bin.display()
+            ),
         ];
 
         for cmd in allowed_cmds {
@@ -6134,6 +6227,32 @@ mod tests {
             format!(
                 "bash -n {}",
                 bot_a.bot_dir.join("readonly-bin.json").display()
+            ),
+            // Security review critical bypass regressions:
+            // 1. `printf -v` mutating loop var + unquoted `$f` + `+n`
+            format!(
+                "cd {} && for f in appshelf; do printf -v f '%s' '+n /tmp/evil.sh'; bash -n $f; done",
+                own_bin.display()
+            ),
+            // 2. `read` mutating loop var before `cd <own_bin>` + unquoted `$f` + `+n`
+            format!(
+                "for f in appshelf; do read f <<< '+n /tmp/evil.sh'; cd {}; bash -n $f; done",
+                own_bin.display()
+            ),
+            // 3. `IFS` reassignment + unquoted `$f` word-splitting + `+n`
+            format!(
+                "cd {} && IFS=: && for f in +n:/tmp/evil.sh; do bash -n $f; done",
+                own_bin.display()
+            ),
+            // Additional defense-in-depth variants: IFS modified before cd, direct `+n`, `unset`
+            format!(
+                "IFS=:; cd {} && for f in appshelf; do bash -n $f.sh; done",
+                own_bin.display()
+            ),
+            format!("cd {} && bash -n +n appshelf.sh", own_bin.display()),
+            format!(
+                "cd {} && for f in appshelf; do unset f; bash -n $f; done",
+                own_bin.display()
             ),
         ];
 
