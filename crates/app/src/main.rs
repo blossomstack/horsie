@@ -7,6 +7,7 @@ mod computer_control;
 mod drafts;
 mod issue_autocomplete;
 mod notifications;
+mod onboarding;
 mod pages;
 mod quick_switcher;
 mod server_bridge;
