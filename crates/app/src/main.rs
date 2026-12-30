@@ -248,81 +248,19 @@ fn main() {
     // Closure owned by main.rs to start the embedded in-process horsie-server on demand
     // (on boot in Local Mode, or if the user switches back from Remote Mode to Local Mode).
     // TiApp itself holds ZERO SessionStore / MetricsStore / McpManager / Agent handles!
-    let local_server_starter: LocalServerStarter = {
-        let data_dir = data_dir.clone();
-        let store = store.clone();
-        let metrics = metrics.clone();
-        let providers = providers.clone();
-        let local_engine = local_engine.clone();
-        let extension_names = extension_names.clone();
-        let state_changes_tx = state_changes_tx.clone();
-        let server_settings = server_settings.clone();
-        let desktop_notifications_enabled = desktop_notifications_enabled.clone();
-        let desktop_notif_tx = desktop_notif_tx.clone();
-        Arc::new(
-            move |server_config: &ServerConnectionConfig, explicit_token: Option<String>| {
-                let engine = local_engine.get_or_init(|| {
-                    build_local_engine(
-                        store.clone(),
-                        metrics.clone(),
-                        providers.clone(),
-                        server_settings.clone(),
-                        state_changes_tx.clone(),
-                    )
-                });
-                let _ = extension_names.set(engine.extensions.extension_names());
-                let server_settings = server_settings.clone();
-                let data_dir = data_dir.clone();
-                let store = store.clone();
-                let metrics = metrics.clone();
-                let mcp_manager = engine.mcp_manager.clone();
-                let providers = providers.clone();
-                let extensions = engine.extensions.clone();
-                let agent = engine.agent.clone();
-                let admin_ctx = engine.admin_ctx.clone();
-                let state_rx = state_changes_tx.subscribe();
-                let hook_enabled = desktop_notifications_enabled.clone();
-                let hook_tx = desktop_notif_tx.clone();
-                let server_state = ServerState::from_shared_components(
-                    data_dir.clone(),
-                    store,
-                    metrics,
-                    mcp_manager,
-                    providers,
-                    extensions,
-                    agent,
-                    server_settings,
-                    true,
-                );
-                server_state
-                    .set_server_mode(horsie_server::server_control::ServerRunMode::DesktopLocal);
-                server_state.bind_admin_context(&admin_ctx);
-                server_state.spawn_ti_state_bridge(state_rx, false);
-                server_state.notifications.set_local_hook(
-                    "desktop",
-                    Arc::new(move || hook_enabled.load(Ordering::Relaxed)),
-                    Arc::new(move |payload, severity| {
-                        hook_tx
-                            .unbounded_send(notifications::DesktopNotificationEvent {
-                                payload,
-                                severity,
-                            })
-                            .map_err(|_| "desktop notification receiver closed".to_string())
-                    }),
-                );
-                let token = explicit_token.or_else(|| {
-                    server_config
-                        .local_token
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                        .map(str::to_string)
-                });
-                start_embedded_server_with_state(server_state, &data_dir, token, false)
-                    .map(Arc::new)
-            },
-        )
-    };
+    let local_server_starter = build_local_server_starter(
+        runtime.clone(),
+        data_dir.clone(),
+        store.clone(),
+        metrics.clone(),
+        providers.clone(),
+        local_engine.clone(),
+        extension_names.clone(),
+        state_changes_tx.clone(),
+        server_settings.clone(),
+        desktop_notifications_enabled.clone(),
+        desktop_notif_tx.clone(),
+    );
 
     // Start zero-TCP in-process embedded server in Local mode (default),
     // and optionally bind its TCP listener if upgraded with a fixed bind address,
@@ -580,6 +518,89 @@ pub type LocalServerStarter = Arc<
         + Sync,
 >;
 
+#[allow(clippy::too_many_arguments)]
+fn build_local_server_starter(
+    runtime: Arc<tokio::runtime::Runtime>,
+    data_dir: std::path::PathBuf,
+    store: Arc<SessionStore>,
+    metrics: Arc<dyn MetricsStore>,
+    providers: Arc<ProviderRegistry>,
+    local_engine: Arc<OnceLock<LocalEngine>>,
+    extension_names: Arc<OnceLock<Vec<String>>>,
+    state_changes_tx: tokio::sync::broadcast::Sender<TiStateChange>,
+    server_settings: Arc<SettingsService>,
+    desktop_notifications_enabled: Arc<AtomicBool>,
+    desktop_notif_tx: futures::channel::mpsc::UnboundedSender<
+        notifications::DesktopNotificationEvent,
+    >,
+) -> LocalServerStarter {
+    Arc::new(
+        move |server_config: &ServerConnectionConfig, explicit_token: Option<String>| {
+            // The main/GPUI thread has no active Tokio context; ServerState::from_shared_components
+            // and spawn_ti_state_bridge both call tokio::spawn.
+            let _guard = runtime.enter();
+            let engine = local_engine.get_or_init(|| {
+                build_local_engine(
+                    store.clone(),
+                    metrics.clone(),
+                    providers.clone(),
+                    server_settings.clone(),
+                    state_changes_tx.clone(),
+                )
+            });
+            let _ = extension_names.set(engine.extensions.extension_names());
+            let server_settings = server_settings.clone();
+            let data_dir = data_dir.clone();
+            let store = store.clone();
+            let metrics = metrics.clone();
+            let mcp_manager = engine.mcp_manager.clone();
+            let providers = providers.clone();
+            let extensions = engine.extensions.clone();
+            let agent = engine.agent.clone();
+            let admin_ctx = engine.admin_ctx.clone();
+            let state_rx = state_changes_tx.subscribe();
+            let hook_enabled = desktop_notifications_enabled.clone();
+            let hook_tx = desktop_notif_tx.clone();
+            let server_state = ServerState::from_shared_components(
+                data_dir.clone(),
+                store,
+                metrics,
+                mcp_manager,
+                providers,
+                extensions,
+                agent,
+                server_settings,
+                true,
+            );
+            server_state
+                .set_server_mode(horsie_server::server_control::ServerRunMode::DesktopLocal);
+            server_state.bind_admin_context(&admin_ctx);
+            server_state.spawn_ti_state_bridge(state_rx, false);
+            server_state.notifications.set_local_hook(
+                "desktop",
+                Arc::new(move || hook_enabled.load(Ordering::Relaxed)),
+                Arc::new(move |payload, severity| {
+                    hook_tx
+                        .unbounded_send(notifications::DesktopNotificationEvent {
+                            payload,
+                            severity,
+                        })
+                        .map_err(|_| "desktop notification receiver closed".to_string())
+                }),
+            );
+            let token = explicit_token.or_else(|| {
+                server_config
+                    .local_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+            });
+            start_embedded_server_with_state(server_state, &data_dir, token, false).map(Arc::new)
+        },
+    )
+}
+
 /// The in-process engine behind Local mode's embedded server.
 struct LocalEngine {
     extensions: Arc<ExtensionHost>,
@@ -709,5 +730,79 @@ mod tests {
                 .unwrap_or_else(|| panic!("custom asset {custom} missing from TiAssets"));
             assert!(!bytes.is_empty(), "custom asset {custom} resolved to empty bytes");
         }
+    }
+
+    #[test]
+    fn local_server_starter_works_outside_tokio_runtime() {
+        use super::*;
+
+        let dir = std::env::temp_dir().join(format!(
+            "horsie-local-server-starter-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime"),
+        );
+        let store = SessionStore::open(&dir).expect("open session store");
+        let metrics: Arc<dyn MetricsStore> =
+            SqliteMetricsStore::open_in_data_dir(&dir).expect("open metrics store");
+        store.set_metrics_store(metrics.clone());
+        let providers = ProviderRegistry::new();
+        let (state_changes_tx, _) = tokio::sync::broadcast::channel::<TiStateChange>(16);
+        let server_settings =
+            SettingsService::load(store.clone(), providers.clone(), state_changes_tx.clone());
+        let local_engine = Arc::new(OnceLock::new());
+        let extension_names = Arc::new(OnceLock::new());
+        let desktop_notifications_enabled = Arc::new(AtomicBool::new(false));
+        let (desktop_notif_tx, _desktop_notif_rx) =
+            futures::channel::mpsc::unbounded::<notifications::DesktopNotificationEvent>();
+
+        let starter = build_local_server_starter(
+            runtime.clone(),
+            dir.clone(),
+            store,
+            metrics,
+            providers,
+            local_engine.clone(),
+            extension_names,
+            state_changes_tx,
+            server_settings,
+            desktop_notifications_enabled,
+            desktop_notif_tx,
+        );
+
+        let config = ServerConnectionConfig::default();
+        // Invoke from a plain OS thread with no active Tokio runtime context,
+        // matching startup in main() and mode switching on the GPUI thread.
+        let handle = std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test thread must not have an active Tokio runtime"
+            );
+            starter(&config, Some("test-local-token".to_string()))
+        })
+        .join()
+        .expect("starter thread should not panic")
+        .expect("local embedded server should start");
+
+        runtime.block_on(async {
+            handle
+                .client()
+                .health()
+                .await
+                .expect("in-process /api/v1/health should succeed");
+            let _ = handle.stop_remote_listener().await;
+            handle.state.graceful_shutdown().await;
+            if let Some(engine) = local_engine.get() {
+                engine.mcp_manager.stop_all().await;
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
