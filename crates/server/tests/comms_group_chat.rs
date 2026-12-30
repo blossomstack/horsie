@@ -2445,3 +2445,109 @@ async fn comms_get_attachment_serves_inline_base64_session_image() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn comms_live_sse_inline_image_is_fetchable_before_jsonl_flush() {
+    use base64::Engine as _;
+    use reqwest::header;
+
+    let dir = TempDir::new("ti-comms-live-inline-race");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let state = handle.state.clone();
+    let store = state.store.clone();
+
+    let space = store.create_space("LivePhotos").expect("create space");
+    let bot = store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .expect("ensure bot");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let jpeg_bytes = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x99,
+    ];
+    let live_att_id = "990E8400-E29B-41D4-A716-446655440010";
+
+    // Send a live message with an inline base64 ContentBlock::Image (no disk upload, source_path: None).
+    let req_body = horsie_api::sessions::SendMessageRequest::new(
+        String::new(),
+        None,
+        Some(vec![
+            horsie_api::sessions::ContentBlock::Text(horsie_api::sessions::TextBlock::new(
+                "Live photo".to_string(),
+            )),
+            horsie_api::sessions::ContentBlock::Image(horsie_api::sessions::ImageAttachment::new(
+                live_att_id.to_string(),
+                "image/jpeg".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes),
+                Some("photo.jpg".to_string()),
+                None,
+            )),
+        ]),
+        None,
+    );
+    let send_resp = http
+        .post(format!("{base_url}/api/v1/sessions/{}/messages", bot.session_id))
+        .bearer_auth("test-token")
+        .json(&req_body)
+        .send()
+        .await
+        .expect("send live inline image message");
+    assert_eq!(send_resp.status().as_u16(), 202);
+
+    // Wait for the live CommsFeedItemCreated SSE event carrying our attachment ID.
+    let _ev = next_matching(&mut sse_rx, |ev| {
+        matches!(
+            ev,
+            ServerEvent::CommsFeedItemCreated(e)
+                if e.item
+                    .attachments
+                    .as_ref()
+                    .is_some_and(|atts| atts.iter().any(|a| a.id == live_att_id))
+        )
+    })
+    .await;
+
+    // Immediately fetch via GET /api/v1/comms/attachments/{id} on SSE arrival — must return 200 OK
+    // without racing JSONL persistence.
+    let get_live = http
+        .get(format!("{base_url}/api/v1/comms/attachments/{live_att_id}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get live inline image on sse arrival");
+    assert_eq!(get_live.status().as_u16(), 200);
+    assert_eq!(
+        get_live.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
+    assert_eq!(
+        get_live
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        get_live
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "inline; filename=\"photo.jpg\""
+    );
+    assert_eq!(
+        get_live.bytes().await.expect("read live jpeg bytes").as_ref(),
+        jpeg_bytes.as_slice()
+    );
+
+    let _ = handle.shutdown().await;
+}

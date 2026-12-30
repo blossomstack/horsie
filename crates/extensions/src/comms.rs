@@ -1454,7 +1454,7 @@ impl SessionStore {
         }
 
         let needle = format!("\"{id}\"");
-        let candidates: Vec<(String, String)> = {
+        let (session_order, session_msg_ids): (Vec<String>, HashMap<String, BTreeSet<String>>) = {
             let conn = self.lock_db();
             let mut stmt = conn
                 .prepare(
@@ -1483,8 +1483,8 @@ impl SessionStore {
                     AgentError::Storage(format!("failed to query comms inline attachments: {e}"))
                 })?;
 
-            let mut matched = Vec::new();
-            let mut seen = BTreeSet::new();
+            let mut order = Vec::new();
+            let mut by_session: HashMap<String, BTreeSet<String>> = HashMap::new();
             for row in rows {
                 let (msg_id, session_id, attachments_json) = row.map_err(|e| {
                     AgentError::Storage(format!("failed to read comms inline attachment row: {e}"))
@@ -1492,17 +1492,20 @@ impl SessionStore {
                 if let Ok(attachments) =
                     serde_json::from_str::<Vec<CommsAttachmentRecord>>(&attachments_json)
                 {
-                    if attachments.iter().any(|att| att.id == id)
-                        && seen.insert((msg_id.clone(), session_id.clone()))
-                    {
-                        matched.push((msg_id, session_id));
+                    if attachments.iter().any(|att| att.id == id) {
+                        let entry = by_session.entry(session_id.clone()).or_insert_with(|| {
+                            order.push(session_id);
+                            BTreeSet::new()
+                        });
+                        entry.insert(msg_id);
                     }
                 }
             }
-            matched
+            (order, by_session)
         };
 
-        for (message_id, session_id) in candidates {
+        for session_id in session_order {
+            let preferred_ids = &session_msg_ids[&session_id];
             if let Some(meta) = self.get_session(&session_id)? {
                 if meta.jsonl_path.exists() {
                     let file = File::open(&meta.jsonl_path)?;
@@ -1519,7 +1522,7 @@ impl SessionStore {
                         {
                             if let Some(found) = extract_inline_attachment_from_message(&message, id)
                             {
-                                if message.id == message_id {
+                                if preferred_ids.contains(&message.id) {
                                     return Ok(Some(found));
                                 }
                                 if fallback.is_none() {
@@ -1539,7 +1542,7 @@ impl SessionStore {
                 let mut fallback: Option<InlineCommsAttachment> = None;
                 for message in &pending {
                     if let Some(found) = extract_inline_attachment_from_message(message, id) {
-                        if message.id == message_id {
+                        if preferred_ids.contains(&message.id) {
                             return Ok(Some(found));
                         }
                         if fallback.is_none() {
