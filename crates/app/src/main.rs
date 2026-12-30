@@ -22,7 +22,7 @@ use app::TiApp;
 use gpui::{
     App, AssetSource, Bounds, SharedString, WindowBounds, WindowOptions, prelude::*, px, size,
 };
-use gpui_kit::assets::Assets;
+use gpui_kit::assets::AllAssets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use horsie_client::TiClient;
 use horsie_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
@@ -71,11 +71,11 @@ impl AssetSource for TiAssets {
         if path == "icons/ti.svg" {
             return Ok(Some(Cow::Borrowed(TI_ICON_SVG)));
         }
-        Assets.load(path)
+        AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Assets.list(path)
+        AllAssets.list(path)
     }
 }
 
@@ -445,9 +445,6 @@ fn main() {
         let local_server_starter = local_server_starter.clone();
         let state_changes_tx = state_changes_tx.clone();
 
-        let mut titlebar = TitleBar::title_bar_options();
-        titlebar.title = Some(SharedString::from(window_title.clone()));
-
         let mut tray_rx = Some(tray_rx);
         let mut desktop_notif_rx = Some(desktop_notif_rx);
         let mut notif_click_rx = Some(notif_click_rx);
@@ -455,8 +452,7 @@ fn main() {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(titlebar),
-                ..Default::default()
+                ..TitleBar::window_options()
             },
             cx,
             move |window, cx| {
@@ -571,5 +567,80 @@ fn build_local_engine(
         agent,
         mcp_manager,
         admin_ctx,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TiAssets;
+    use gpui::AssetSource;
+    use gpui_kit::component::{IconName, IconNamed};
+
+    #[test]
+    fn all_used_icon_names_resolve_in_ti_assets() {
+        let icons = [
+            IconName::ArrowLeft,
+            IconName::ArrowUp,
+            IconName::Bot,
+            IconName::Calendar,
+            IconName::Check,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::ChevronUp,
+            IconName::CircleCheck,
+            IconName::CircleX,
+            IconName::Close,
+            IconName::Copy,
+            IconName::Delete,
+            IconName::File,
+            IconName::FileText,
+            IconName::Folder,
+            IconName::FolderOpen,
+            IconName::Inbox,
+            IconName::Info,
+            IconName::LoaderCircle,
+            IconName::Plus,
+            IconName::Redo2,
+            IconName::Search,
+            IconName::Settings,
+            IconName::Settings2,
+            IconName::SquareTerminal,
+            IconName::WindowClose,
+            IconName::WindowMinimize,
+            IconName::WindowRestore,
+        ];
+
+        for icon in icons {
+            let path = icon.path();
+            let loaded = TiAssets
+                .load(path.as_ref())
+                .unwrap_or_else(|e| panic!("failed to load icon ({path}): {e}"));
+            let bytes = loaded
+                .unwrap_or_else(|| panic!("icon ({path}) missing from TiAssets"));
+            assert!(!bytes.is_empty(), "icon ({path}) resolved to empty bytes");
+        }
+
+        let extra_icons = [
+            gpui_kit::assets::IconName::ListTodo,
+            gpui_kit::assets::IconName::MessageSquare,
+            gpui_kit::assets::IconName::Pencil,
+        ];
+        for icon in extra_icons {
+            let path = icon.path();
+            let loaded = TiAssets
+                .load(path.as_ref())
+                .unwrap_or_else(|e| panic!("failed to load icon ({path}): {e}"));
+            let bytes = loaded
+                .unwrap_or_else(|| panic!("icon ({path}) missing from TiAssets"));
+            assert!(!bytes.is_empty(), "icon ({path}) resolved to empty bytes");
+        }
+
+        for custom in ["icons/brain.svg", "icons/ti.svg"] {
+            let bytes = TiAssets
+                .load(custom)
+                .unwrap_or_else(|e| panic!("failed to load custom asset {custom}: {e}"))
+                .unwrap_or_else(|| panic!("custom asset {custom} missing from TiAssets"));
+            assert!(!bytes.is_empty(), "custom asset {custom} resolved to empty bytes");
+        }
     }
 }

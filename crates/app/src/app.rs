@@ -664,24 +664,6 @@ fn native_option_index(options: &[ModelOption], target: Option<&AgentTarget>) ->
         .map(IndexPath::new)
 }
 
-/// `options` behind a blank first entry meaning "no target: follow the default".
-fn with_default_option(options: &[ModelOption], label: &'static str) -> Vec<ModelOption> {
-    let mut out = vec![ModelOption {
-        value: (String::new(), String::new()),
-        label: SharedString::from(label),
-    }];
-    out.extend(options.iter().cloned());
-    out
-}
-
-/// Selection in a [`with_default_option`] list: the default entry when `target` is `None`.
-fn default_or_native_index(options: &[ModelOption], target: Option<&AgentTarget>) -> Option<IndexPath> {
-    match target {
-        None => Some(IndexPath::new(0)),
-        Some(_) => native_option_index(options, target),
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OptionalThinkingOption {
     level: Option<ThinkingLevel>,
@@ -1177,12 +1159,10 @@ enum OptimisticSendOutcome {
 fn apply_optimistic_user_messages(
     run: &mut SessionRunState,
     active_messages: Option<&mut Vec<Message>>,
-    ti_messages: Option<&mut Vec<Message>>,
     user_messages: Vec<Message>,
 ) -> (bool, Vec<(Message, bool)>) {
     let was_running = run.is_running;
     let mut active_messages = active_messages;
-    let mut ti_messages = ti_messages;
     let mut planned = Vec::with_capacity(user_messages.len());
 
     for (idx, msg) in user_messages.into_iter().enumerate() {
@@ -1204,11 +1184,6 @@ fn apply_optimistic_user_messages(
             {
                 msgs.push(msg.clone());
             }
-            if let Some(ref mut jmsgs) = ti_messages
-                && !jmsgs.iter().any(|m| m.id == msg.id)
-            {
-                jmsgs.push(msg.clone());
-            }
         } else if !run.pending_messages.iter().any(|m| m.id == msg.id) {
             run.pending_messages.push(msg.clone());
         }
@@ -1223,7 +1198,6 @@ fn apply_optimistic_user_messages(
 fn reconcile_optimistic_send_outcome(
     run: &mut SessionRunState,
     active_messages: Option<&mut Vec<Message>>,
-    ti_messages: Option<&mut Vec<Message>>,
     outcome: OptimisticSendOutcome,
 ) {
     match outcome {
@@ -1245,9 +1219,6 @@ fn reconcile_optimistic_send_outcome(
                 if let Some(msgs) = active_messages {
                     msgs.retain(|m| m.id != msg.id);
                 }
-                if let Some(jmsgs) = ti_messages {
-                    jmsgs.retain(|m| m.id != msg.id);
-                }
                 if !run.pending_messages.iter().any(|m| m.id == msg.id) {
                     run.pending_messages.push(msg);
                 }
@@ -1258,12 +1229,7 @@ fn reconcile_optimistic_send_outcome(
                 if let Some(msgs) = active_messages
                     && !msgs.iter().any(|m| m.id == msg.id)
                 {
-                    msgs.push(msg.clone());
-                }
-                if let Some(jmsgs) = ti_messages
-                    && !jmsgs.iter().any(|m| m.id == msg.id)
-                {
-                    jmsgs.push(msg);
+                    msgs.push(msg);
                 }
             }
         }
@@ -1277,9 +1243,6 @@ fn reconcile_optimistic_send_outcome(
             run.pending_messages.retain(|m| m.id != msg_id);
             if let Some(msgs) = active_messages {
                 msgs.retain(|m| m.id != msg_id);
-            }
-            if let Some(jmsgs) = ti_messages {
-                jmsgs.retain(|m| m.id != msg_id);
             }
             if !optimistic_queued && !was_running_before_send {
                 run.is_running = false;
@@ -1516,8 +1479,6 @@ impl Render for DraggedIssuePreview {
 enum IssueAutocompleteTarget {
     /// Main composer shared by coding sessions (`ActiveView::Chat`) and Space Bots (`ActiveView::Bot`).
     MainComposer,
-    /// Floating Ti Agent assistant panel composer.
-    TiComposer,
     /// Issue detail modal comment input.
     IssueComment,
     /// Comms view composer.
@@ -1646,15 +1607,9 @@ pub struct TiApp {
     space_memory_dir: PathBuf,
     space_plugins_dir: PathBuf,
 
-    // Built-in floating Ti Agent bot (the root space's maintainer)
+    // Built-in Horsie root bot (the root space's maintainer)
     ti_bot: BotMeta,
     bot_avatar_cache: BotAvatarCache,
-    ti_panel_open: bool,
-    ti_messages: Vec<Message>,
-    ti_scroll_handle: ScrollHandle,
-    ti_composer_input: Entity<TextareaState>,
-    ti_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
-    ti_question_input: Entity<InputState>,
 
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
@@ -2125,7 +2080,7 @@ impl TiApp {
             })
         });
 
-        let (initial_view, active_bot, active_session, messages, mut initial_session_runs) =
+        let (initial_view, active_bot, active_session, messages, initial_session_runs) =
             if let Some(view) = initial_session_view {
                 let is_running = view.session.is_running;
                 let sess = from_api_session(view.session);
@@ -2966,13 +2921,7 @@ impl TiApp {
                 )
             };
 
-        // Initialize the built-in Ti Agent bot from WorkspaceResponse (or fallback placeholder when disconnected)
-        let ti_candidate_models = Self::build_candidate_model_options(
-            &vertex_cfg,
-            &openai_cfg,
-            &custom_openai,
-            &anthropic_cfg,
-        );
+        // Initialize the built-in Horsie bot from WorkspaceResponse (or fallback placeholder when disconnected)
         let ti_bot = root_bot_opt.unwrap_or_else(|| BotMeta {
             id: "ti".to_string(),
             space_id: horsie_extensions::ROOT_SPACE_ID.to_string(),
@@ -2989,31 +2938,6 @@ impl TiApp {
             updated_at: Utc::now(),
             avatar_version: None,
         });
-        let ti_messages: Vec<Message> = initial_client
-            .as_ref()
-            .and_then(|c| {
-                runtime
-                    .block_on(c.get_session_view(&ti_bot.session_id, Some(100), None, false))
-                    .ok()
-            })
-            .map(|view| {
-                if view.session.is_running {
-                    initial_session_runs
-                        .entry(ti_bot.session_id.clone())
-                        .or_default()
-                        .is_running = true;
-                }
-                view.messages.into_iter().map(from_api_message).collect()
-            })
-            .unwrap_or_default();
-        let ti_composer_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 6)
-                .placeholder("Ask Horsie to manage spaces, models, bots, settings…")
-        });
-        let ti_question_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type an answer and press Enter…")
-        });
         let page_qa_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
@@ -3028,51 +2952,6 @@ impl TiApp {
             })
             .map(|list| list.into_iter().map(|s| (s.id.clone(), s)).collect())
             .unwrap_or_default();
-        let ti_model_opts = with_default_option(&ti_candidate_models, "Global default");
-        let ti_model_ix = default_or_native_index(&ti_model_opts, ti_bot.target.as_ref());
-        let ti_model_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(ti_model_opts),
-                ti_model_ix,
-                window,
-                cx,
-            )
-        });
-
-        let sub_ti_model = cx.subscribe_in(
-            &ti_model_select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<ModelOption>>, _window, cx| {
-                if let SelectEvent::Confirm(Some((provider_id, model_id))) = event {
-                    // The blank option is "Global default": the bot follows it.
-                    this.ti_bot.target = (!provider_id.is_empty())
-                        .then(|| AgentTarget::native(provider_id.clone(), model_id.clone()));
-                    this.update_bot_via_client(
-                        &this.ti_bot.id.clone(),
-                        UpdateBotRequest::new(
-                            None,
-                            None,
-                            this.ti_bot.target.as_ref().map(to_api_agent_target),
-                            Some(this.ti_bot.target.is_none()),
-                            None,
-                            None,
-                            None,
-                            None,
-                        ),
-                    );
-                    cx.notify();
-                }
-            },
-        );
-        let sub_ti_q = cx.subscribe_in(
-            &ti_question_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_ti_question_answer(window, cx);
-                }
-            },
-        );
         let sub_comms_space = cx.subscribe_in(
             &comms_space_select,
             window,
@@ -3334,25 +3213,6 @@ impl TiApp {
                 InputEvent::Blur => {
                     if this.issue_autocomplete.target
                         == Some(IssueAutocompleteTarget::MainComposer)
-                    {
-                        this.close_issue_autocomplete(false, cx);
-                    }
-                }
-                _ => {}
-            },
-        );
-
-        let sub_ti_composer_autocomplete = cx.subscribe_in(
-            &ti_composer_input,
-            window,
-            |this, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => {
-                    this.sync_ti_composer_draft_to_store(cx);
-                    this.refresh_issue_autocomplete(IssueAutocompleteTarget::TiComposer, cx);
-                }
-                InputEvent::Blur => {
-                    if this.issue_autocomplete.target
-                        == Some(IssueAutocompleteTarget::TiComposer)
                     {
                         this.close_issue_autocomplete(false, cx);
                     }
@@ -3683,12 +3543,6 @@ impl TiApp {
             space_plugins_dir,
             ti_bot,
             bot_avatar_cache: BotAvatarCache::default(),
-            ti_panel_open: false,
-            ti_messages,
-            ti_scroll_handle: ScrollHandle::new(),
-            ti_composer_input,
-            ti_model_select,
-            ti_question_input,
             issues,
             space_labels,
             issue_filter_labels: HashSet::new(),
@@ -3824,7 +3678,6 @@ impl TiApp {
                 sub_bounds,
                 sub_q,
                 sub_composer_autocomplete,
-                sub_ti_composer_autocomplete,
                 sub_issue_comment_autocomplete,
                 sub_archive_retention,
                 sub_max_subagents,
@@ -3849,8 +3702,6 @@ impl TiApp {
                 sub_ns_model,
                 sub_new_issue,
                 sub_issue_new_label,
-                sub_ti_model,
-                sub_ti_q,
                 sub_comms_space,
                 sub_user_inbox_space,
                 sub_user_inbox_note,
@@ -3883,7 +3734,6 @@ impl TiApp {
         app.refresh_active_bot_schedules();
         app.refresh_active_bot_inbox();
         app.load_active_session_draft(window, cx);
-        app.load_ti_composer_draft(window, cx);
         app.load_comms_composer_draft(window, cx);
         app.prefetch_all_bot_avatars(cx);
         app
@@ -4161,12 +4011,6 @@ impl TiApp {
         });
         self.new_session_model_select.update(cx, |state, cx| {
             state.set_items(SearchableVec::new(candidate_models.clone()), window, cx);
-        });
-        let ti_model_opts = with_default_option(&candidate_models, "Global default");
-        let ti_selected_ix = default_or_native_index(&ti_model_opts, self.ti_bot.target.as_ref());
-        self.ti_model_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(ti_model_opts), window, cx);
-            state.set_selected_index(ti_selected_ix, window, cx);
         });
         let mut classifier_model_opts = vec![ModelOption {
             value: (String::new(), String::new()),
@@ -5331,24 +5175,6 @@ impl TiApp {
         }
     }
 
-    fn sync_ti_composer_draft_to_store(&mut self, cx: &mut Context<Self>) {
-        let ti_sid = self.ti_bot.session_id.clone();
-        let raw_text = self.ti_composer_input.read(cx).value().to_string();
-        if self.local_drafts.set(ti_sid, raw_text) {
-            self.schedule_draft_flush(cx);
-        }
-    }
-
-    fn load_ti_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self
-            .local_drafts
-            .get(&self.ti_bot.session_id)
-            .unwrap_or("")
-            .to_string();
-        self.ti_composer_input
-            .update(cx, |s, cx| s.set_value(text, window, cx));
-    }
-
     fn sync_comms_composer_draft_to_store(&mut self, cx: &mut Context<Self>) {
         let raw_text = self.comms_composer_input.read(cx).value().to_string();
         if self.local_drafts.set(COMMS_DRAFT_KEY, raw_text) {
@@ -5423,30 +5249,6 @@ impl TiApp {
             .get(session_id)
             .is_some_and(|saved| saved == sent_text)
             && self.local_drafts.remove(session_id)
-        {
-            self.schedule_draft_flush(cx);
-        }
-    }
-
-    fn clear_ti_composer_draft_if_matches(
-        &mut self,
-        sent_text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if sent_text.is_empty() {
-            return;
-        }
-        let ti_sid = self.ti_bot.session_id.clone();
-        if self.ti_composer_input.read(cx).value().to_string() == sent_text {
-            self.ti_composer_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        if self
-            .local_drafts
-            .get(&ti_sid)
-            .is_some_and(|saved| saved == sent_text)
-            && self.local_drafts.remove(&ti_sid)
         {
             self.schedule_draft_flush(cx);
         }
@@ -7779,7 +7581,6 @@ impl TiApp {
     ) -> &Entity<TextareaState> {
         match target {
             IssueAutocompleteTarget::MainComposer => &self.composer_input,
-            IssueAutocompleteTarget::TiComposer => &self.ti_composer_input,
             IssueAutocompleteTarget::IssueComment => &self.issue_comment_input,
             IssueAutocompleteTarget::CommsComposer => &self.comms_composer_input,
         }
@@ -8032,7 +7833,6 @@ impl TiApp {
         let selected_idx = self.issue_autocomplete.selected_idx;
         let popup_id = match target {
             IssueAutocompleteTarget::MainComposer => "issue-autocomplete-main",
-            IssueAutocompleteTarget::TiComposer => "issue-autocomplete-ti",
             IssueAutocompleteTarget::IssueComment => "issue-autocomplete-comment",
             IssueAutocompleteTarget::CommsComposer => "issue-autocomplete-comms",
         };
@@ -12421,21 +12221,8 @@ impl TiApp {
     }
 
     fn open_ti_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ti_panel_open = true;
-        if let Some(ref client) = self.server_client {
-            if let Ok(view) = self.runtime.block_on(client.get_session_view(
-                &self.ti_bot.session_id,
-                Some(100),
-                None,
-                false,
-            )) {
-                self.ti_messages = view.messages.into_iter().map(from_api_message).collect();
-            }
-        }
-        self.ti_scroll_handle.scroll_to_bottom();
-        self.ti_composer_input
-            .update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
+        let ti_space_id = self.ti_bot.space_id.clone();
+        self.open_ti_space_chat(ti_space_id, window, cx);
     }
 
     fn resolve_space_by_id_or_name(&self, space_ref: &str) -> Option<SpaceMeta> {
@@ -12613,8 +12400,6 @@ impl TiApp {
                     if self.active_space_id != issue.space_id {
                         self.switch_space(issue.space_id.clone(), window, cx);
                     }
-                    // Close the floating Ti Agent panel if open so it doesn't obscure the right-side issue drawer.
-                    self.ti_panel_open = false;
                     self.open_issues_view(cx);
                     self.select_issue(issue.id, window, cx);
                 }
@@ -14163,14 +13948,12 @@ impl TiApp {
             .as_ref()
             .map(|s| s.id == session.id)
             .unwrap_or(false);
-        let is_ti = self.ti_bot.session_id == session.id;
 
         let (was_running, planned_messages) = {
             let run = self.session_runs.entry(session.id.clone()).or_default();
             apply_optimistic_user_messages(
                 run,
                 is_active.then_some(&mut self.messages),
-                is_ti.then_some(&mut self.ti_messages),
                 user_messages,
             )
         };
@@ -14238,12 +14021,10 @@ impl TiApp {
                         .as_ref()
                         .map(|s| s.id == sid_cb)
                         .unwrap_or(false);
-                    let is_ti_now = app.ti_bot.session_id == sid_cb;
                     let run = app.session_runs.entry(sid_cb).or_default();
                     reconcile_optimistic_send_outcome(
                         run,
                         is_active_now.then_some(&mut app.messages),
-                        is_ti_now.then_some(&mut app.ti_messages),
                         outcome,
                     );
                     cx.notify();
@@ -14258,9 +14039,6 @@ impl TiApp {
             } else {
                 self.scroll_chat_to_bottom();
             }
-        }
-        if is_ti {
-            self.ti_scroll_handle.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -15435,10 +15213,8 @@ impl TiApp {
             .active_subagent_session
             .as_ref()
             .map(|s| s.id.clone());
-        let ti_session_id = self.ti_bot.session_id.clone();
         let mut should_auto_scroll = false;
         let mut should_auto_scroll_subagent = false;
-        let mut should_auto_scroll_ti = false;
 
         match event {
             AgentEvent::TurnStart { session_id } => {
@@ -15463,12 +15239,6 @@ impl TiApp {
                     }
                     should_auto_scroll = true;
                 }
-                if ti_session_id == session_id {
-                    if !self.ti_messages.iter().any(|m| m.id == message.id) {
-                        self.ti_messages.push(message.clone());
-                    }
-                    should_auto_scroll_ti = true;
-                }
                 if active_sub_id.as_deref() == Some(session_id.as_str()) {
                     if !self.subagent_messages.iter().any(|m| m.id == message.id) {
                         self.subagent_messages.push(message.clone());
@@ -15489,9 +15259,6 @@ impl TiApp {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
                 }
-                if ti_session_id == session_id {
-                    should_auto_scroll_ti = true;
-                }
                 if active_sub_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll_subagent = true;
                 }
@@ -15502,9 +15269,6 @@ impl TiApp {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
                 }
-                if ti_session_id == session_id {
-                    should_auto_scroll_ti = true;
-                }
                 if active_sub_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll_subagent = true;
                 }
@@ -15514,9 +15278,6 @@ impl TiApp {
             AgentEvent::ToolCallStarted { session_id, call } => {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
-                }
-                if ti_session_id == session_id {
-                    should_auto_scroll_ti = true;
                 }
                 if active_sub_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll_subagent = true;
@@ -15687,9 +15448,6 @@ impl TiApp {
                 if active_id.as_deref() == Some(session_id.as_str()) {
                     should_auto_scroll = true;
                 }
-                if ti_session_id == session_id {
-                    should_auto_scroll_ti = true;
-                }
                 let run = self.session_runs.entry(session_id.clone()).or_default();
                 run.notices.push((message, true));
                 run.is_running = false;
@@ -15702,9 +15460,6 @@ impl TiApp {
         }
         if should_auto_scroll_subagent {
             self.subagent_scroll_handle.scroll_to_bottom();
-        }
-        if should_auto_scroll_ti {
-            self.ti_scroll_handle.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -15797,13 +15552,17 @@ impl TiApp {
                             .child("HORSIE"),
                     )
                     .child(
-                        Button::new("open-workspace-btn")
+                        Button::new("sidebar-quick-switcher-btn")
                             .ghost()
                             .small()
-                            .icon(IconName::FolderOpen)
-                            .tooltip("Open the space's workspace folder")
+                            .icon(IconName::Search)
+                            .tooltip(if self.global_hotkey != GlobalHotkeyPreset::Disabled {
+                                format!("Jump… ({})", self.global_hotkey.short_badge())
+                            } else {
+                                "Jump…".to_string()
+                            })
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                this.open_active_space_workspace(cx);
+                                this.open_floating_quick_switcher(cx);
                             })),
                     ),
             )
@@ -21483,11 +21242,6 @@ impl TiApp {
                     .copied()
                     .unwrap_or("Space");
                 let bot_id_click = bot.id.clone();
-                let icon_text = if bot.icon.trim().is_empty() {
-                    "🤖".to_string()
-                } else {
-                    bot.icon.clone()
-                };
 
                 div()
                     .id(SharedString::from(format!("settings-bot-row-{}", bot.id)))
@@ -21508,7 +21262,15 @@ impl TiApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_settings_bot(bot_id_click.clone(), window, cx);
                     }))
-                    .child(div().text_sm().flex_shrink_0().child(icon_text))
+                    .child(render_bot_avatar(
+                        SharedString::from(format!("settings-bot-row-avatar-{}", bot.id)),
+                        self.bot_avatar_path(bot),
+                        &bot.icon,
+                        24.0,
+                        theme.border.into(),
+                        theme.secondary.into(),
+                        theme.foreground.into(),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -21664,25 +21426,32 @@ impl TiApp {
             ];
 
             let tab_strip = div()
+                .id("settings-bots-tab-strip")
                 .w_full()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
-                .flex_wrap()
-                .gap_1p5()
+                .gap_1()
                 .children(tabs.into_iter().map(|(tab, badge)| {
                     let selected = active_tab == tab;
+                    let label = match tab {
+                        BotSettingsTab::Plugins => "Plugins",
+                        other => other.title(),
+                    };
                     div()
                         .id(SharedString::from(format!(
                             "settings-bots-tab-{}",
                             tab.index()
                         )))
-                        .px_2p5()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px_2()
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .text_xs()
                         .font_weight(if selected {
                             gpui::FontWeight::SEMIBOLD
@@ -21709,10 +21478,11 @@ impl TiApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_bot_settings_tab(tab, cx);
                         }))
-                        .child(tab.title())
+                        .child(label)
                         .when_some(badge, |el, count| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1p5()
                                     .py(px(1.0))
                                     .rounded_full()
@@ -21726,28 +21496,76 @@ impl TiApp {
                 }))
                 .into_any_element();
 
-            let icon_prefix = if bot.icon.trim().is_empty() {
-                "🤖".to_string()
-            } else {
-                bot.icon.clone()
-            };
-            let mut detail_children: Vec<AnyElement> = vec![
-                settings_page_header(
-                    format!("{icon_prefix} {}", bot.name),
-                    format!("Space: {space_name} · {}", active_tab.subtitle()),
-                    Some(settings_status_badge(
-                        status_text.to_string(),
-                        if bot.paused {
-                            StatusBadgeTone::Warning
-                        } else {
-                            StatusBadgeTone::Success
-                        },
-                        &theme,
-                    )),
-                    &theme,
-                ),
-                tab_strip,
-            ];
+            let detail_header = div()
+                .w_full()
+                .pb_4()
+                .border_b_1()
+                .border_color(theme.border)
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(render_bot_avatar(
+                            SharedString::from(format!("settings-bot-detail-avatar-{}", bot.id)),
+                            self.bot_avatar_path(&bot),
+                            &bot.icon,
+                            32.0,
+                            theme.border.into(),
+                            theme.secondary.into(),
+                            theme.foreground.into(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(bot.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(format!(
+                                            "Space: {space_name} · {}",
+                                            active_tab.subtitle()
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(settings_status_badge(
+                            status_text.to_string(),
+                            if bot.paused {
+                                StatusBadgeTone::Warning
+                            } else {
+                                StatusBadgeTone::Success
+                            },
+                            &theme,
+                        )),
+                )
+                .into_any_element();
+            let mut detail_children: Vec<AnyElement> = vec![detail_header, tab_strip];
 
             if let Some(fb) = self.bot_settings_feedback.clone() {
                 let is_err = fb.starts_with("Failed") || fb.starts_with("Invalid");
@@ -28364,21 +28182,46 @@ impl TiApp {
                     })),
             )
     }
-    fn render_title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn compute_window_title(&self) -> String {
+        let base = &self.window_title;
+        let detail: Option<String> = match self.active_view {
+            ActiveView::Comms => Some("Comms".to_string()),
+            ActiveView::UserInbox => Some("Inbox".to_string()),
+            ActiveView::Settings => Some("Settings".to_string()),
+            ActiveView::Issues => Some(
+                self.active_space()
+                    .map(|s| {
+                        if s.name.eq_ignore_ascii_case(base) {
+                            "Issues".to_string()
+                        } else {
+                            format!("Issues · {}", s.name)
+                        }
+                    })
+                    .unwrap_or_else(|| "Issues".to_string()),
+            ),
+            ActiveView::Bot => self
+                .active_bot
+                .as_ref()
+                .map(|b| b.name.trim().to_string())
+                .filter(|n| !n.is_empty()),
+            ActiveView::Chat => self
+                .active_session
+                .as_ref()
+                .map(|s| s.title.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or_else(|| self.active_space().map(|s| s.name.trim().to_string())),
+        };
+        match detail {
+            Some(label) if !label.is_empty() && !label.eq_ignore_ascii_case(base) => {
+                format!("{base} — {label}")
+            }
+            _ => base.clone(),
+        }
+    }
+
+    fn render_title_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let is_fullscreen = window.is_fullscreen();
-        let is_maximized = window.is_maximized()
-            || window.display(cx).is_some_and(|display| {
-                let win_size = window.bounds().size;
-                let screen_size = display.visible_bounds().size;
-                (win_size.width - screen_size.width).abs() <= px(4.0)
-                    && (win_size.height - screen_size.height).abs() <= px(4.0)
-            });
-        let title = self
-            .active_session
-            .as_ref()
-            .map(|s| format!("{} — {}", self.window_title, s.title))
-            .unwrap_or_else(|| self.window_title.clone());
+        let title = self.compute_window_title();
 
         let cc_enabled = self.server_config.mode == ServerMode::Local
             && self
@@ -28500,51 +28343,6 @@ impl TiApp {
                                         .child(self.global_hotkey.short_badge()),
                                 )
                             }),
-                    )
-                    .when(
-                        cfg!(target_os = "macos") && (is_fullscreen || is_maximized),
-                        |el| {
-                            el.when(!is_fullscreen, |el| {
-                                el.child(
-                                    Button::new("titlebar-minimize")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::WindowMinimize)
-                                        .tooltip("Minimize")
-                                        .on_click(|_, window, _| {
-                                            window.minimize_window();
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new("titlebar-unmaximize")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::WindowRestore)
-                                    .tooltip(if is_fullscreen {
-                                        "Exit Full Screen"
-                                    } else {
-                                        "Restore Window"
-                                    })
-                                    .on_click(|_, window, _| {
-                                        if window.is_fullscreen() {
-                                            window.toggle_fullscreen();
-                                        } else {
-                                            window.zoom_window();
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("titlebar-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::WindowClose)
-                                    .tooltip("Close Window")
-                                    .on_click(|_, window, _| {
-                                        window.remove_window();
-                                    }),
-                            )
-                        },
                     ),
             )
     }
@@ -28855,928 +28653,6 @@ impl TiApp {
         }
     }
 
-    fn toggle_ti_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ti_panel_open = !self.ti_panel_open;
-        if self.ti_panel_open {
-            if let Some(ref client) = self.server_client {
-                if let Ok(view) = self.runtime.block_on(client.get_session_view(
-                    &self.ti_bot.session_id,
-                    Some(100),
-                    None,
-                    false,
-                )) {
-                    self.ti_messages =
-                        view.messages.into_iter().map(from_api_message).collect();
-                }
-            }
-            self.ti_scroll_handle.scroll_to_bottom();
-            self.ti_composer_input
-                .update(cx, |s, cx| s.focus(window, cx));
-        }
-        cx.notify();
-    }
-
-    fn send_ti_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_text = self.ti_composer_input.read(cx).value().to_string();
-        let text = raw_text.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let sid = self.ti_bot.session_id.clone();
-        if self.local_drafts.set(sid.clone(), raw_text.clone()) {
-            self.schedule_draft_flush(cx);
-        }
-        let (result_tx, mut result_rx) = futures_mpsc::unbounded::<bool>();
-        self.start_turn_for_session_inner(
-            &sid,
-            vec![Message::new(Role::User, vec![ContentBlock::Text { text }])],
-            false,
-            Some(result_tx),
-            cx,
-        );
-        self.ti_scroll_handle.scroll_to_bottom();
-        cx.spawn_in(window, async move |this, cx| {
-            if let Some(true) = result_rx.next().await {
-                let _ = this.update_in(cx, |app, window, cx| {
-                    app.clear_ti_composer_draft_if_matches(&raw_text, window, cx);
-                });
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn send_ti_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_ti_content(vec![ContentBlock::Text { text }], cx);
-    }
-
-    fn send_ti_content(&mut self, content: Vec<ContentBlock>, cx: &mut Context<Self>) {
-        if content.is_empty() {
-            return;
-        }
-        let sid = self.ti_bot.session_id.clone();
-        self.start_turn_for_session(&sid, content, cx);
-        self.ti_scroll_handle.scroll_to_bottom();
-        cx.notify();
-    }
-
-    fn interrupt_ti_turn(&mut self, cx: &mut Context<Self>) {
-        let sid = self.ti_bot.session_id.clone();
-        if let Some(run) = self.session_runs.get_mut(&sid) {
-            if let Some(tok) = run.cancel_token.take() {
-                tok.cancel();
-            }
-            run.pending_question = None;
-            run.selected_question_options.clear();
-        }
-        if let Some(client) = self.server_client.clone() {
-            self.runtime.spawn(async move {
-                let _ = client.interrupt_session(&sid).await;
-            });
-        }
-        cx.notify();
-    }
-
-    fn compact_ti_bot(&mut self, cx: &mut Context<Self>) {
-        let sid = self.ti_bot.session_id.clone();
-        let Some(ref client) = self.server_client else {
-            return;
-        };
-        if let Ok(resp) = self.runtime.block_on(client.compact_session(&sid, 6)) {
-            if let Ok(view) = self
-                .runtime
-                .block_on(client.get_session_view(&sid, Some(100), None, false))
-            {
-                self.ti_messages = view.messages.into_iter().map(from_api_message).collect();
-            }
-            let run = self.session_runs.entry(sid).or_default();
-            if resp.compacted_count > 0 {
-                run.notices.push((
-                    format!("Compacted {} earlier messages.", resp.compacted_count),
-                    false,
-                ));
-            } else {
-                run.notices
-                    .push(("History is already compact.".to_string(), false));
-            }
-            self.ti_scroll_handle.scroll_to_bottom();
-            cx.notify();
-        }
-    }
-
-    fn toggle_ti_question_option(
-        &mut self,
-        option_id: String,
-        allow_multiple: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let sid = self.ti_bot.session_id.clone();
-        if !allow_multiple {
-            if let Some(run) = self.session_runs.get_mut(&sid) {
-                run.selected_question_options.clear();
-                run.selected_question_options.insert(option_id);
-            }
-            self.submit_ti_question_answer(window, cx);
-            return;
-        }
-        if let Some(run) = self.session_runs.get_mut(&sid) {
-            if !run.selected_question_options.remove(&option_id) {
-                run.selected_question_options.insert(option_id);
-            }
-        }
-        cx.notify();
-    }
-
-    fn decline_ti_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sid = self.ti_bot.session_id.clone();
-        let req = {
-            let Some(run) = self.session_runs.get_mut(&sid) else {
-                return;
-            };
-            run.selected_question_options.clear();
-            run.pending_question.take()
-        };
-        let Some(req) = req else {
-            return;
-        };
-        self.ti_question_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        if let Some(client) = self.server_client.clone() {
-            let req_id = req.id.clone();
-            let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
-            self.runtime.spawn(async move {
-                let _ = client.submit_question_answer(&req_id, &payload).await;
-            });
-        }
-        cx.notify();
-    }
-
-    fn submit_ti_question_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sid = self.ti_bot.session_id.clone();
-        let (req, selected) = {
-            let Some(run) = self.session_runs.get_mut(&sid) else {
-                return;
-            };
-            let Some(req) = run.pending_question.take() else {
-                return;
-            };
-            let selected: Vec<String> = run.selected_question_options.drain().collect();
-            (req, selected)
-        };
-        let freeform = self
-            .ti_question_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        self.ti_question_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-
-        let freeform_opt = if freeform.is_empty() {
-            None
-        } else {
-            Some(freeform)
-        };
-        if let Some(client) = self.server_client.clone() {
-            let req_id = req.id.clone();
-            let payload = SubmitQuestionAnswerRequest::new(selected, freeform_opt, false);
-            self.runtime.spawn(async move {
-                if let Err(err) = client.submit_question_answer(&req_id, &payload).await {
-                    tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer failed");
-                }
-            });
-        }
-        cx.notify();
-    }
-
-    fn render_floating_ti_bot(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let sid = &self.ti_bot.session_id;
-        let run = self.session_runs.get(sid);
-        let is_running = run.map(|r| r.is_running).unwrap_or(false);
-        let has_question = run.and_then(|r| r.pending_question.as_ref()).is_some();
-        let live_thinking = run.map(|r| r.live_thinking.as_str()).unwrap_or("");
-        let live_text = run.map(|r| r.live_text.as_str()).unwrap_or("");
-        let live_running_tool = run.and_then(|r| r.live_running_tool.as_ref());
-        let pending_question = run.and_then(|r| r.pending_question.clone());
-        let selected_q_opts = run
-            .map(|r| r.selected_question_options.clone())
-            .unwrap_or_default();
-        let empty_notices: &[(String, bool)] = &[];
-        let notices = run.map(|r| r.notices.as_slice()).unwrap_or(empty_notices);
-        let empty_pending: &[Message] = &[];
-        let pending_msgs = run
-            .map(|r| r.pending_messages.as_slice())
-            .unwrap_or(empty_pending);
-
-        let (status_label, status_color) = if has_question {
-            ("Needs Input", rgb(0xd29922))
-        } else if is_running {
-            ("Working", rgb(0xd29922))
-        } else {
-            ("Ready", rgb(0x3fb950))
-        };
-
-        let quick_prompts: &[(&str, &str)] = &[
-            ("List spaces & models", "List all my spaces and configured models."),
-            ("Create a new space", "Help me create a new space with sensible defaults."),
-            ("Create a bot", "Help me create a new bot in my current space."),
-            ("Inspect settings", "Show my current Horsie settings and provider configuration."),
-        ];
-
-        div()
-            .id("floating-ti-container")
-            .absolute()
-            .bottom_5()
-            .right_5()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap_3()
-            .when(self.ti_panel_open, |el| {
-                let timeline = build_timeline(
-                    &self.ti_messages,
-                    live_thinking,
-                    live_text,
-                    live_running_tool,
-                    pending_question.as_ref(),
-                    notices,
-                    pending_msgs,
-                );
-                let ti_latest_assistant_ix = timeline
-                    .iter()
-                    .rposition(|it| matches!(it, TimelineItem::AssistantText { .. }));
-
-                el.child(
-                    div()
-                        .id("floating-ti-panel")
-                        .w(px(440.0))
-                        .h(px(580.0))
-                        .max_w(px(520.0))
-                        .rounded_xl()
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // ---- Header ----
-                        .child(
-                            div()
-                                .px_3()
-                                .py_2p5()
-                                .border_b_1()
-                                .border_color(theme.border)
-                                .bg(theme.secondary)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .rounded_full()
-                                                .bg(theme.primary)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    Icon::empty()
-                                                        .path("icons/brain.svg")
-                                                        .xsmall()
-                                                        .text_color(theme.primary_foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(theme.foreground)
-                                                                .child("Horsie"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded_sm()
-                                                                .bg(theme.background)
-                                                                .text_xs()
-                                                                .text_color(status_color)
-                                                                .child(status_label),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child("Built-in System Assistant"),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div().w(px(145.0)).child(
-                                                Select::new(&self.ti_model_select)
-                                                    .xsmall()
-                                                    .appearance(false),
-                                            ),
-                                        )
-                                        .child(
-                                            Button::new("ti-compact-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("Compact")
-                                                .tooltip("Compact conversation history")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.compact_ti_bot(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("ti-close-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.toggle_ti_panel(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                        // ---- Scrollable Timeline ----
-                        .child(
-                            div()
-                                .id("floating-ti-scroll")
-                                .track_scroll(&self.ti_scroll_handle)
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .px_3()
-                                .py_3()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .when(timeline.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .py_4()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.foreground)
-                                                    .child("Hi! I'm Horsie."),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("I can manage your spaces, model providers, models, bots, sessions, and app settings directly."),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_1p5()
-                                                    .children(quick_prompts.iter().enumerate().map(
-                                                        |(idx, (label, prompt))| {
-                                                            let prompt = (*prompt).to_string();
-                                                            Button::new(SharedString::from(format!(
-                                                                "ti-quick-{idx}"
-                                                            )))
-                                                            .outline()
-                                                            .xsmall()
-                                                            .label(*label)
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.send_ti_prompt(
-                                                                        prompt.clone(),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                })
-                                .children(timeline.into_iter().enumerate().map(|(ix, item)| match item {
-                                    TimelineItem::UserMessage {
-                                        id,
-                                        message_id,
-                                        text,
-                                        images,
-                                        files,
-                                        pending,
-                                        created_at,
-                                    } => {
-                                        if images.is_empty() && files.is_empty() {
-                                            if let Some(parsed) = parse_event_notification(&text) {
-                                                return self.render_event_notification(
-                                                    "ti",
-                                                    &id,
-                                                    &message_id,
-                                                    parsed,
-                                                    pending,
-                                                    None,
-                                                    false,
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                        let override_key = format!("ti-{id}");
-                                        let preview = build_message_preview(&text);
-                                        let is_long = preview.is_some();
-                                        let is_expanded = resolve_message_expanded(
-                                            &override_key,
-                                            is_long,
-                                            false,
-                                            false,
-                                            &self.message_collapse_overrides,
-                                        );
-                                        let rendered_text = if is_expanded {
-                                            text.clone()
-                                        } else {
-                                            preview.unwrap_or_else(|| text.clone())
-                                        };
-                                        let group_name =
-                                            SharedString::from(format!("ti-msg-group-{id}"));
-                                        let copy_id = format!("ti-{id}");
-                                        div()
-                                            .id(SharedString::from(format!("ti-user-{id}")))
-                                            .group(group_name.clone())
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .items_end()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .flex()
-                                                    .justify_end()
-                                                    .child(
-                                                        div()
-                                                            .max_w(px(350.0))
-                                                            .min_w_0()
-                                                            .px_3()
-                                                            .py_2()
-                                                            .rounded_lg()
-                                                            .bg(theme.secondary)
-                                                            .border_1()
-                                                            .border_color(theme.border)
-                                                            .text_sm()
-                                                            .text_color(if pending {
-                                                                theme.muted_foreground
-                                                            } else {
-                                                                theme.foreground
-                                                            })
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_1()
-                                                            .when(pending, |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            theme.muted_foreground,
-                                                                        )
-                                                                        .child("Queued"),
-                                                                )
-                                                            })
-                                                            .child(
-                                                                self.markdown_view(
-                                                                    SharedString::from(format!(
-                                                                        "ti-user-md-{id}-{}",
-                                                                        if is_expanded { "full" } else { "preview" }
-                                                                    )),
-                                                                    rendered_text,
-                                                                    cx,
-                                                                )
-                                                                .w_full()
-                                                                .text_left()
-                                                                .selectable(true),
-                                                            )
-                                                            .when(is_long, |el| {
-                                                                el.child(
-                                                                    self.render_message_collapse_toggle(
-                                                                        SharedString::from(format!(
-                                                                            "toggle-ti-user-{id}"
-                                                                        )),
-                                                                        override_key.clone(),
-                                                                        is_expanded,
-                                                                        cx,
-                                                                    ),
-                                                                )
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(self.render_message_copy_bar(
-                                                &copy_id,
-                                                None,
-                                                group_name,
-                                                &text,
-                                                Some(created_at),
-                                                true,
-                                                cx,
-                                            ))
-                                            .into_any_element()
-                                    }
-                                    TimelineItem::ActivityGroup {
-                                        id,
-                                        entries,
-                                        in_progress,
-                                        live_status,
-                                    } => self
-                                        .render_activity_group(
-                                            format!("ti-{id}"),
-                                            &entries,
-                                            in_progress,
-                                            live_status.as_deref(),
-                                            window,
-                                            cx,
-                                        )
-                                        .into_any_element(),
-                                    TimelineItem::AssistantText {
-                                        id,
-                                        message_id,
-                                        text,
-                                        created_at,
-                                    } => {
-                                        let has_text = !text.trim().is_empty();
-                                        let is_streaming = message_id.is_none();
-                                        let is_latest_assistant =
-                                            ti_latest_assistant_ix == Some(ix);
-                                        let override_key = format!("ti-{id}");
-                                        let preview = build_message_preview(&text);
-                                        let is_long = preview.is_some();
-                                        let is_expanded = resolve_message_expanded(
-                                            &override_key,
-                                            is_long,
-                                            is_latest_assistant,
-                                            is_streaming,
-                                            &self.message_collapse_overrides,
-                                        );
-                                        let rendered_text = if is_expanded {
-                                            text.clone()
-                                        } else {
-                                            preview.unwrap_or_else(|| text.clone())
-                                        };
-                                        let group_name =
-                                            SharedString::from(format!("ti-msg-group-{id}"));
-                                        let copy_id = format!("ti-{id}");
-                                        div()
-                                            .id(SharedString::from(format!("ti-asst-{id}")))
-                                            .group(group_name.clone())
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .text_sm()
-                                            .text_color(theme.foreground)
-                                            .child(
-                                                self.markdown_view(
-                                                    SharedString::from(format!(
-                                                        "ti-asst-md-{id}-{}",
-                                                        if is_expanded { "full" } else { "preview" }
-                                                    )),
-                                                    rendered_text,
-                                                    cx,
-                                                )
-                                                .w_full()
-                                                .text_left()
-                                                .selectable(true)
-                                                .stream_fade(is_streaming),
-                                            )
-                                            .when(is_long, |el| {
-                                                el.child(self.render_message_collapse_toggle(
-                                                    SharedString::from(format!(
-                                                        "toggle-ti-asst-{id}"
-                                                    )),
-                                                    override_key.clone(),
-                                                    is_expanded,
-                                                    cx,
-                                                ))
-                                            })
-                                            .when(has_text || created_at.is_some(), |el| {
-                                                el.child(self.render_message_copy_bar(
-                                                    &copy_id,
-                                                    None,
-                                                    group_name,
-                                                    &text,
-                                                    created_at,
-                                                    false,
-                                                    cx,
-                                                ))
-                                            })
-                                            .into_any_element()
-                                    }
-                                    TimelineItem::Notice { id, text, is_error } => div()
-                                        .id(SharedString::from(format!("ti-notice-{id}")))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .bg(theme.secondary)
-                                        .border_1()
-                                        .border_color(if is_error {
-                                            rgb(0xf85149).into()
-                                        } else {
-                                            theme.border
-                                        })
-                                        .text_xs()
-                                        .text_color(if is_error {
-                                            rgb(0xf85149).into()
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .child(text)
-                                        .into_any_element(),
-                                    TimelineItem::AskUser {
-                                        id,
-                                        prompt,
-                                        options,
-                                        allow_multiple,
-                                        allow_freeform,
-                                        status,
-                                    } => {
-                                        let is_pending =
-                                            matches!(status, AskUserStatus::Pending);
-                                        let allow_multi = allow_multiple;
-                                        let allow_free = allow_freeform;
-                                        div()
-                                            .id(SharedString::from(format!("ti-q-{id}")))
-                                            .w_full()
-                                            .min_w_0()
-                                            .p_3()
-                                            .rounded_lg()
-                                            .bg(theme.secondary)
-                                            .border_1()
-                                            .border_color(theme.accent)
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .child(
-                                                        self.markdown_view(
-                                                            SharedString::from(format!(
-                                                                "ti-q-md-{id}"
-                                                            )),
-                                                            prompt,
-                                                            cx,
-                                                        )
-                                                        .h_auto()
-                                                        .w_full()
-                                                        .text_left()
-                                                        .selectable(true),
-                                                    ),
-                                            )
-                                            .when(!options.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .gap_1p5()
-                                                        .children(options.into_iter().map(
-                                                            |opt| {
-                                                                let opt_id = opt.id.clone();
-                                                                let is_sel = selected_q_opts
-                                                                    .contains(&opt.id);
-                                                                let btn = Button::new(
-                                                                    SharedString::from(format!(
-                                                                        "ti-qopt-{id}-{}",
-                                                                        opt.id
-                                                                    )),
-                                                                )
-                                                                .xsmall()
-                                                                .label(opt.label);
-                                                                let btn = if is_sel {
-                                                                    btn.primary()
-                                                                } else {
-                                                                    btn.outline()
-                                                                };
-                                                                btn.disabled(!is_pending)
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            this.toggle_ti_question_option(
-                                                                                opt_id.clone(),
-                                                                                allow_multi,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .when(is_pending && allow_free, |el| {
-                                                el.child(
-                                                    Input::new(&self.ti_question_input)
-                                                        .xsmall(),
-                                                )
-                                            })
-                                            .when(is_pending, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_end()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            Button::new(SharedString::from(
-                                                                format!("ti-q-skip-{id}"),
-                                                            ))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Skip")
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.decline_ti_question(
-                                                                        window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                        )
-                                                        .child(
-                                                            Button::new(SharedString::from(
-                                                                format!("ti-q-submit-{id}"),
-                                                            ))
-                                                            .primary()
-                                                            .xsmall()
-                                                            .label("Submit")
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.submit_ti_question_answer(
-                                                                        window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                        ),
-                                                )
-                                            })
-                                            .into_any_element()
-                                    }
-                                })),
-                        )
-                        // ---- Composer Footer ----
-                        .child(
-                            div()
-                                .relative()
-                                .px_3()
-                                .py_2()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .bg(theme.secondary)
-                                .flex()
-                                .items_end()
-                                .gap_2()
-                                .children(self.render_issue_autocomplete_popup(
-                                    IssueAutocompleteTarget::TiComposer,
-                                    cx,
-                                ))
-                                .child(
-                                    self.attach_issue_autocomplete_handlers(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .rounded_md()
-                                            .bg(theme.background)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .px_2()
-                                            .py_1(),
-                                        IssueAutocompleteTarget::TiComposer,
-                                        cx,
-                                    )
-                                    .capture_action(cx.listener(
-                                        |this, action: &Enter, window, cx| {
-                                            if !action.shift {
-                                                if this.is_issue_autocomplete_open_for(
-                                                    IssueAutocompleteTarget::TiComposer,
-                                                ) {
-                                                    let idx = this.issue_autocomplete.selected_idx;
-                                                    this.accept_issue_autocomplete_at(
-                                                        IssueAutocompleteTarget::TiComposer,
-                                                        idx,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                    return;
-                                                }
-                                                this.send_ti_message(window, cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                        .child(
-                                            Textarea::new(&self.ti_composer_input)
-                                                .appearance(false),
-                                        ),
-                                )
-                                .child(if is_running {
-                                    Button::new("ti-stop-btn")
-                                        .danger()
-                                        .small()
-                                        .label("Stop")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.interrupt_ti_turn(cx);
-                                        }))
-                                        .into_any_element()
-                                } else {
-                                    Button::new("ti-send-btn")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::ArrowUp)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.send_ti_message(window, cx);
-                                        }))
-                                        .into_any_element()
-                                }),
-                        ),
-                )
-            })
-            // ---- Floating Ti Agent Icon Button ----
-            .child(
-                div()
-                    .id("floating-ti-fab")
-                    .relative()
-                    .w(px(48.0))
-                    .h(px(48.0))
-                    .rounded_full()
-                    .bg(theme.primary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.opacity(0.92))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_ti_panel(window, cx);
-                    }))
-                    .child(
-                        Icon::empty()
-                            .path("icons/brain.svg")
-                            .size(px(22.0))
-                            .text_color(theme.primary_foreground),
-                    )
-                    .when(is_running || has_question, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .rounded_full()
-                                .bg(rgb(0xd29922))
-                                .border_2()
-                                .border_color(theme.background),
-                        )
-                    }),
-            )
-    }
     fn build_quick_switcher_items(&self) -> Vec<QuickSwitchItem> {
         let mut items = Vec::new();
         let spaces = self
@@ -29949,6 +28825,8 @@ impl TiApp {
             .session_runs
             .get(&self.ti_bot.session_id)
             .is_some_and(|r| r.is_running);
+        let ti_active = self.active_view == ActiveView::Bot
+            && self.active_bot.as_ref().map(|b| b.id.as_str()) == Some(self.ti_bot.id.as_str());
         items.push(
             QuickSwitchItem::new(
                 format!("bot:{}", self.ti_bot.id),
@@ -29956,7 +28834,7 @@ impl TiApp {
                 format!("{} {}", self.ti_bot.icon, self.ti_bot.name),
                 "Global Assistant · Bot",
                 ti_running,
-                self.ti_panel_open,
+                ti_active,
                 recency,
                 QuickSwitchTarget::Bot {
                     space_id: self.ti_bot.space_id.clone(),
@@ -30514,8 +29392,11 @@ impl TiApp {
 
         if bot_id == self.ti_bot.id {
             self.open_ti_panel(window, cx);
-            if !content.is_empty() {
-                self.send_ti_content(content, cx);
+            let ti_sid = self.ti_bot.session_id.clone();
+            if !content.is_empty()
+                && self.active_session.as_ref().map(|s| s.id.as_str()) == Some(ti_sid.as_str())
+            {
+                self.dispatch_user_content_to_active_session(&ti_sid, content, window, cx);
             }
             return;
         }
@@ -30606,7 +29487,6 @@ impl Render for TiApp {
                     }
                     if matches!(this.active_view, ActiveView::Issues)
                         && this.selected_issue_id.is_some()
-                        && !this.ti_panel_open
                     {
                         this.handle_issue_overlay_escape(window, cx);
                         cx.stop_propagation();
@@ -30752,7 +29632,9 @@ impl Render for TiApp {
                     }
                 }),
             )
-            .child(self.render_title_bar(window, cx))
+            .when(!(cfg!(target_os = "macos") && window.is_fullscreen()), |el| {
+                el.child(self.render_title_bar(window, cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -30803,7 +29685,6 @@ impl Render for TiApp {
                         },
                     ),
             )
-            .child(self.render_floating_ti_bot(window, cx))
             .when(self.active_page_viewer.is_some(), |el| {
                 el.child(self.render_page_viewer_overlay(window, cx))
             })
@@ -31676,7 +30557,7 @@ fn main() {
         let msg_id = msg.id.clone();
 
         let (was_running, planned) =
-            apply_optimistic_user_messages(&mut run, Some(&mut messages), None, vec![msg.clone()]);
+            apply_optimistic_user_messages(&mut run, Some(&mut messages), vec![msg.clone()]);
         assert!(!was_running);
         assert!(run.is_running);
         assert_eq!(planned.len(), 1);
@@ -31700,7 +30581,6 @@ fn main() {
         let (was_running2, planned2) = apply_optimistic_user_messages(
             &mut run,
             Some(&mut messages),
-            None,
             vec![msg2.clone()],
         );
         assert!(!was_running2);
@@ -31710,7 +30590,6 @@ fn main() {
         reconcile_optimistic_send_outcome(
             &mut run,
             Some(&mut messages),
-            None,
             OptimisticSendOutcome::Failed {
                 msg_id: msg2_id.clone(),
                 optimistic_queued: planned2[0].1,
@@ -31746,7 +30625,6 @@ fn main() {
         let (was_running, planned) = apply_optimistic_user_messages(
             &mut run,
             Some(&mut messages),
-            None,
             vec![queued_msg.clone()],
         );
         assert!(was_running);
@@ -31763,7 +30641,6 @@ fn main() {
         reconcile_optimistic_send_outcome(
             &mut run,
             Some(&mut messages),
-            None,
             OptimisticSendOutcome::Accepted {
                 msg: queued_msg.clone(),
                 optimistic_queued: true,
@@ -31781,7 +30658,6 @@ fn main() {
         let (_, planned_race) = apply_optimistic_user_messages(
             &mut run,
             Some(&mut messages),
-            None,
             vec![race_msg.clone()],
         );
         assert!(!planned_race[0].1);
@@ -31790,7 +30666,6 @@ fn main() {
         reconcile_optimistic_send_outcome(
             &mut run,
             Some(&mut messages),
-            None,
             OptimisticSendOutcome::Accepted {
                 msg: race_msg.clone(),
                 optimistic_queued: false,
