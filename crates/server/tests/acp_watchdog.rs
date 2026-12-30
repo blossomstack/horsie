@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use horsie_core::{
-    AgentTarget, BotMeta, ContentBlock, Message, QuestionBroker, Role, SessionMeta,
+    AgentTarget, BotMeta, ContentBlock, InboxSeverity, Message, QuestionBroker, Role, SessionMeta,
     ThinkingLevel, ToolCall, ToolContext,
 };
-use horsie_extensions::session_store::BUILTIN_TI_SESSION_ID;
+use horsie_extensions::session_store::{BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID};
 use horsie_server::runtime::ServerState;
 use horsie_server::{ServerConfig, ServerHandle, start_server};
 use tokio::sync::broadcast;
@@ -455,6 +455,35 @@ done
         "non-root session must be blocked from calling horsie_bots(reset_worker)"
     );
 
+    // Verify self-reset guard: built-in root bot cannot reset its own currently executing worker.
+    state
+        .store
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+        .unwrap();
+    let self_reset_call = ToolCall {
+        id: "call-self-reset".into(),
+        name: "horsie_bots".into(),
+        arguments: json!({
+            "action": "reset_worker",
+            "bot_id": BUILTIN_TI_BOT_ID,
+            "drain_pending": true,
+        }),
+        provider_meta: Default::default(),
+    };
+    let self_res = bots_tool
+        .execute(&self_reset_call, &tool_ctx(BUILTIN_TI_SESSION_ID, &data.0))
+        .await
+        .expect("self-reset execute");
+    assert!(self_res.is_error, "self-reset must return an error result");
+    let self_err = match &self_res.content[0] {
+        ContentBlock::Text { text } => text.as_str(),
+        other => panic!("unexpected self-reset content: {other:?}"),
+    };
+    assert!(
+        self_err.contains("Cannot reset the currently executing bot's own worker"),
+        "unexpected self-reset error message: {self_err}"
+    );
+
     // Execute reset_worker as the built-in Horsie root bot.
     let res = tokio::time::timeout(
         Duration::from_secs(5),
@@ -582,6 +611,169 @@ done
         !pid_is_alive(pids[0]),
         "wedged coding session worker PID {} must be killed and reaped",
         pids[0]
+    );
+
+    let _ = srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn horsie_bots_reset_worker_redelivers_queued_bot_inbox_wakeup_immediately() {
+    let data = TempDir::new("ti-srv-bot-reset-wakeup");
+    let fake_agy = write_fake_agy(
+        &data.0,
+        r#"#!/bin/sh
+DIR="$(dirname "$0")"
+echo "$$" >> "$DIR/pids.log"
+COUNT_FILE="$DIR/spawns.count"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/resume"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-wakeup-1\"}}" ;;
+    *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/cancel"'*) ;;
+    *'"method":"session/prompt"'*)
+      if [ "$N" -eq 1 ]; then
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-wakeup-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wedged-before-wakeup"}}}}'
+      else
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-wakeup-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wakeup-redelivered-ok"}}}}'
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      fi ;;
+  esac
+done
+"#,
+    );
+
+    let srv = start_with_agy(&data, &fake_agy).await;
+    let state = srv.state.clone();
+    state.agy.set_idle_hang_timeout(Duration::from_secs(600));
+    state.agy.set_cancel_grace(Duration::from_secs(30));
+
+    let (_space_id, mut bot) = space_with_maintainer(&state, "WakeupResetSpace");
+    bot.target = Some(AgentTarget::agy(Some("gemini-4-neon-medium".into())));
+    state.store.update_bot(&bot).unwrap();
+    state
+        .store
+        .set_session_target(
+            &bot.session_id,
+            &AgentTarget::agy(Some("gemini-4-neon-medium".into())),
+        )
+        .unwrap();
+
+    // Start wedged turn on the bot (interactive, so urgent unattended wake-up queues in pending_messages).
+    state
+        .send_or_queue_content_message_with_id(
+            &bot.session_id,
+            vec![ContentBlock::Text {
+                text: "wedged initial turn".into(),
+            }],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+    let pids_file = data.0.join("pids.log");
+    let pids1 = wait_for_pids(&pids_file, 1).await;
+    assert!(state.is_session_running(&bot.session_id));
+
+    // Enqueue an urgent bot-inbox event and deliver it while the bot is wedged so its wake-up
+    // prompt queues in `pending_messages` linked to `bot_inbox_deliveries`.
+    let inbox_msg = state
+        .store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "test",
+            "session_failed",
+            InboxSeverity::Urgent,
+            "Wakeup after reset",
+            "Verify queued bot-inbox wake-up redelivers immediately on reset_worker.",
+            r#"{"source":"test"}"#,
+        )
+        .unwrap()
+        .expect("enqueue_bot_inbox_message should return Some");
+    state.deliver_bot_inbox_event(Some(inbox_msg));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state
+                .store
+                .pending_message_ids(&bot.session_id)
+                .is_ok_and(|ids| !ids.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("urgent bot-inbox wake-up should queue in pending_messages");
+
+    // Reset the wedged bot worker with drain_pending: true.
+    let bots_tool = state
+        .extensions
+        .tools
+        .get("horsie_bots")
+        .expect("horsie_bots tool registered");
+    let reset_call = ToolCall {
+        id: "call-reset-wakeup".into(),
+        name: "horsie_bots".into(),
+        arguments: json!({
+            "action": "reset_worker",
+            "bot_id": bot.id,
+            "drain_pending": true,
+        }),
+        provider_meta: Default::default(),
+    };
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        bots_tool.execute(&reset_call, &tool_ctx(BUILTIN_TI_SESSION_ID, &data.0)),
+    )
+    .await
+    .expect("reset_worker must complete promptly")
+    .expect("reset_worker execute");
+    assert!(!res.is_error, "unexpected tool error: {res:?}");
+
+    let body: Value = match &res.content[0] {
+        ContentBlock::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("unexpected result content: {other:?}"),
+    };
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["killed_pid"], json!(pids1[0]));
+    assert_eq!(body["was_running"], true);
+    assert_eq!(
+        body["drained_pending"], true,
+        "requeued bot-inbox wake-up must be redelivered immediately on drain_pending: true"
+    );
+
+    let pids2 = wait_for_pids(&pids_file, 2).await;
+    wait_until_idle(&state, &bot.session_id).await;
+    assert_ne!(pids1[0], pids2[1]);
+    assert!(!pid_is_alive(pids1[0]));
+
+    let history = state.store.load_active_context(&bot.session_id).unwrap();
+    assert!(
+        history.iter().any(|m| {
+            m.role == Role::Assistant
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("wakeup-redelivered-ok"))
+                })
+        }),
+        "expected redelivered wake-up turn to complete on fresh worker: {history:?}"
+    );
+    assert!(
+        state
+            .store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .unwrap()
+            .is_empty(),
+        "bot-inbox wake-up should be marked notified/delivered"
     );
 
     let _ = srv.shutdown().await;

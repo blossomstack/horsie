@@ -1347,7 +1347,9 @@ impl ServerState {
         }
 
         let drained_pending = if drain_pending && !bot.paused && idle {
-            self.dispatch_pending_messages(&sid)
+            let dispatched = self.dispatch_pending_messages(&sid);
+            self.process_bot_inbox_wakeups(Utc::now());
+            dispatched || self.is_session_running(&sid)
         } else {
             false
         };
@@ -2361,16 +2363,24 @@ impl ServerState {
                 break;
             }
 
+            if cancel.is_cancelled()
+                && let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id)
+            {
+                // Requeue any queued bot-inbox wake-ups BEFORE `next_session_messages` removes
+                // `session_id` from `active_runs` and fires `run_finished_notify`, so callers
+                // waiting on idle (e.g. `reset_bot_worker`) observe the requeued inbox rows.
+                self.requeue_queued_wakes(&bot.id, &session_id);
+            }
+
             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
         }
 
-        if cancel.is_cancelled()
-            && let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id)
-        {
-            self.requeue_queued_wakes(&bot.id, &session_id);
-        }
-
         if !finished {
+            if cancel.is_cancelled()
+                && let Ok(Some(bot)) = self.store.get_bot_by_session_id(&session_id)
+            {
+                self.requeue_queued_wakes(&bot.id, &session_id);
+            }
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
             self.pause_cancels
