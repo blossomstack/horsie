@@ -419,13 +419,7 @@ async fn load_comms_attachment_from_disk(
         return Err(ServerError::bad_request("invalid attachment id"));
     }
 
-    match load_attachment_from_comms_dir(state, id).await {
-        Ok(res) => Ok(res),
-        Err(err) if err.status == StatusCode::NOT_FOUND => {
-            load_session_attachment_fallback(state, id).await
-        }
-        Err(err) => Err(err),
-    }
+    load_attachment_from_comms_dir(state, id).await
 }
 
 /// Serves an uploaded Comms attachment (`GET /api/v1/comms/attachments/{id}`).
@@ -433,7 +427,13 @@ pub async fn get_comms_attachment(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (meta, _file_path, bytes) = load_comms_attachment_from_disk(&state, &id).await?;
+    let (meta, _file_path, bytes) = match load_comms_attachment_from_disk(&state, &id).await {
+        Ok(res) => res,
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            load_session_attachment_fallback(&state, &id).await?
+        }
+        Err(err) => return Err(err),
+    };
     let disposition = content_disposition_value(&meta.filename, &meta.mime_type);
     Ok((
         StatusCode::OK,

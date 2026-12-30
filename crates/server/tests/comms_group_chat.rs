@@ -1472,6 +1472,24 @@ async fn comms_get_attachment_falls_back_to_session_attachments_and_enforces_sec
         png_bytes.as_slice()
     );
 
+    // 2b. POST /api/v1/comms/send must reject a session-only attachment ID with 400
+    // (fallback is strictly scoped to GET /api/v1/comms/attachments/{id}).
+    let send_session_att_resp = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@DirectChat check".to_string(),
+            Some(vec![att_id.clone()]),
+        ))
+        .send()
+        .await
+        .expect("send with session-only attachment id");
+    assert_eq!(send_session_att_resp.status().as_u16(), 400);
+
     // 3. Non-image (SVG) in session dir must be served with attachment disposition + nosniff
     let session_dir = store.session_attachments_dir(&bot.session_id);
     std::fs::create_dir_all(&session_dir).expect("create session dir");
