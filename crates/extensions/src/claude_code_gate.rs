@@ -808,6 +808,9 @@ fn evaluate_regular_session_bash_inner(
     let mut dir_stack: Vec<Vec<PathBuf>> = Vec::new();
     let mut unknown_cwd = initial_unknown_cwd;
     let mut pre_cd_state_for_or: Option<(Vec<PathBuf>, bool)> = None;
+    let mut safe_loop_vars: HashMap<String, Vec<String>> = HashMap::new();
+    let mut loop_var_stack: Vec<Option<String>> = Vec::new();
+    let mut ifs_modified = false;
 
     for stmt in statements {
         // In `cd <dir> || <fallback>`, `<fallback>` runs only when `cd` fails, so it executes
@@ -901,28 +904,50 @@ fn evaluate_regular_session_bash_inner(
 
         let mut next_pre_cd_for_or: Option<(Vec<PathBuf>, bool)> = None;
         let is_mutating = match &analyzed_stages {
-            None => true, // Fail-closed on parse errors / unbalanced quotes / complex constructs.
+            None => {
+                // Fail-closed on parse errors / unbalanced quotes / complex constructs:
+                // invalidate tracked loop variables since an unparsed statement may mutate them.
+                safe_loop_vars.clear();
+                if stmt.raw.contains("IFS") {
+                    ifs_modified = true;
+                }
+                true
+            }
             Some(stages) if stages.is_empty() => false,
             Some(stages) => {
                 let single_stage = stages.len() == 1;
                 let mut all_read_only = true;
-                for st in stages {
+                let classify_ctx = StageClassifyCtx {
+                    store,
+                    session_id,
+                    gate_dir,
+                    stmt_cwds: &stmt_cwds,
+                    stmt_unknown_cwd,
+                    home,
+                    data_dir_str,
+                };
+                for (stage_idx, st) in stages.iter().enumerate() {
                     if !st.leaked_from_subst.is_empty() {
                         record_subst_leaked_vars(
                             &st.parsed,
                             &st.leaked_from_subst,
                             vars,
+                            &mut safe_loop_vars,
+                            &mut ifs_modified,
                             home,
                             data_dir_str,
                         );
                     }
                     match classify_and_track_stage(
                         &st.parsed,
+                        stage_idx,
                         st.has_subst,
+                        &classify_ctx,
                         vars,
+                        &mut safe_loop_vars,
+                        &mut loop_var_stack,
+                        &mut ifs_modified,
                         exported_var_names,
-                        home,
-                        data_dir_str,
                     ) {
                         StageOutcome::ReadOnly => {}
                         StageOutcome::Cd(action) => {
@@ -945,6 +970,13 @@ fn evaluate_regular_session_bash_inner(
                             }
                         }
                         StageOutcome::Mutating => {
+                            // Any mutating statement (e.g. `read`, `printf -v`, `mapfile`,
+                            // `unset`, `eval`, etc.) may mutate shell variables even before
+                            // `cd <own_bin>`, so invalidate all tracked safe loop variables.
+                            safe_loop_vars.clear();
+                            if stmt.raw.contains("IFS") {
+                                ifs_modified = true;
+                            }
                             all_read_only = false;
                         }
                     }
@@ -2261,6 +2293,8 @@ fn record_subst_leaked_vars(
     stage: &ParsedStage,
     leaked: &[String],
     vars: &mut HashMap<String, Vec<String>>,
+    safe_loop_vars: &mut HashMap<String, Vec<String>>,
+    ifs_modified: &mut bool,
     home: &str,
     data_dir_str: &str,
 ) {
@@ -2301,6 +2335,11 @@ fn record_subst_leaked_vars(
         && slice[2].text == "in"
     {
         let var_name = &slice[1].text;
+        safe_loop_vars.remove(var_name);
+        if var_name == "IFS" {
+            *ifs_modified = true;
+            safe_loop_vars.clear();
+        }
         for cand in leaked {
             record_var_values(vars, var_name, cand, home, data_dir_str);
         }
@@ -2315,7 +2354,12 @@ fn record_subst_leaked_vars(
     {
         for w in &slice[1..] {
             if let Some((name, rhs)) = parse_var_assignment(w) {
+                if name == "IFS" {
+                    *ifs_modified = true;
+                    safe_loop_vars.clear();
+                }
                 if rhs.contains(CMD_SUBST_PLACEHOLDER) {
+                    safe_loop_vars.remove(name);
                     for cand in leaked {
                         record_var_values(vars, name, cand, home, data_dir_str);
                     }
@@ -2327,7 +2371,12 @@ fn record_subst_leaked_vars(
 
     for w in slice {
         if let Some((name, rhs)) = parse_var_assignment(w) {
+            if name == "IFS" {
+                *ifs_modified = true;
+                safe_loop_vars.clear();
+            }
             if rhs.contains(CMD_SUBST_PLACEHOLDER) {
+                safe_loop_vars.remove(name);
                 for cand in leaked {
                     record_var_values(vars, name, cand, home, data_dir_str);
                 }
@@ -2338,13 +2387,56 @@ fn record_subst_leaked_vars(
     }
 }
 
+struct StageClassifyCtx<'a> {
+    store: &'a SessionStore,
+    session_id: &'a str,
+    gate_dir: &'a Path,
+    stmt_cwds: &'a [PathBuf],
+    stmt_unknown_cwd: bool,
+    home: &'a str,
+    data_dir_str: &'a str,
+}
+
+fn is_safe_literal_for_word(word: &ParsedWord, ctx: &StageClassifyCtx<'_>) -> bool {
+    if word.has_unquoted_dollar
+        || word.text.is_empty()
+        || word.text.starts_with('-')
+        || word.text.starts_with('+')
+        || word.text.starts_with('/')
+        || word.text.contains(CMD_SUBST_PLACEHOLDER)
+        || !word
+            .text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        || Path::new(&word.text)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || word.text.contains("..")
+    {
+        return false;
+    }
+    for cwd in ctx.stmt_cwds {
+        let resolved = resolve_path(cwd, &word.text);
+        if is_within_dir(&resolved, ctx.gate_dir)
+            || is_foreign_bot_bin_or_parent_path(ctx.store, ctx.session_id, &resolved)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify_and_track_stage(
     stage: &ParsedStage,
+    stage_idx: usize,
     has_subst: bool,
+    ctx: &StageClassifyCtx<'_>,
     vars: &mut HashMap<String, Vec<String>>,
+    safe_loop_vars: &mut HashMap<String, Vec<String>>,
+    loop_var_stack: &mut Vec<Option<String>>,
+    ifs_modified: &mut bool,
     exported_var_names: &mut HashSet<String>,
-    home: &str,
-    data_dir_str: &str,
 ) -> StageOutcome {
     // Strip leading unquoted shell control-flow keywords (`if`, `then`, `else`, `elif`,
     // `do`, `while`, `until`, `!`, `time`, `{`).
@@ -2357,6 +2449,9 @@ fn classify_and_track_stage(
                 "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time" | "{"
             )
         {
+            if matches!(w.text.as_str(), "while" | "until") {
+                loop_var_stack.push(None);
+            }
             idx += 1;
         } else {
             break;
@@ -2364,17 +2459,32 @@ fn classify_and_track_stage(
     }
 
     let mut end = stage.words.len();
+    let mut done_count = 0usize;
     while end > idx {
         let w = &stage.words[end - 1];
         if !w.was_quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac") {
+            if w.text == "done" {
+                done_count += 1;
+            }
             end -= 1;
         } else {
             break;
         }
     }
 
+    let pop_done = |done_count: usize,
+                    loop_var_stack: &mut Vec<Option<String>>,
+                    safe_loop_vars: &mut HashMap<String, Vec<String>>| {
+        for _ in 0..done_count {
+            if let Some(Some(var_name)) = loop_var_stack.pop() {
+                safe_loop_vars.remove(&var_name);
+            }
+        }
+    };
+
     let slice = &stage.words[idx..end];
     if slice.is_empty() {
+        pop_done(done_count, loop_var_stack, safe_loop_vars);
         return if stage.has_dynamic_exec || stage.has_unsafe_output_redirection() {
             StageOutcome::Mutating
         } else {
@@ -2383,6 +2493,10 @@ fn classify_and_track_stage(
     }
 
     // Track `for <var> in <items...>` loop variable assignments.
+    // Only treat the `for` header as read-only (and bind `safe_loop_vars`) when `IFS` has not
+    // been modified and every item is a safe literal relative filename token (no command
+    // substitution, no `$` expansion, no globs, no `..` path traversal, no foreign/root `bin/`
+    // or gate paths).
     if !slice[0].was_quoted
         && slice[0].text == "for"
         && slice.len() >= 3
@@ -2392,13 +2506,36 @@ fn classify_and_track_stage(
         && slice[2].text == "in"
     {
         let var_name = &slice[1].text;
-        for item in &slice[3..] {
-            record_var_values(vars, var_name, &item.text, home, data_dir_str);
+        let items = &slice[3..];
+        if var_name == "IFS" {
+            *ifs_modified = true;
+            safe_loop_vars.clear();
         }
-        return if stage.has_dynamic_exec || stage.has_unsafe_output_redirection() {
-            StageOutcome::Mutating
+        for item in items {
+            record_var_values(vars, var_name, &item.text, ctx.home, ctx.data_dir_str);
+        }
+        let is_safe_header = !*ifs_modified
+            && !has_subst
+            && !stage.has_dynamic_exec
+            && !stage.has_unsafe_output_redirection()
+            && !ctx.stmt_unknown_cwd
+            && !items.is_empty()
+            && items.iter().all(|item| is_safe_literal_for_word(item, ctx));
+        if is_safe_header {
+            safe_loop_vars.insert(
+                var_name.to_string(),
+                items.iter().map(|w| w.text.clone()).collect(),
+            );
+            loop_var_stack.push(Some(var_name.to_string()));
         } else {
+            safe_loop_vars.remove(var_name);
+            loop_var_stack.push(None);
+        }
+        pop_done(done_count, loop_var_stack, safe_loop_vars);
+        return if is_safe_header {
             StageOutcome::ReadOnly
+        } else {
+            StageOutcome::Mutating
         };
     }
 
@@ -2414,18 +2551,30 @@ fn classify_and_track_stage(
                 && slice[1..]
                     .iter()
                     .any(|w| w.text.starts_with('-') && w.text.contains('x')));
+        // Declarations can shadow, alias (`-n`), or mutate variables; invalidate tracked
+        // safe loop variables conservatively.
+        safe_loop_vars.clear();
         for w in &slice[1..] {
             if let Some((name, rhs)) = parse_var_assignment(w) {
-                record_var_values(vars, name, rhs, home, data_dir_str);
+                if name == "IFS" {
+                    *ifs_modified = true;
+                }
+                record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
                 if is_export {
                     exported_var_names.insert(name.to_string());
                 }
-            } else if is_export && is_valid_shell_var_name(&w.text) {
-                // `export BIN` / `export "BIN"` / `declare -x 'BIN'` exposes an already-assigned
-                // or subsequently-assigned variable to child processes.
-                exported_var_names.insert(w.text.clone());
+            } else if is_valid_shell_var_name(&w.text) {
+                if w.text == "IFS" {
+                    *ifs_modified = true;
+                }
+                if is_export {
+                    // `export BIN` / `export "BIN"` / `declare -x 'BIN'` exposes an already-assigned
+                    // or subsequently-assigned variable to child processes.
+                    exported_var_names.insert(w.text.clone());
+                }
             }
         }
+        pop_done(done_count, loop_var_stack, safe_loop_vars);
         return if stage.has_dynamic_exec || stage.has_unsafe_output_redirection() {
             StageOutcome::Mutating
         } else {
@@ -2437,7 +2586,12 @@ fn classify_and_track_stage(
     let mut cmd_idx = 0;
     while cmd_idx < slice.len() {
         if let Some((name, rhs)) = parse_var_assignment(&slice[cmd_idx]) {
-            record_var_values(vars, name, rhs, home, data_dir_str);
+            safe_loop_vars.remove(name);
+            if name == "IFS" {
+                *ifs_modified = true;
+                safe_loop_vars.clear();
+            }
+            record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
             cmd_idx += 1;
         } else {
             break;
@@ -2446,6 +2600,7 @@ fn classify_and_track_stage(
 
     // Pure variable assignment(s) with no command.
     if cmd_idx >= slice.len() {
+        pop_done(done_count, loop_var_stack, safe_loop_vars);
         return if stage.has_dynamic_exec || stage.has_unsafe_output_redirection() {
             StageOutcome::Mutating
         } else {
@@ -2454,6 +2609,7 @@ fn classify_and_track_stage(
     }
 
     if stage.has_dynamic_exec || stage.has_unsafe_output_redirection() {
+        pop_done(done_count, loop_var_stack, safe_loop_vars);
         return StageOutcome::Mutating;
     }
 
@@ -2466,6 +2622,7 @@ fn classify_and_track_stage(
     // Directory-changing builtins (`cd`, `pushd`, `popd`).
     match prog {
         "cd" => {
+            pop_done(done_count, loop_var_stack, safe_loop_vars);
             if has_subst {
                 return StageOutcome::Cd(CdAction::Unknown);
             }
@@ -2492,6 +2649,7 @@ fn classify_and_track_stage(
             };
         }
         "pushd" => {
+            pop_done(done_count, loop_var_stack, safe_loop_vars);
             if has_subst {
                 return StageOutcome::Cd(CdAction::PushdUnknown);
             }
@@ -2503,16 +2661,21 @@ fn classify_and_track_stage(
             }
             return StageOutcome::ReadOnly;
         }
-        "popd" => return StageOutcome::Cd(CdAction::Popd),
+        "popd" => {
+            pop_done(done_count, loop_var_stack, safe_loop_vars);
+            return StageOutcome::Cd(CdAction::Popd);
+        }
         _ => {}
     }
 
     let is_ro = match prog {
         "[" | "[[" | "test" | "true" | "false" | ":" | "ls" | "cat" | "head" | "tail" | "echo"
-        | "printf" | "stat" | "file" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df"
-        | "du" | "ps" | "wc" | "tree" | "readlink" | "realpath" | "basename" | "dirname" | "id"
-        | "printenv" | "cut" | "tr" | "diff" | "cmp" | "md5" | "md5sum" | "shasum"
-        | "sha256sum" | "cksum" | "rg" | "grep" | "egrep" | "fgrep" | "jq" => true,
+        | "stat" | "file" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df" | "du" | "ps"
+        | "wc" | "tree" | "readlink" | "realpath" | "basename" | "dirname" | "id" | "printenv"
+        | "cut" | "tr" | "diff" | "cmp" | "md5" | "md5sum" | "shasum" | "sha256sum" | "cksum"
+        | "rg" | "grep" | "egrep" | "fgrep" | "jq" => true,
+        // `printf -v <var>` mutates shell variables -> never treat as read-only.
+        "printf" => !has_subst && is_read_only_printf_command(&slice[cmd_idx + 1..]),
         // Flag-dependent commands: never classify as read-only when arguments contain `$(...)`
         // (prevents flag smuggling like `find <protected> $(echo -delete)` or `curl $(echo -o) ...`).
         "env" => !has_subst && args.is_empty(),
@@ -2540,14 +2703,253 @@ fn classify_and_track_stage(
         "git" => !has_subst && is_read_only_git_command(&args),
         "curl" => !has_subst && is_read_only_curl_command(&args),
         "sed" => !has_subst && is_read_only_sed_command(&slice[cmd_idx + 1..]),
+        "bash" | "sh" | "/bin/bash" | "/bin/sh" => {
+            !has_subst
+                && cmd_idx == 0
+                && stage_idx == 0
+                && is_read_only_shell_syntax_check(
+                    stage,
+                    &slice[cmd_idx + 1..],
+                    ctx,
+                    safe_loop_vars,
+                    *ifs_modified,
+                )
+        }
         _ => false,
     };
 
+    pop_done(done_count, loop_var_stack, safe_loop_vars);
     if is_ro {
         StageOutcome::ReadOnly
     } else {
         StageOutcome::Mutating
     }
+}
+
+/// Returns `true` ONLY for `printf` invocations that do not use `-v` (variable assignment)
+/// or dynamic option flags.
+fn is_read_only_printf_command(word_args: &[ParsedWord]) -> bool {
+    for w in word_args {
+        if w.text == "--" {
+            return !w.has_unquoted_dollar;
+        }
+        if w.text.starts_with('-') && w.text != "-" {
+            // Reject `-v`, `-v<var>`, and any unknown option flags.
+            return false;
+        }
+        if w.has_unquoted_dollar {
+            // Reject unquoted `$VAR` in leading option position (e.g. `F=-v; printf $F ...`).
+            return false;
+        }
+        // First non-option argument is the format string; remaining args are values.
+        return true;
+    }
+    true
+}
+
+/// Strictly expands ONLY exact `$var` or `${var}` references for variables bound in
+/// `safe_loop_vars` (or fixed env vars `HOME`, `HORSIE_DATA_DIR`, `TI_DATA_DIR`).
+/// Rejects parameter expansion modifiers (`${var/...}`, `${var:-...}`, etc.), unknown
+/// variables, and combinatorial blowup (returns `None` to fail closed).
+fn expand_safe_loop_vars_strict(
+    input: &str,
+    safe_loop_vars: &HashMap<String, Vec<String>>,
+    home: &str,
+    data_dir: &str,
+) -> Option<Vec<String>> {
+    let bytes = input.as_bytes();
+    let mut results = vec![String::new()];
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let (var_name, next_i) = if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let name_start = i + 2;
+                let mut j = name_start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j == name_start || j >= bytes.len() || bytes[j] != b'}' {
+                    return None;
+                }
+                let name = &input[name_start..j];
+                if !is_valid_shell_var_name(name) {
+                    return None;
+                }
+                (name, j + 1)
+            } else if i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            {
+                let name_start = i + 1;
+                let mut j = name_start + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let name = &input[name_start..j];
+                (name, j)
+            } else {
+                return None;
+            };
+
+            let replacements: Vec<&str> = if let Some(vals) = safe_loop_vars.get(var_name) {
+                vals.iter().map(String::as_str).collect()
+            } else if var_name == "HOME" && !home.is_empty() {
+                vec![home]
+            } else if matches!(var_name, "HORSIE_DATA_DIR" | "TI_DATA_DIR") && !data_dir.is_empty()
+            {
+                vec![data_dir]
+            } else {
+                return None;
+            };
+
+            if replacements.is_empty() {
+                return None;
+            }
+            let mut next_results = Vec::with_capacity(results.len() * replacements.len());
+            for prefix in &results {
+                for rep in &replacements {
+                    if next_results.len() >= 64 {
+                        return None;
+                    }
+                    let mut s = prefix.clone();
+                    s.push_str(rep);
+                    next_results.push(s);
+                }
+            }
+            results = next_results;
+            i = next_i;
+        } else {
+            let ch = input[i..].chars().next()?;
+            for s in &mut results {
+                s.push(ch);
+            }
+            i += ch.len_utf8();
+        }
+    }
+
+    Some(results)
+}
+
+/// Returns `true` ONLY for strictly read-only `bash -n <script>` / `sh -n <script>`
+/// (and `bash -n -- <script>`) syntax-check invocations targeting own-space `bin/` scripts
+/// or own workspace files:
+/// - Rejects `-c`, `-s`, `-i`, `-nc`, combined flags, long options, and missing `-n`
+/// - Rejects stdin/heredoc input (`<`, `<<`, `<<<`, `<&`, bare `-`, missing script arg)
+/// - Rejects `$` expansion in flags, and allows `$var` / `${var}` in the script path ONLY
+///   for safe literal loop variables (or fixed env vars) resolving strictly to own-space
+///   `bin/` scripts or own workspace files.
+fn is_read_only_shell_syntax_check(
+    stage: &ParsedStage,
+    word_args: &[ParsedWord],
+    ctx: &StageClassifyCtx<'_>,
+    safe_loop_vars: &HashMap<String, Vec<String>>,
+    ifs_modified: bool,
+) -> bool {
+    if ctx.stmt_unknown_cwd || word_args.is_empty() {
+        return false;
+    }
+    if !stage.redirs.iter().all(|r| r.is_output) {
+        return false;
+    }
+
+    let mut i = 0;
+    let mut saw_n = false;
+    let mut saw_double_dash = false;
+    while i < word_args.len() {
+        let w = &word_args[i];
+        if w.text == "--" {
+            if w.has_unquoted_dollar {
+                return false;
+            }
+            saw_double_dash = true;
+            i += 1;
+            break;
+        }
+        if w.text == "-n" {
+            if w.has_unquoted_dollar {
+                return false;
+            }
+            saw_n = true;
+            i += 1;
+            continue;
+        }
+        if w.text.starts_with('-') || w.text.starts_with('+') {
+            return false;
+        }
+        break;
+    }
+
+    if !saw_n || word_args.len() != i + 1 {
+        return false;
+    }
+
+    let script_word = &word_args[i];
+    if script_word.text.is_empty()
+        || script_word.text == "-"
+        || (!saw_double_dash
+            && (script_word.text.starts_with('-') || script_word.text.starts_with('+')))
+        || script_word.text.contains(CMD_SUBST_PLACEHOLDER)
+    {
+        return false;
+    }
+
+    let expanded_targets = if script_word.has_unquoted_dollar {
+        if ifs_modified {
+            return false;
+        }
+        let Some(expanded) = expand_safe_loop_vars_strict(
+            &script_word.text,
+            safe_loop_vars,
+            ctx.home,
+            ctx.data_dir_str,
+        ) else {
+            return false;
+        };
+        expanded
+    } else {
+        vec![script_word.text.clone()]
+    };
+
+    if expanded_targets.is_empty() {
+        return false;
+    }
+
+    let own_workspace = ctx
+        .store
+        .get_session(ctx.session_id)
+        .ok()
+        .flatten()
+        .map(|meta| ctx.store.workspace_dir(&meta.space_id));
+
+    for target in &expanded_targets {
+        if target.is_empty()
+            || target == "-"
+            || (!saw_double_dash && (target.starts_with('-') || target.starts_with('+')))
+            || contains_unexpanded_var(target)
+            || target.contains(CMD_SUBST_PLACEHOLDER)
+            || target.contains(['*', '?', '[', ']'])
+        {
+            return false;
+        }
+        for cwd in ctx.stmt_cwds {
+            let resolved = resolve_path(cwd, target);
+            if is_within_dir(&resolved, ctx.gate_dir)
+                || is_foreign_bot_bin_or_parent_path(ctx.store, ctx.session_id, &resolved)
+            {
+                return false;
+            }
+            let is_own_bin_script =
+                is_own_space_bot_bin_script_path(ctx.store, ctx.session_id, &resolved);
+            let is_own_ws_file = own_workspace
+                .as_ref()
+                .is_some_and(|ws| is_within_dir(&resolved, ws));
+            if !is_own_bin_script && !is_own_ws_file {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Returns `true` ONLY for strictly non-mutating `sed` invocations:
@@ -5568,6 +5970,313 @@ mod tests {
         assert!(saw_resolved, "expected ApprovalResolved cleanup event");
 
         let _ = std::fs::remove_dir_all(&gate_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regular_session_allows_readonly_cd_own_bin_verify_cmds_and_blocks_bypasses() {
+        let dir = make_temp_dir("horsie-gate-ro-verify");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("space B");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("bot A");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("bot B");
+        let root_bot = store
+            .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+            .expect("root bot");
+
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_scripts = ws_a.join("scripts");
+        std::fs::create_dir_all(&ws_scripts).unwrap();
+        let ws_check_sh = ws_scripts.join("check.sh");
+        write_file_with_mode(&ws_check_sh, b"#!/bin/sh\necho ok\n", 0o755).unwrap();
+
+        let own_bin = bot_a.bot_dir.join("bin");
+        let foreign_bin = bot_b.bot_dir.join("bin");
+        let root_bin = root_bot.bot_dir.join("bin");
+        std::fs::create_dir_all(&own_bin).unwrap();
+        std::fs::create_dir_all(&foreign_bin).unwrap();
+        std::fs::create_dir_all(&root_bin).unwrap();
+
+        let appshelf_sh = own_bin.join("appshelf.sh");
+        let helper_sh = own_bin.join("helper.sh");
+        let foreign_sh = foreign_bin.join("other.sh");
+        let root_sh = root_bin.join("admin.sh");
+        for p in [&appshelf_sh, &helper_sh, &foreign_sh, &root_sh] {
+            write_file_with_mode(p, b"#!/bin/sh\necho ok\n", 0o755).unwrap();
+        }
+
+        // Symlink inside own_bin pointing outside own_bin must be rejected by bash -n.
+        #[cfg(unix)]
+        {
+            let outside_script = dir.join("outside.sh");
+            write_file_with_mode(&outside_script, b"#!/bin/sh\necho outside\n", 0o755).unwrap();
+            std::os::unix::fs::symlink(&outside_script, own_bin.join("link.sh")).unwrap();
+        }
+
+        let session_a = store
+            .create_session_in_space(&space_a.id, Some("Dev A".into()), "claude_code", "sonnet")
+            .expect("session A");
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session_a.id.clone(),
+            dir.join("gate-dir"),
+        );
+        // Unattended mode turns RequireApproval into immediate Err so every unexpected
+        // prompt is caught deterministically.
+        let cfg = make_config(&session_a.id, &ws_a, PermissionMode::FullAuto, true);
+
+        let allowed_cmds = vec![
+            // Exact reported pattern #1: cd <own_bin> + grep -rnE + diff against /tmp backup
+            format!(
+                "cd {} && grep -rnE 'echo|ok' appshelf.sh helper.sh; diff -u /tmp/bin-bak/appshelf.sh appshelf.sh",
+                own_bin.display()
+            ),
+            // Exact reported pattern #2: cd <own_bin> + grep -rn + read-only for loop with bash -n
+            format!(
+                "cd {} && grep -rn 'echo' appshelf.sh; for f in appshelf helper; do bash -n \"$f.sh\" && echo \"$f ok\"; done",
+                own_bin.display()
+            ),
+            // Unquoted $f.sh and braced ${f}.sh variants inside safe literal for loop
+            format!(
+                "cd {} && for f in appshelf helper; do bash -n $f.sh && echo $f ok; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf helper; do sh -n \"${{f}}.sh\" && echo \"${{f}} ok\"; done",
+                own_bin.display()
+            ),
+            // Direct bash -n / sh -n / bash -n -- on own_bin scripts and workspace scripts
+            format!("cd {} && bash -n appshelf.sh", own_bin.display()),
+            format!("cd {} && sh -n appshelf.sh", own_bin.display()),
+            format!("cd {} && bash -n -- appshelf.sh", own_bin.display()),
+            format!("cd {} && bash -n appshelf.sh 2>&1 | head -5", own_bin.display()),
+            format!("bash -n {}", appshelf_sh.display()),
+            format!("sh -n -- {}", helper_sh.display()),
+            "bash -n scripts/check.sh".to_string(),
+            "sh -n ./scripts/check.sh".to_string(),
+            // Other read-only inspection commands after cd <own_bin>
+            format!(
+                "cd {} && ls -la && stat appshelf.sh && wc -l appshelf.sh && sed -n '1,5p' appshelf.sh",
+                own_bin.display()
+            ),
+            // Read-only diff inside a safe literal for loop
+            format!(
+                "cd {} && for f in appshelf helper; do diff -u /tmp/bin-bak/\"$f.sh\" \"$f.sh\" || true; done",
+                own_bin.display()
+            ),
+            // Safe printf (no -v) inside a read-only for loop
+            format!(
+                "cd {} && for f in appshelf helper; do bash -n \"$f.sh\" && printf '%s ok\\n' \"$f\"; done",
+                own_bin.display()
+            ),
+        ];
+
+        for cmd in allowed_cmds {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_ok(),
+                "expected read-only verification command to be ALLOWED, got {res:?}:\n{cmd}"
+            );
+        }
+
+        let mut blocked_cmds = vec![
+            // bash/sh execution flags and combined flags -> FAIL CLOSED
+            format!("cd {} && bash -c 'echo hi'", own_bin.display()),
+            format!("cd {} && sh -c 'echo hi'", own_bin.display()),
+            format!("cd {} && bash -s appshelf.sh", own_bin.display()),
+            format!("cd {} && bash -i appshelf.sh", own_bin.display()),
+            format!("cd {} && bash -nc 'touch evil.sh'", own_bin.display()),
+            format!("cd {} && sh -nc 'touch evil.sh'", own_bin.display()),
+            format!("cd {} && bash -cn 'touch evil.sh'", own_bin.display()),
+            format!("cd {} && bash -n -c 'touch evil.sh'", own_bin.display()),
+            format!("cd {} && bash -nx appshelf.sh", own_bin.display()),
+            format!("cd {} && bash appshelf.sh", own_bin.display()),
+            format!("cd {} && sh appshelf.sh", own_bin.display()),
+            // Stdin / heredoc / piped stdin to bash -n -> FAIL CLOSED
+            format!("cd {} && bash -n", own_bin.display()),
+            format!("cd {} && bash -n -", own_bin.display()),
+            format!("cd {} && bash -n < appshelf.sh", own_bin.display()),
+            format!("cd {} && bash -n <<'EOF'\necho hi\nEOF", own_bin.display()),
+            format!("cd {} && echo 'echo hi' | bash -n", own_bin.display()),
+            format!("cd {} && cat appshelf.sh | bash -n", own_bin.display()),
+            // Command substitution & env/flag smuggling with bash -n / sh -n -> FAIL CLOSED
+            format!("cd {} && bash -n \"$(echo appshelf.sh)\"", own_bin.display()),
+            format!("cd {} && sh -n $(echo appshelf.sh)", own_bin.display()),
+            format!("cd {} && bash -n `echo appshelf.sh`", own_bin.display()),
+            format!("cd {} && FLAG=-c; bash $FLAG 'touch evil.sh'", own_bin.display()),
+            format!("cd {} && BASH_ENV=/tmp/evil.sh bash -n appshelf.sh", own_bin.display()),
+            format!("cd {} && X=appshelf; bash -n \"$X.sh\"", own_bin.display()),
+            // Loop variable smuggling, parameter modifiers, reassignment, post-done use -> FAIL CLOSED
+            format!(
+                "cd {} && for f in appshelf; do bash -n \"${{f/appshelf/..\\/evil}}.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do bash -n \"${{f:-../evil}}.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do f=../evil; bash -n \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do bash -n \"$f.sh\"; done; bash -n \"$f.sh\"",
+                own_bin.display()
+            ),
+            // Path traversal, command substitution, globs, and option-splitting in for-loop header -> FAIL CLOSED
+            format!(
+                "cd {} && for f in ../other/evil; do bash -n \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in ../other/evil; do echo \"$f\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in $(ls); do bash -n \"$f\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in *.sh; do bash -n \"$f\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in \"-c evil\"; do bash -n $f; done",
+                own_bin.display()
+            ),
+            // Mutating commands & output redirections inside for-loop or after cd <own_bin> -> FAIL CLOSED
+            format!(
+                "cd {} && for f in appshelf; do echo x > \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do echo x >> \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do rm \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do sed -i 's/ok/bad/' \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do chmod +x \"$f.sh\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do mv \"$f.sh\" \"$f.sh.bak\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do cp \"$f.sh\" \"$f.sh.bak\"; done",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && for f in appshelf; do echo \"$f\"; done > evil.sh",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && diff -u /tmp/bin-bak/appshelf.sh appshelf.sh > /tmp/out.diff",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && diff -u /tmp/bin-bak/appshelf.sh appshelf.sh | tee /tmp/out.diff",
+                own_bin.display()
+            ),
+            format!(
+                "cd {} && grep -rnE 'echo' appshelf.sh > out.txt",
+                own_bin.display()
+            ),
+            // Foreign / root bot bin reads & non-bin protected targets -> FAIL CLOSED
+            format!(
+                "cd {} && diff -u {} appshelf.sh",
+                own_bin.display(),
+                foreign_sh.display()
+            ),
+            format!(
+                "cd {} && grep -rn 'echo' {}",
+                own_bin.display(),
+                root_sh.display()
+            ),
+            format!("cd {} && bash -n {}", own_bin.display(), foreign_sh.display()),
+            format!("cd {} && sh -n {}", own_bin.display(), root_sh.display()),
+            format!(
+                "cd {} && for f in {}; do bash -n \"$f\"; done",
+                own_bin.display(),
+                foreign_sh.display()
+            ),
+            format!(
+                "bash -n {}",
+                bot_a.bot_dir.join("readonly-bin.json").display()
+            ),
+            // Security review critical bypass regressions:
+            // 1. `printf -v` mutating loop var + unquoted `$f` + `+n`
+            format!(
+                "cd {} && for f in appshelf; do printf -v f '%s' '+n /tmp/evil.sh'; bash -n $f; done",
+                own_bin.display()
+            ),
+            // 2. `read` mutating loop var before `cd <own_bin>` + unquoted `$f` + `+n`
+            format!(
+                "for f in appshelf; do read f <<< '+n /tmp/evil.sh'; cd {}; bash -n $f; done",
+                own_bin.display()
+            ),
+            // 3. `IFS` reassignment + unquoted `$f` word-splitting + `+n`
+            format!(
+                "cd {} && IFS=: && for f in +n:/tmp/evil.sh; do bash -n $f; done",
+                own_bin.display()
+            ),
+            // Additional defense-in-depth variants: IFS modified before cd, direct `+n`, `unset`
+            format!(
+                "IFS=:; cd {} && for f in appshelf; do bash -n $f.sh; done",
+                own_bin.display()
+            ),
+            format!("cd {} && bash -n +n appshelf.sh", own_bin.display()),
+            format!(
+                "cd {} && for f in appshelf; do unset f; bash -n $f; done",
+                own_bin.display()
+            ),
+        ];
+
+        #[cfg(unix)]
+        blocked_cmds.push(format!("cd {} && bash -n link.sh", own_bin.display()));
+
+        for cmd in blocked_cmds {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "security regression: adversarial command MUST be blocked:\n{cmd}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
