@@ -520,17 +520,203 @@ pub fn is_valid_readonly_bin_script_name(name: &str) -> bool {
     seg_count > 0
 }
 
+/// Returns `true` if `token` is a safe literal argv token for an arg-pinned
+/// `readonly-bin.json` entry's `args_prefix`. Strictly rejects empty strings, whitespace,
+/// control characters (including NUL, CR, LF), and shell metacharacters.
+pub fn is_valid_readonly_bin_arg_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '|' | '&' | ';' | '>' | '<' | '`' | '$' | '(' | ')' | '\\' | '\'' | '"'
+                )
+        })
+}
+
+/// A single allowlist entry in a bot's `<bot_dir>/readonly-bin.json` manifest.
+///
+/// Serializes either as a plain relative script path string (`"foo/bar.sh"`) or as an
+/// arg-pinned object (`{"script": "asc/run.sh", "args_prefix": ["state.mjs"], "allow_extra_args": false}`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ReadonlyBinEntry {
+    /// Plain relative script path under `<bot_dir>/bin/` (any safe arguments allowed).
+    Script(String),
+    /// Arg-pinned script under `<bot_dir>/bin/` requiring exact argv prefix matching.
+    ArgPinned {
+        script: String,
+        args_prefix: Vec<String>,
+        #[serde(default)]
+        allow_extra_args: bool,
+    },
+}
+
+impl ReadonlyBinEntry {
+    /// Convenience constructor for a plain script entry.
+    pub fn script(script: impl Into<String>) -> Self {
+        Self::Script(script.into())
+    }
+
+    /// Convenience constructor for an arg-pinned script entry.
+    pub fn arg_pinned(
+        script: impl Into<String>,
+        args_prefix: Vec<String>,
+        allow_extra_args: bool,
+    ) -> Self {
+        Self::ArgPinned {
+            script: script.into(),
+            args_prefix,
+            allow_extra_args,
+        }
+    }
+
+    /// Returns the relative script path under `<bot_dir>/bin/`.
+    pub fn script_name(&self) -> &str {
+        match self {
+            Self::Script(s) => s.as_str(),
+            Self::ArgPinned { script, .. } => script.as_str(),
+        }
+    }
+
+    /// Validates this entry's script path and (if arg-pinned) every `args_prefix` token.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match self {
+            Self::Script(name) => {
+                if !is_valid_readonly_bin_script_name(name) {
+                    return Err(format!(
+                        "Invalid readonly bin script name '{name}': must be a clean relative path under bin/ (no leading/trailing '/', '//', '.', '..', '\\', or whitespace)."
+                    ));
+                }
+                Ok(())
+            }
+            Self::ArgPinned {
+                script,
+                args_prefix,
+                ..
+            } => {
+                if !is_valid_readonly_bin_script_name(script) {
+                    return Err(format!(
+                        "Invalid readonly bin script name '{script}': must be a clean relative path under bin/ (no leading/trailing '/', '//', '.', '..', '\\', or whitespace)."
+                    ));
+                }
+                if args_prefix.is_empty() {
+                    return Err(format!(
+                        "Invalid readonly bin entry for '{script}': 'args_prefix' must be a non-empty array of literal argument tokens."
+                    ));
+                }
+                for tok in args_prefix {
+                    if !is_valid_readonly_bin_arg_token(tok) {
+                        return Err(format!(
+                            "Invalid args_prefix token '{tok}' for script '{script}': must be non-empty with no whitespace, control characters, or shell metacharacters."
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Strictly parses and validates a JSON value as a `ReadonlyBinEntry`, failing closed on
+    /// unknown fields, wrong types, empty `args_prefix`, or invalid script/arg tokens.
+    pub fn from_json_value(value: &serde_json::Value) -> std::result::Result<Self, String> {
+        match value {
+            serde_json::Value::String(s) => {
+                let entry = Self::Script(s.clone());
+                entry.validate()?;
+                Ok(entry)
+            }
+            serde_json::Value::Object(map) => {
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "script" | "args_prefix" | "allow_extra_args") {
+                        return Err(format!(
+                            "Unknown field '{key}' in readonly_bin_scripts entry; expected only 'script', 'args_prefix', and optional 'allow_extra_args'."
+                        ));
+                    }
+                }
+                let Some(script) = map.get("script").and_then(|v| v.as_str()) else {
+                    return Err(
+                        "Arg-pinned readonly_bin_scripts entry requires a string 'script' field."
+                            .to_string(),
+                    );
+                };
+                let Some(raw_prefix) = map.get("args_prefix").and_then(|v| v.as_array()) else {
+                    return Err(format!(
+                        "Arg-pinned readonly_bin_scripts entry for '{script}' requires a non-empty array 'args_prefix' field."
+                    ));
+                };
+                let mut args_prefix = Vec::with_capacity(raw_prefix.len());
+                for item in raw_prefix {
+                    let Some(tok) = item.as_str() else {
+                        return Err(format!(
+                            "Arg-pinned readonly_bin_scripts entry for '{script}': every item in 'args_prefix' must be a string."
+                        ));
+                    };
+                    args_prefix.push(tok.to_string());
+                }
+                let allow_extra_args = match map.get("allow_extra_args") {
+                    None => false,
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(format!(
+                            "Arg-pinned readonly_bin_scripts entry for '{script}': 'allow_extra_args' must be a boolean."
+                        ));
+                    }
+                };
+                let entry = Self::ArgPinned {
+                    script: script.to_string(),
+                    args_prefix,
+                    allow_extra_args,
+                };
+                entry.validate()?;
+                Ok(entry)
+            }
+            _ => Err(
+                "Each 'readonly_bin_scripts' entry must be a script path string or an object { script, args_prefix, allow_extra_args? }."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Returns `true` if this entry permits executing `rel_script` with post-shell-splitting `args`.
+    pub fn matches(&self, rel_script: &str, args: &[&str]) -> bool {
+        match self {
+            Self::Script(script) => script == rel_script,
+            Self::ArgPinned {
+                script,
+                args_prefix,
+                allow_extra_args,
+            } => {
+                if script != rel_script || args_prefix.is_empty() {
+                    return false;
+                }
+                let prefix_matches = args.len() >= args_prefix.len()
+                    && args
+                        .iter()
+                        .zip(args_prefix.iter())
+                        .all(|(actual, expected)| *actual == expected.as_str());
+                if *allow_extra_args {
+                    prefix_matches
+                } else {
+                    prefix_matches && args.len() == args_prefix.len()
+                }
+            }
+        }
+    }
+}
+
 /// Returns the path to a bot's read-only `bin/` allowlist manifest (`<bot_dir>/readonly-bin.json`).
 pub fn bot_readonly_bin_manifest_path(bot_dir: &Path) -> PathBuf {
     bot_dir.join(BOT_READONLY_BIN_MANIFEST_FILENAME)
 }
 
-/// Loads the explicit allowlist of read-only script basenames from `<bot_dir>/readonly-bin.json`.
+/// Loads the explicit allowlist of read-only script entries from `<bot_dir>/readonly-bin.json`.
 ///
-/// Supports either a JSON array of strings (`["ghs", "cycle-check.sh"]`) or an object with a
-/// `"scripts"` array (`{ "scripts": ["ghs", "cycle-check.sh"] }`). Fails closed (returns empty)
-/// if the manifest is missing, malformed, a symlink, or outside `bot_dir`.
-pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<String> {
+/// Supports either a JSON array (`["ghs", {"script": "asc/run.sh", "args_prefix": ["state.mjs"]}]`)
+/// or an object with a `"scripts"` array (`{ "scripts": [...] }`). Fails closed (returns empty or
+/// skips invalid entries) if the manifest is missing, malformed, a symlink, or outside `bot_dir`.
+pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<ReadonlyBinEntry> {
     let Ok(canon_bot_dir) = std::fs::canonicalize(bot_dir) else {
         return Vec::new();
     };
@@ -565,9 +751,9 @@ pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<String> {
 
     let mut out = Vec::new();
     for item in arr {
-        if let Some(s) = item.as_str() {
-            if is_valid_readonly_bin_script_name(s) && !out.iter().any(|existing| existing == s) {
-                out.push(s.to_string());
+        if let Ok(entry) = ReadonlyBinEntry::from_json_value(item) {
+            if !out.iter().any(|existing| existing == &entry) {
+                out.push(entry);
             }
         }
     }
@@ -577,17 +763,13 @@ pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<String> {
 /// Validates and writes `<bot_dir>/readonly-bin.json` with `{ "scripts": [...] }`.
 pub fn write_bot_readonly_bin_manifest(
     bot_dir: &Path,
-    scripts: &[String],
-) -> std::result::Result<Vec<String>, String> {
+    entries: &[ReadonlyBinEntry],
+) -> std::result::Result<Vec<ReadonlyBinEntry>, String> {
     let mut deduped = Vec::new();
-    for name in scripts {
-        if !is_valid_readonly_bin_script_name(name) {
-            return Err(format!(
-                "Invalid readonly bin script name '{name}': must be a clean relative path under bin/ (no leading/trailing '/', '//', '.', '..', '\\', or whitespace)."
-            ));
-        }
-        if !deduped.iter().any(|existing| existing == name) {
-            deduped.push(name.clone());
+    for entry in entries {
+        entry.validate()?;
+        if !deduped.iter().any(|existing| existing == entry) {
+            deduped.push(entry.clone());
         }
     }
 
@@ -920,7 +1102,7 @@ fn is_strictly_read_only_simple_command(
             matches!(args.first().copied(), Some("--version" | "-V" | "version"))
         }
         other => bot_dir
-            .is_some_and(|dir| is_allowlisted_bot_bin_script(other, working_dir, dir)),
+            .is_some_and(|dir| is_allowlisted_bot_bin_script(other, &args, working_dir, dir)),
     }
 }
 
@@ -1088,8 +1270,14 @@ pub fn is_read_only_uniq_command(args: &[&str]) -> bool {
 }
 
 /// Verifies that `prog` is an explicitly allowlisted, non-symlink, regular executable file
-/// strictly inside `bot_dir/bin/` (with no `..` traversal and no `$PATH` lookup).
-fn is_allowlisted_bot_bin_script(prog: &str, working_dir: &Path, bot_dir: &Path) -> bool {
+/// strictly inside `bot_dir/bin/` (with no `..` traversal and no `$PATH` lookup), and that
+/// `args` satisfies at least one matching manifest entry (plain or arg-pinned).
+fn is_allowlisted_bot_bin_script(
+    prog: &str,
+    args: &[&str],
+    working_dir: &Path,
+    bot_dir: &Path,
+) -> bool {
     // Must be an explicit path (containing '/'), never a bare $PATH lookup.
     if !prog.contains('/') {
         return false;
@@ -1230,7 +1418,7 @@ fn is_allowlisted_bot_bin_script(prog: &str, working_dir: &Path, bot_dir: &Path)
     }
 
     let allowed = load_bot_readonly_bin_manifest(bot_dir);
-    allowed.iter().any(|entry| entry == &rel_str)
+    allowed.iter().any(|entry| entry.matches(&rel_str, args))
 }
 
 /// Returns `true` if `args` contains a file-reading pattern/filter flag (`-f`, `--file`,
@@ -3062,10 +3250,13 @@ mod tests {
         .unwrap();
 
         let loaded = load_bot_readonly_bin_manifest(&bot_a);
-        assert!(loaded.contains(&"ghs".to_string()));
-        assert!(loaded.contains(&"cycle-check.sh".to_string()));
-        assert!(loaded.contains(&"sub/ghs".to_string()));
-        assert!(!loaded.iter().any(|s| s.starts_with('/') || s.contains("..")));
+        assert!(loaded.contains(&ReadonlyBinEntry::script("ghs")));
+        assert!(loaded.contains(&ReadonlyBinEntry::script("cycle-check.sh")));
+        assert!(loaded.contains(&ReadonlyBinEntry::script("sub/ghs")));
+        assert!(!loaded.iter().any(|e| {
+            let s = e.script_name();
+            s.starts_with('/') || s.contains("..")
+        }));
 
         // Allowed: own allowlisted scripts (standalone and in read-only pipelines)
         assert!(is_read_only_bash_command_for_bot(
@@ -3248,9 +3439,9 @@ mod tests {
         write_bot_readonly_bin_manifest(
             &bot,
             &[
-                "ops/worker-logs.sh".to_string(),
-                "sym-dir/escape.sh".to_string(),
-                "sym-internal/worker-logs.sh".to_string(),
+                ReadonlyBinEntry::script("ops/worker-logs.sh"),
+                ReadonlyBinEntry::script("sym-dir/escape.sh"),
+                ReadonlyBinEntry::script("sym-internal/worker-logs.sh"),
             ],
         )
         .unwrap();
@@ -3301,6 +3492,164 @@ mod tests {
                     &bot
                 ),
                 "symlinked subdir pointing inside bin/ must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readonly_bin_arg_pinned_entries_validate_and_match_strictly() {
+        // Validation of arg-pinned JSON entries (fail-closed on invalid shapes/tokens).
+        assert_eq!(
+            ReadonlyBinEntry::from_json_value(&serde_json::json!({
+                "script": "asc/run.sh",
+                "args_prefix": ["state.mjs"]
+            }))
+            .unwrap(),
+            ReadonlyBinEntry::arg_pinned("asc/run.sh", vec!["state.mjs".to_string()], false)
+        );
+        assert_eq!(
+            ReadonlyBinEntry::from_json_value(&serde_json::json!({
+                "script": "ghs",
+                "args_prefix": ["pr", "list"],
+                "allow_extra_args": true
+            }))
+            .unwrap(),
+            ReadonlyBinEntry::arg_pinned(
+                "ghs",
+                vec!["pr".to_string(), "list".to_string()],
+                true
+            )
+        );
+
+        let invalid_entries = vec![
+            serde_json::json!(123),
+            serde_json::json!(null),
+            serde_json::json!("../evil.sh"),
+            serde_json::json!({"script": "asc/run.sh"}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": []}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": [""]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["   "]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["state.mjs\n"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["state.mjs\r"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["state.mjs\0"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["$SUBCMD"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["$(id)"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["a;b"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["a|b"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["a>b"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["foo bar"]}),
+            serde_json::json!({"script": "../evil.sh", "args_prefix": ["state.mjs"]}),
+            serde_json::json!({"script": "/abs/run.sh", "args_prefix": ["state.mjs"]}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["state.mjs"], "allow_extra_args": "true"}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": ["state.mjs"], "unknown_field": true}),
+            serde_json::json!({"script": "asc/run.sh", "args_prefix": [42]}),
+        ];
+        for bad in invalid_entries {
+            assert!(
+                ReadonlyBinEntry::from_json_value(&bad).is_err(),
+                "expected invalid readonly-bin entry to fail validation: {bad}"
+            );
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "horsie-policy-ro-bin-arg-pinned-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = base.join("ws");
+        let bot = base.join("bots").join("bot-arg-pinned");
+        let bin_asc = bot.join("bin").join("asc");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&bin_asc).unwrap();
+
+        let make_exec = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        let asc_run = bin_asc.join("run.sh");
+        let ghs = bot.join("bin").join("ghs");
+        let cycle = bot.join("bin").join("cycle-check.sh");
+        make_exec(&asc_run);
+        make_exec(&ghs);
+        make_exec(&cycle);
+
+        // Write mixed manifest directly (including malformed entries that must be skipped).
+        std::fs::write(
+            bot_readonly_bin_manifest_path(&bot),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "scripts": [
+                    "cycle-check.sh",
+                    {"script": "asc/run.sh", "args_prefix": ["state.mjs"]},
+                    {"script": "asc/run.sh", "args_prefix": ["crashes.mjs"], "allow_extra_args": false},
+                    {"script": "ghs", "args_prefix": ["pr", "list"], "allow_extra_args": true},
+                    {"script": "ghs", "args_prefix": ["pr", "view"], "allow_extra_args": true},
+                    {"script": "asc/run.sh", "args_prefix": []},
+                    {"script": "asc/run.sh", "args_prefix": ["publish.mjs"], "extra": 1}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Allowed commands: exact matches, prefix matches with safe trailing args,
+        // plain string entry, pipelines, and compound read-only && commands.
+        let allowed_cmds = [
+            format!("{} state.mjs", asc_run.display()),
+            format!("{} crashes.mjs", asc_run.display()),
+            format!("{} state.mjs | jq '.status'", asc_run.display()),
+            format!(
+                "{} state.mjs && {} crashes.mjs | head -20",
+                asc_run.display(),
+                asc_run.display()
+            ),
+            format!("{} pr list", ghs.display()),
+            format!("{} pr list --state open", ghs.display()),
+            format!("{} pr view 42 --json title,state | jq .", ghs.display()),
+            format!("{} --any-flag", cycle.display()),
+        ];
+        for cmd in allowed_cmds {
+            assert!(
+                is_read_only_bash_command_for_bot(&cmd, &ws, &bot),
+                "expected allowed arg-pinned command: '{cmd}'"
+            );
+        }
+
+        // Denied commands: sibling subcommands, extra args when allow_extra_args=false,
+        // shorter-than-prefix args, variable/command-substitution/redirect/semicolon smuggling.
+        let denied_cmds = [
+            format!("{}", asc_run.display()),
+            format!("{} publish.mjs", asc_run.display()),
+            format!("{} state.mjs --write", asc_run.display()),
+            format!("{} state.mjs \"\"", asc_run.display()),
+            format!("{} state.mjs extra", asc_run.display()),
+            format!("{} $SUBCMD", asc_run.display()),
+            format!("{} \"$SUBCMD\"", asc_run.display()),
+            format!("{} $(echo state.mjs)", asc_run.display()),
+            format!("{} \"$(echo state.mjs)\"", asc_run.display()),
+            format!("{} `echo state.mjs`", asc_run.display()),
+            format!("{} '$SUBCMD'", asc_run.display()),
+            format!("{} state.mjs && {} publish.mjs", asc_run.display(), asc_run.display()),
+            format!("{} state.mjs | tee /tmp/out", asc_run.display()),
+            format!("{} pr", ghs.display()),
+            format!("{} pr merge 42", ghs.display()),
+            format!("{} issue create --title hi", ghs.display()),
+            format!("{} pr list --state $STATE", ghs.display()),
+            format!("{} pr list --state \"$(id)\"", ghs.display()),
+            format!("{} pr list --state `id`", ghs.display()),
+            format!("{} pr list --state open; rm -rf /", ghs.display()),
+            format!("{} pr list --state open > /tmp/out", ghs.display()),
+            format!("{} pr list ~/.ssh/id_rsa", ghs.display()),
+        ];
+        for cmd in denied_cmds {
+            assert!(
+                !is_read_only_bash_command_for_bot(&cmd, &ws, &bot),
+                "expected arg-pinned command to be denied: '{cmd}'"
             );
         }
 

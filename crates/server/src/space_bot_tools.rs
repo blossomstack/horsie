@@ -2367,7 +2367,10 @@ mod tests {
                 std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
-        horsie_core::policy::write_bot_readonly_bin_manifest(&bot_a.bot_dir, &["ghs".to_string()])
+        horsie_core::policy::write_bot_readonly_bin_manifest(
+            &bot_a.bot_dir,
+            &[horsie_core::policy::ReadonlyBinEntry::script("ghs")],
+        )
             .unwrap();
 
         for allowed_cmd in [
