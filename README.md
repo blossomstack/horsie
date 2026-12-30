@@ -141,6 +141,12 @@ cargo +1.100.0 test --locked --workspace
 
 CI runs both commands on `macos-latest` for every pull request and push to `main`. See [CONTRIBUTING.md](CONTRIBUTING.md) for project conventions (including `no_deferred_tx` and Fluorite schema rules) and [docs/self-development.md](docs/self-development.md) for isolated test instance workflows.
 
+## Contributing
+
+Horsie is open source under the [MIT License](LICENSE), and **we do not accept external pull requests** (similar to SQLite and Litestream). Bug reports, feature requests, and design discussions via [GitHub Issues](https://github.com/blossomstack/horsie/issues) are very welcome, and forks under the MIT License are of course welcome.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full policy and local build notes, and [SECURITY.md](SECURITY.md) for private security vulnerability reporting.
+
 ## Security
 
 Please report security vulnerabilities privately — do **not** open a public issue. See [SECURITY.md](SECURITY.md) for reporting instructions and scope.
