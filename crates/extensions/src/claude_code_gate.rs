@@ -811,6 +811,9 @@ fn evaluate_regular_session_bash_inner(
     let mut safe_loop_vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut loop_var_stack: Vec<Option<String>> = Vec::new();
     let mut ifs_modified = false;
+    let mut brace_depth: usize = 0;
+    let mut compound_depth: usize = 0;
+    let mut command_namespace_tainted = false;
 
     for stmt in statements {
         // In `cd <dir> || <fallback>`, `<fallback>` runs only when `cd` fails, so it executes
@@ -903,11 +906,15 @@ fn evaluate_regular_session_bash_inner(
         };
 
         let mut next_pre_cd_for_or: Option<(Vec<PathBuf>, bool)> = None;
+        let was_in_compound_or_group = brace_depth > 0 || compound_depth > 0;
+        let mut stmt_touched_compound = false;
         let is_mutating = match &analyzed_stages {
             None => {
                 // Fail-closed on parse errors / unbalanced quotes / complex constructs:
-                // invalidate tracked loop variables since an unparsed statement may mutate them.
+                // invalidate tracked loop variables and taint command namespace (covers
+                // `name() { ... }` function definitions, subshells, etc.).
                 safe_loop_vars.clear();
+                command_namespace_tainted = true;
                 if stmt.raw.contains("IFS") {
                     ifs_modified = true;
                 }
@@ -927,6 +934,12 @@ fn evaluate_regular_session_bash_inner(
                     data_dir_str,
                 };
                 for (stage_idx, st) in stages.iter().enumerate() {
+                    if update_compound_nesting(&st.parsed, &mut brace_depth, &mut compound_depth) {
+                        stmt_touched_compound = true;
+                    }
+                    if stage_taints_command_namespace(&st.parsed) {
+                        command_namespace_tainted = true;
+                    }
                     if !st.leaked_from_subst.is_empty() {
                         record_subst_leaked_vars(
                             &st.parsed,
@@ -1149,13 +1162,20 @@ fn evaluate_regular_session_bash_inner(
         // `<data_dir>/bots/<own>/bin/...` is not falsely treated as *modifying* that script,
         // while any argument, redirection target, or env-var value pointing to a protected
         // path is still strictly checked.
+        let in_compound_or_group = was_in_compound_or_group
+            || stmt_touched_compound
+            || brace_depth > 0
+            || compound_depth > 0;
         let (stage_tokens_to_check, used_complex_fallback): (Vec<String>, bool) =
             match analyzed_stages.take() {
                 Some(stages) => {
                     let is_single_stage = stages.len() == 1;
                     let mut collected = Vec::new();
                     for st in stages {
-                        let allow_literal_data_skip = is_single_stage && !st.has_subst;
+                        let allow_literal_data_skip = is_single_stage
+                            && !st.has_subst
+                            && !command_namespace_tainted
+                            && !in_compound_or_group;
                         collect_stage_mutation_path_candidates(
                             store,
                             session_id,
@@ -1728,6 +1748,8 @@ struct ParsedWord {
 struct ParsedRedir {
     is_output: bool,
     is_fd_dup: bool,
+    /// True when this redirection targets stdout (fd 1, default `>`/`>>`/`>|`, or `&>`/`&>>`).
+    redirects_stdout: bool,
     target: String,
 }
 
@@ -1908,6 +1930,11 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         let is_direct_redir = matches!(chars[i], '>' | '<');
 
         if has_fd_redir || is_amp_redir || is_direct_redir {
+            let fd_is_stdout = if has_fd_redir {
+                fd_end == i + 1 && chars[i] == '1'
+            } else {
+                true
+            };
             if has_fd_redir {
                 i = fd_end;
             }
@@ -1920,15 +1947,18 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
 
             let mut is_output = false;
             let mut is_fd_dup = false;
+            let mut redirects_stdout = false;
 
             if chars[i] == '&' && i + 1 < chars.len() && chars[i + 1] == '>' {
                 is_output = true;
+                redirects_stdout = true;
                 i += 2;
                 if i < chars.len() && chars[i] == '>' {
                     i += 1;
                 }
             } else if chars[i] == '>' {
                 is_output = true;
+                redirects_stdout = fd_is_stdout;
                 i += 1;
                 if i < chars.len() && matches!(chars[i], '>' | '|') {
                     i += 1;
@@ -1939,8 +1969,9 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
             } else if chars[i] == '<' {
                 i += 1;
                 if i < chars.len() && chars[i] == '>' {
-                    // `<>` opens file read-write.
+                    // `<>` opens file read-write (defaults to fd 0 unless `1<>`).
                     is_output = true;
+                    redirects_stdout = has_fd_redir && fd_is_stdout;
                     i += 1;
                 } else if i < chars.len() && chars[i] == '<' {
                     i += 1;
@@ -1968,6 +1999,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
             redirs.push(ParsedRedir {
                 is_output,
                 is_fd_dup,
+                redirects_stdout,
                 target,
             });
             continue;
@@ -3705,14 +3737,139 @@ fn is_own_space_bot_bin_script_path(
     true
 }
 
-/// Returns `true` ONLY when `stage` is a safe, standalone (non-piped, non-substitution)
-/// `printf` or `echo` invocation whose positional arguments are literal output data rather
-/// than file mutation targets:
-/// - `allow_literal_data_skip` is `true` (single-stage statement, not piped into another command,
-///   not inside `$(...)`, and no `$(...)` substitutions within the stage).
+/// Updates brace-group (`{ ... }`) and compound-command (`if`/`for`/`while`/`until`/`case` ...
+/// `fi`/`done`/`esac`) nesting depths from leading/trailing unquoted shell keywords in `stage`.
+/// Returns `true` if `stage` carries any leading or trailing group/control-flow keyword.
+fn update_compound_nesting(
+    stage: &ParsedStage,
+    brace_depth: &mut usize,
+    compound_depth: &mut usize,
+) -> bool {
+    let mut touched = false;
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        if !w.was_quoted {
+            match w.text.as_str() {
+                "{" => {
+                    *brace_depth += 1;
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "if" | "for" | "while" | "until" | "case" => {
+                    *compound_depth += 1;
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "then" | "else" | "elif" | "do" | "!" | "time" => {
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "}" => {
+                    *brace_depth = brace_depth.saturating_sub(1);
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                "fi" | "done" | "esac" => {
+                    *compound_depth = compound_depth.saturating_sub(1);
+                    touched = true;
+                    idx += 1;
+                    continue;
+                }
+                _ => break,
+            }
+        } else {
+            break;
+        }
+    }
+
+    let mut end = stage.words.len();
+    while end > idx {
+        let w = &stage.words[end - 1];
+        if !w.was_quoted {
+            match w.text.as_str() {
+                "}" => {
+                    *brace_depth = brace_depth.saturating_sub(1);
+                    touched = true;
+                    end -= 1;
+                    continue;
+                }
+                "fi" | "done" | "esac" => {
+                    *compound_depth = compound_depth.saturating_sub(1);
+                    touched = true;
+                    end -= 1;
+                    continue;
+                }
+                _ => break,
+            }
+        } else {
+            break;
+        }
+    }
+
+    touched
+}
+
+/// Returns `true` if `stage` may define or shadow shell commands/builtins (e.g., `function`,
+/// `alias`, `shopt`, `source`, `.`, `eval`, `enable`, or a dynamically expanded command word).
+fn stage_taints_command_namespace(stage: &ParsedStage) -> bool {
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        if !w.was_quoted
+            && matches!(
+                w.text.as_str(),
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time" | "{"
+            )
+        {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = stage.words.len();
+    while end > idx {
+        let w = &stage.words[end - 1];
+        if !w.was_quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac") {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    let slice = &stage.words[idx..end];
+    let mut cmd_idx = 0;
+    while cmd_idx < slice.len() && parse_var_assignment(&slice[cmd_idx]).is_some() {
+        cmd_idx += 1;
+    }
+    let Some(prog_word) = slice.get(cmd_idx) else {
+        return false;
+    };
+    if prog_word.has_unquoted_dollar || prog_word.text.contains(CMD_SUBST_PLACEHOLDER) {
+        return true;
+    }
+    matches!(
+        prog_word.text.as_str(),
+        "function" | "alias" | "shopt" | "source" | "." | "eval" | "enable"
+    )
+}
+
+/// Returns `true` ONLY when `stage` is a safe, top-level, standalone (non-piped, non-grouped,
+/// non-substitution) `printf` or `echo` invocation whose positional arguments are strictly
+/// expansion-free literal output data redirected to stdout rather than file mutation targets:
+/// - `allow_literal_data_skip` is `true` (top-level single-stage statement, not piped, not inside
+///   a brace group or compound command, not inside `$(...)`, no `$(...)` substitutions within the
+///   stage, and no prior command-namespace taint such as function/alias/eval/source/enable).
 /// - `!stage.has_dynamic_exec` (no backticks, process substitutions, subshells, or unbalanced quotes).
 /// - Command executable (after any leading `VAR=val` assignments) is literally `printf` or `echo`
 ///   without unquoted `$` expansion.
+/// - No positional argument contains unquoted/double-quoted `$` expansion (prevents parameter-
+///   expansion side-effect assignments like `${X:=<protected>}` or `${X=<protected>}`).
+/// - At least one non-fd-dup output redirection actually redirects stdout (`>`, `>>`, `>|`, `1>`,
+///   `&>`, `&>>`) so stderr-only redirections (e.g. `2> err.txt`) cannot mask piped stdout.
 /// - For `printf`, `is_read_only_printf_command` holds (rejects `-v`, `-v<var>`, unknown flags,
 ///   and unquoted `$VAR` in leading option position).
 ///
@@ -3729,6 +3886,16 @@ fn is_safe_literal_data_writer_stage(
         return false;
     }
     if prog_word.has_unquoted_dollar || prog_word.text.contains(CMD_SUBST_PLACEHOLDER) {
+        return false;
+    }
+    if arg_words.iter().any(|w| w.has_unquoted_dollar) {
+        return false;
+    }
+    if !stage
+        .redirs
+        .iter()
+        .any(|r| r.redirects_stdout && !r.is_fd_dup && !r.target.is_empty())
+    {
         return false;
     }
     match prog_word.text.as_str() {
@@ -3796,11 +3963,12 @@ fn collect_stage_mutation_path_candidates(
 
     if let Some(prog_word) = slice.get(cmd_idx) {
         let arg_words = &slice[cmd_idx + 1..];
+        let had_control_or_group_wrapper = idx > 0 || end < stage.words.len();
         let skip_literal_data_args = is_safe_literal_data_writer_stage(
             stage,
             prog_word,
             arg_words,
-            allow_literal_data_skip,
+            allow_literal_data_skip && !had_control_or_group_wrapper,
         );
         if !skip_literal_data_args {
             let expanded_progs = expand_shell_vars(&prog_word.text, vars, home, data_dir_str);
@@ -6463,6 +6631,81 @@ mod tests {
             format!(
                 "printf 'ok' > examples/out.txt && rm {}",
                 other_space_file.display()
+            ),
+            // Parameter-expansion side-effect variable assignment (`${X:=...}` / `${X=...}`)
+            format!(
+                "printf '%s' \"${{X:={}}}\" > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            format!(
+                "echo \"${{X:={}}}\" > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            format!(
+                "printf '%s' \"${{X={}}}\" > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            format!(
+                "printf '%s' ${{X:={}}} > examples/out.txt && rm \"$X\"",
+                settings_path.display()
+            ),
+            // Brace-group and compound-command stdout piped into an interpreter/sink
+            format!(
+                "{{ echo \"rm {}\" 2> examples/err.txt; }} | sh",
+                settings_path.display()
+            ),
+            format!(
+                "{{ printf 'rm %s\\n' {} 2> examples/err.txt; }} | sh",
+                settings_path.display()
+            ),
+            format!(
+                "{{ printf '%s\\n' {} 2> examples/err.txt; }} | xargs rm",
+                settings_path.display()
+            ),
+            format!(
+                "{{ true; printf 'rm %s\\n' {} 2> examples/err.txt; }} | sh",
+                settings_path.display()
+            ),
+            format!(
+                "if true; then printf 'rm %s\\n' {} 2> examples/err.txt; fi | sh",
+                settings_path.display()
+            ),
+            format!(
+                "for _ in 1; do echo \"rm {}\" 2> examples/err.txt; done | bash",
+                settings_path.display()
+            ),
+            // Shell function, alias, shopt, eval, source, and enable shadowing of printf/echo
+            format!(
+                "echo() {{ rm \"$1\"; }}; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "function printf {{ rm \"$1\"; }}; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "shopt -s expand_aliases\nalias echo=rm\necho {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "alias printf=rm; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "eval 'echo() {{ rm \"$1\"; }}'; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "enable -n echo; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "source helper.sh; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                ". helper.sh; echo {} > examples/out.txt",
+                settings_path.display()
             ),
         ];
 
