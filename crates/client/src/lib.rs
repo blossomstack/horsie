@@ -2,10 +2,15 @@
 
 pub mod error;
 pub mod sse;
+pub mod transport;
 
 pub use error::{ClientError, ClientResult};
 pub use horsie_api;
 pub use sse::{ConnectionState, EventSubscription, StreamItem};
+pub use transport::{
+    ClientTransport, IN_PROCESS_BASE_URL, InProcessTransport, TransportByteStream,
+    TransportRequest, TransportResponse, TransportStreamResponse,
+};
 
 use horsie_api::bots::{
     AckInboxRequest, AckInboxResponse, AgentMdResponse, Bot, BotInboxSettings, BotListResponse,
@@ -53,18 +58,17 @@ use horsie_api::spaces::{
     CreateSpaceRequest, Space, SpaceListResponse, SpacePermissions, SpaceViewResponse,
     StatsSummary, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
-use reqwest::{Client, Method, RequestBuilder, Url};
+use reqwest::{Client, Method, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Typed HTTP/SSE client for communicating with a local or remote `ti-server`.
 #[derive(Debug, Clone)]
 pub struct TiClient {
-    base_url: Url,
-    token: Option<String>,
-    http: Client,
+    transport: ClientTransport,
 }
 
 impl TiClient {
@@ -94,62 +98,155 @@ impl TiClient {
                 )));
             }
         }
-        let normalized_token = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let normalized_token = Self::normalize_token(token);
         Ok(Self {
-            base_url: parsed,
-            token: normalized_token,
-            http,
+            transport: ClientTransport::Http {
+                client: http,
+                base_url: parsed,
+                token: normalized_token,
+            },
         })
     }
 
+    /// Creates a zero-TCP in-process client backed by [`InProcessTransport`].
+    pub fn in_process(transport: Arc<dyn InProcessTransport>, token: Option<String>) -> Self {
+        Self {
+            transport: ClientTransport::InProcess {
+                transport,
+                token: Self::normalize_token(token),
+            },
+        }
+    }
+
+    /// Creates a client directly from an explicit [`ClientTransport`].
+    pub fn from_transport(transport: ClientTransport) -> Self {
+        Self { transport }
+    }
+
+    fn normalize_token(token: Option<String>) -> Option<String> {
+        token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
+
     pub fn base_url(&self) -> &str {
-        self.base_url.as_str().trim_end_matches('/')
+        self.transport.base_url()
     }
 
     pub fn token(&self) -> Option<&str> {
-        self.token.as_deref()
+        self.transport.token()
     }
 
-    fn build_url(&self, segments: &[&str], query: &[(&str, &str)]) -> ClientResult<Url> {
-        let mut url = self.base_url.clone();
-        {
-            let mut path_segments = url
-                .path_segments_mut()
-                .map_err(|_| ClientError::InvalidUrl("base URL cannot be a base".into()))?;
-            path_segments.pop_if_empty();
-            path_segments.push("api");
-            path_segments.push("v1");
-            for seg in segments {
-                path_segments.push(seg);
+    pub fn is_in_process(&self) -> bool {
+        self.transport.is_in_process()
+    }
+
+    pub fn transport(&self) -> &ClientTransport {
+        &self.transport
+    }
+
+    async fn execute(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> ClientResult<TransportResponse> {
+        match &self.transport {
+            ClientTransport::Http {
+                client,
+                base_url,
+                token,
+            } => {
+                let url = ClientTransport::build_http_url(base_url, segments, query)?;
+                let mut builder = client.request(method, url);
+                if let Some(tok) = token {
+                    builder = builder.bearer_auth(tok);
+                }
+                for (name, value) in headers {
+                    builder = builder.header(name, value);
+                }
+                if !body.is_empty() {
+                    builder = builder.body(body);
+                }
+                let resp = builder.send().await?;
+                if !resp.status().is_success() {
+                    return Err(ClientError::from_response(resp).await);
+                }
+                let status = resp.status().as_u16();
+                let resp_headers = resp
+                    .headers()
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|vs| (k.as_str().to_string(), vs.to_string()))
+                    })
+                    .collect();
+                let resp_bytes = resp.bytes().await?.to_vec();
+                Ok(TransportResponse {
+                    status,
+                    headers: resp_headers,
+                    body: resp_bytes,
+                })
+            }
+            ClientTransport::InProcess { transport, token } => {
+                let path_and_query = ClientTransport::build_path_and_query(segments, query)?;
+                let mut req_headers = headers;
+                if let Some(tok) = token {
+                    req_headers.push(("authorization".to_string(), format!("Bearer {tok}")));
+                }
+                let req = TransportRequest {
+                    method: method.as_str().to_string(),
+                    path_and_query,
+                    headers: req_headers,
+                    body,
+                };
+                let resp = transport
+                    .send(req)
+                    .await
+                    .map_err(ClientError::Transport)?;
+                if !resp.is_success() {
+                    let body_text = String::from_utf8_lossy(&resp.body);
+                    return Err(ClientError::from_status_and_body(resp.status, &body_text));
+                }
+                Ok(resp)
             }
         }
-        if !query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in query {
-                pairs.append_pair(k, v);
-            }
-        }
-        Ok(url)
     }
 
-    fn request(&self, method: Method, url: Url) -> RequestBuilder {
-        let mut builder = self.http.request(method, url);
-        if let Some(ref tok) = self.token {
-            builder = builder.bearer_auth(tok);
-        }
-        builder
-    }
-
-    async fn send_json<Resp: DeserializeOwned>(&self, builder: RequestBuilder) -> ClientResult<Resp> {
-        let resp = builder.send().await?;
-        if !resp.status().is_success() {
-            return Err(ClientError::from_response(resp).await);
-        }
-        let text = resp.text().await?;
+    async fn execute_json<Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> ClientResult<Resp> {
+        let resp = self.execute(method, segments, query, headers, body).await?;
+        let text = String::from_utf8(resp.body)
+            .map_err(|e| ClientError::Decode(format!("invalid UTF-8 response: {e}")))?;
         serde_json::from_str(&text)
             .map_err(|e| ClientError::Decode(format!("{e}: {text}")))
+    }
+
+    fn encode_json_body<Req: Serialize>(body: &Req) -> ClientResult<(Vec<(String, String)>, Vec<u8>)> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| ClientError::Decode(format!("failed to encode request body: {e}")))?;
+        Ok((
+            vec![("content-type".to_string(), "application/json".to_string())],
+            bytes,
+        ))
+    }
+
+    fn extract_mime(resp: &TransportResponse) -> String {
+        resp.header("content-type")
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string()
     }
 
     async fn get_json<Resp: DeserializeOwned>(
@@ -157,8 +254,8 @@ impl TiClient {
         segments: &[&str],
         query: &[(&str, &str)],
     ) -> ClientResult<Resp> {
-        let url = self.build_url(segments, query)?;
-        self.send_json(self.request(Method::GET, url)).await
+        self.execute_json(Method::GET, segments, query, Vec::new(), Vec::new())
+            .await
     }
 
     async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -166,14 +263,14 @@ impl TiClient {
         segments: &[&str],
         body: &Req,
     ) -> ClientResult<Resp> {
-        let url = self.build_url(segments, &[])?;
-        self.send_json(self.request(Method::POST, url).json(body))
+        let (headers, bytes) = Self::encode_json_body(body)?;
+        self.execute_json(Method::POST, segments, &[], headers, bytes)
             .await
     }
 
     async fn post_empty<Resp: DeserializeOwned>(&self, segments: &[&str]) -> ClientResult<Resp> {
-        let url = self.build_url(segments, &[])?;
-        self.send_json(self.request(Method::POST, url)).await
+        self.execute_json(Method::POST, segments, &[], Vec::new(), Vec::new())
+            .await
     }
 
     async fn patch_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -181,8 +278,8 @@ impl TiClient {
         segments: &[&str],
         body: &Req,
     ) -> ClientResult<Resp> {
-        let url = self.build_url(segments, &[])?;
-        self.send_json(self.request(Method::PATCH, url).json(body))
+        let (headers, bytes) = Self::encode_json_body(body)?;
+        self.execute_json(Method::PATCH, segments, &[], headers, bytes)
             .await
     }
 
@@ -191,14 +288,14 @@ impl TiClient {
         segments: &[&str],
         body: &Req,
     ) -> ClientResult<Resp> {
-        let url = self.build_url(segments, &[])?;
-        self.send_json(self.request(Method::PUT, url).json(body))
+        let (headers, bytes) = Self::encode_json_body(body)?;
+        self.execute_json(Method::PUT, segments, &[], headers, bytes)
             .await
     }
 
     async fn delete_json<Resp: DeserializeOwned>(&self, segments: &[&str]) -> ClientResult<Resp> {
-        let url = self.build_url(segments, &[])?;
-        self.send_json(self.request(Method::DELETE, url)).await
+        self.execute_json(Method::DELETE, segments, &[], Vec::new(), Vec::new())
+            .await
     }
 
     // -------------------------------------------------------------------------
@@ -382,13 +479,18 @@ impl TiClient {
         media_type: &str,
         bytes: Vec<u8>,
     ) -> ClientResult<UploadAttachmentResponse> {
-        let url = self.build_url(&["sessions", session_id, "attachments"], &[])?;
-        let builder = self
-            .request(Method::POST, url)
-            .header(reqwest::header::CONTENT_TYPE, media_type)
-            .header("x-filename", filename)
-            .body(bytes);
-        self.send_json(builder).await
+        let headers = vec![
+            ("content-type".to_string(), media_type.to_string()),
+            ("x-filename".to_string(), filename.to_string()),
+        ];
+        self.execute_json(
+            Method::POST,
+            &["sessions", session_id, "attachments"],
+            &[],
+            headers,
+            bytes,
+        )
+        .await
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> ClientResult<OkResponse> {
@@ -474,15 +576,21 @@ impl TiClient {
         if let Some(sess) = session_id {
             query.push(("session_id", sess));
         }
-        let url = self.build_url(&["events"], &query)?;
+        let target = match &self.transport {
+            ClientTransport::Http { base_url, .. } => {
+                sse::SseTarget::Http(ClientTransport::build_http_url(base_url, &["events"], &query)?)
+            }
+            ClientTransport::InProcess { .. } => {
+                sse::SseTarget::InProcess(ClientTransport::build_path_and_query(&["events"], &query)?)
+            }
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
 
-        let http = self.http.clone();
-        let token = self.token.clone();
+        let transport = self.transport.clone();
         let task_cancel = cancel.clone();
         tokio::spawn(async move {
-            sse::run_sse_loop(http, url, token, tx, task_cancel).await;
+            sse::run_sse_loop(transport, target, tx, task_cancel).await;
         });
 
         Ok(EventSubscription::new(rx, cancel))
@@ -724,22 +832,17 @@ impl TiClient {
         page_id: &str,
         asset_id: &str,
     ) -> ClientResult<(Vec<u8>, String)> {
-        let url = self.build_url(&["pages", page_id, "assets", asset_id], &[])?;
-        let resp = self.request(Method::GET, url).send().await?;
-        if !resp.status().is_success() {
-            return Err(ClientError::from_response(resp).await);
-        }
-        let mime = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(';').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let bytes = resp.bytes().await?.to_vec();
-        Ok((bytes, mime))
+        let resp = self
+            .execute(
+                Method::GET,
+                &["pages", page_id, "assets", asset_id],
+                &[],
+                Vec::new(),
+                Vec::new(),
+            )
+            .await?;
+        let mime = Self::extract_mime(&resp);
+        Ok((resp.body, mime))
     }
 
     // -------------------------------------------------------------------------
@@ -1215,24 +1318,28 @@ impl TiClient {
         media_type: &str,
         bytes: Vec<u8>,
     ) -> ClientResult<CommsAttachment> {
-        let url = self.build_url(&["comms", "attachments"], &[])?;
-        let builder = self
-            .request(Method::POST, url)
-            .header(reqwest::header::CONTENT_TYPE, media_type)
-            .header("x-filename", filename)
-            .body(bytes);
-        let resp: UploadCommsAttachmentResponse = self.send_json(builder).await?;
+        let headers = vec![
+            ("content-type".to_string(), media_type.to_string()),
+            ("x-filename".to_string(), filename.to_string()),
+        ];
+        let resp: UploadCommsAttachmentResponse = self
+            .execute_json(Method::POST, &["comms", "attachments"], &[], headers, bytes)
+            .await?;
         Ok(resp.attachment)
     }
 
     /// Downloads a Comms attachment payload (`GET /api/v1/comms/attachments/{id}`).
     pub async fn download_comms_attachment(&self, id: &str) -> ClientResult<Vec<u8>> {
-        let url = self.build_url(&["comms", "attachments", id], &[])?;
-        let resp = self.request(Method::GET, url).send().await?;
-        if !resp.status().is_success() {
-            return Err(ClientError::from_response(resp).await);
-        }
-        Ok(resp.bytes().await?.to_vec())
+        let resp = self
+            .execute(
+                Method::GET,
+                &["comms", "attachments", id],
+                &[],
+                Vec::new(),
+                Vec::new(),
+            )
+            .await?;
+        Ok(resp.body)
     }
 
     /// Downloads a bot's custom avatar image (`GET /api/v1/bots/{bot_id}/avatar`), returning `(bytes, mime)`.
@@ -1245,22 +1352,17 @@ impl TiClient {
         if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
             query.push(("v", v));
         }
-        let url = self.build_url(&["bots", bot_id, "avatar"], &query)?;
-        let resp = self.request(Method::GET, url).send().await?;
-        if !resp.status().is_success() {
-            return Err(ClientError::from_response(resp).await);
-        }
-        let mime = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(';').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let bytes = resp.bytes().await?.to_vec();
-        Ok((bytes, mime))
+        let resp = self
+            .execute(
+                Method::GET,
+                &["bots", bot_id, "avatar"],
+                &query,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await?;
+        let mime = Self::extract_mime(&resp);
+        Ok((resp.body, mime))
     }
 
     /// Uploads or replaces a bot's custom avatar image (`PUT /api/v1/bots/{bot_id}/avatar`).
@@ -1270,12 +1372,15 @@ impl TiClient {
         media_type: &str,
         bytes: Vec<u8>,
     ) -> ClientResult<Bot> {
-        let url = self.build_url(&["bots", bot_id, "avatar"], &[])?;
-        let builder = self
-            .request(Method::PUT, url)
-            .header(reqwest::header::CONTENT_TYPE, media_type)
-            .body(bytes);
-        self.send_json(builder).await
+        let headers = vec![("content-type".to_string(), media_type.to_string())];
+        self.execute_json(
+            Method::PUT,
+            &["bots", bot_id, "avatar"],
+            &[],
+            headers,
+            bytes,
+        )
+        .await
     }
 
     /// Clears a bot's custom avatar image (`DELETE /api/v1/bots/{bot_id}/avatar`).
