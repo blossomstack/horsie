@@ -1166,6 +1166,51 @@ struct PendingHeredoc {
     delim: String,
     strip_tabs: bool,
     quoted: bool,
+    /// Index in `out` of the statement that owns this heredoc.
+    owner_stmt_idx: usize,
+}
+
+/// Returns `true` ONLY when `stmt` is a standalone, non-piped file data sink (`cat` with an
+/// explicit output redirection, or `tee` with file path arguments) without dynamic execution.
+/// Heredoc bodies for any other command or pipeline (e.g. `sh`, `bash`, `python3`, `node`,
+/// `sqlite3`, `cat <<'EOF' | sh`) MUST NOT be skipped.
+fn is_safe_heredoc_data_sink(stmt: &ShellStatement) -> bool {
+    let Some(stages) = &stmt.pipe_stages else {
+        return false;
+    };
+    if stages.len() != 1 {
+        return false;
+    }
+    let parsed = parse_shell_stage(&stages[0]);
+    if parsed.has_dynamic_exec || parsed.words.is_empty() {
+        return false;
+    }
+    let prog = parsed.words[0].text.as_str();
+    match prog {
+        "cat" => {
+            // Only standalone `cat <<'EOF' > <file>` (no extra file args or flags).
+            parsed.words.len() == 1
+                && parsed
+                    .redirs
+                    .iter()
+                    .any(|r| r.is_output && !r.is_fd_dup && !r.target.is_empty())
+        }
+        "tee" => {
+            // Only standalone `tee [-a|--append] <file>... <<'EOF'`.
+            let mut has_target = false;
+            for w in &parsed.words[1..] {
+                if matches!(w.text.as_str(), "-a" | "--append" | "--") {
+                    continue;
+                }
+                if w.text.starts_with('-') {
+                    return false;
+                }
+                has_target = true;
+            }
+            has_target
+        }
+        _ => false,
+    }
 }
 
 /// Splits a shell command into sequential statements separated by `;`, `\n`, `&&`, `||`, or
@@ -1390,6 +1435,7 @@ fn split_shell_statements(raw_cmd: &str) -> Vec<ShellStatement> {
                         delim,
                         strip_tabs,
                         quoted,
+                        owner_stmt_idx: out.len(),
                     });
                 } else {
                     balanced = false;
@@ -1444,9 +1490,18 @@ fn split_shell_statements(raw_cmd: &str) -> Vec<ShellStatement> {
                             });
                             break;
                         }
-                        // Unquoted heredoc bodies execute `$(...)` and backticks in the shell;
-                        // fail closed if any command substitution appears inside them.
-                        if !hd.quoted && (body.contains("$(") || body.contains('`')) {
+                        // Only skip the heredoc body when the owning statement is a standalone
+                        // non-piped data sink (`cat <<'EOF' > <file>` or `tee <file> <<'EOF'`),
+                        // AND (if unquoted) the body has no command substitutions.
+                        // For interpreters (`sh`, `bash`, `python3`, `node`, `sqlite3`) or any
+                        // pipeline (`cat <<'EOF' | sh`), emit the body as a fail-closed statement
+                        // so protected/gate/foreign paths and tracked variables are enforced.
+                        let is_safe_sink = out
+                            .get(hd.owner_stmt_idx)
+                            .is_some_and(is_safe_heredoc_data_sink);
+                        let has_unquoted_exec =
+                            !hd.quoted && (body.contains("$(") || body.contains('`'));
+                        if !is_safe_sink || has_unquoted_exec {
                             out.push(ShellStatement {
                                 preceded_by: ListSep::Seq,
                                 raw: body,
@@ -1609,6 +1664,8 @@ struct ParsedWord {
     was_quoted: bool,
     /// True if any quoting occurred before the first `=` (or anywhere if no `=`).
     lhs_quoted: bool,
+    /// True if this word contains an unescaped `$` outside single quotes (runtime shell expansion).
+    has_unquoted_dollar: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1654,6 +1711,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         let mut text = String::new();
         let mut was_quoted = false;
         let mut lhs_quoted = false;
+        let mut has_unquoted_dollar = false;
         let mut seen_eq = false;
         let mut started = false;
 
@@ -1715,6 +1773,9 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                             *i += 2;
                             continue;
                         }
+                        if c == '$' {
+                            has_unquoted_dollar = true;
+                        }
                         if c == '`' || (c == '$' && *i + 1 < chars.len() && chars[*i + 1] == '(') {
                             *has_dynamic_exec = true;
                         }
@@ -1740,6 +1801,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                     *i += 1;
                 }
                 '$' if *i + 1 < chars.len() && chars[*i + 1] == '(' => {
+                    has_unquoted_dollar = true;
                     *has_dynamic_exec = true;
                     text.push(ch);
                     *i += 1;
@@ -1747,6 +1809,9 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 other => {
                     if other == '=' {
                         seen_eq = true;
+                    }
+                    if other == '$' {
+                        has_unquoted_dollar = true;
                     }
                     text.push(other);
                     *i += 1;
@@ -1759,6 +1824,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 text,
                 was_quoted,
                 lhs_quoted,
+                has_unquoted_dollar,
             })
         } else {
             None
@@ -1869,8 +1935,10 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
 enum CdAction {
     Home,
     Prev,
+    Unknown,
     To(String),
     Pushd(String),
+    PushdUnknown,
     Popd,
 }
 
@@ -2104,22 +2172,65 @@ fn scan_cmd_subst(chars: &[char], start: usize) -> Option<(String, usize)> {
     None
 }
 
-/// Scans `$((...))` starting at `start` (pointing at `$`), returning `next_index`.
+/// Scans strictly pure arithmetic `$((...))` starting at `start` (pointing at `$`), returning
+/// `next_index`. Requires `depth >= 2` until the final consecutive `))` (so `$((subshell); cmd)`
+/// is NOT misparsed as arithmetic) and strictly allows only pure arithmetic characters (no `;`,
+/// quotes, backticks, redirects, array subscripts `[...]`, or command substitutions).
 fn scan_arith_expansion(chars: &[char], start: usize) -> Option<usize> {
     let mut i = start + 3;
     let mut depth = 2usize;
     while i < chars.len() {
-        match chars[i] {
-            '(' => depth += 1,
+        let ch = chars[i];
+        match ch {
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
             ')' => {
                 depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
+                if depth == 1 {
+                    // In true arithmetic `$((...))`, dropping from depth 2 to 1 MUST be
+                    // immediately followed by the second closing `)`. Otherwise it is a
+                    // command substitution containing a subshell `$((cmd); ...)` -> fail closed!
+                    if i + 1 < chars.len() && chars[i + 1] == ')' {
+                        return Some(i + 2);
+                    }
+                    return None;
                 }
+                i += 1;
             }
-            _ => {}
+            c if c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '_' | ' '
+                        | '\t'
+                        | '+'
+                        | '-'
+                        | '*'
+                        | '/'
+                        | '%'
+                        | '<'
+                        | '>'
+                        | '='
+                        | '!'
+                        | '&'
+                        | '|'
+                        | '^'
+                        | '~'
+                        | '?'
+                        | ':'
+                        | ','
+                        | '$'
+                ) =>
+            {
+                // Reject `$(` inside arithmetic (e.g. `$((1 + $(cmd)))`).
+                if c == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => return None,
         }
-        i += 1;
     }
     None
 }
@@ -2289,9 +2400,9 @@ fn classify_and_track_stage(
                 if is_export {
                     exported_var_names.insert(name.to_string());
                 }
-            } else if is_export && !w.was_quoted && is_valid_shell_var_name(&w.text) {
-                // `export BIN` exposes an already-assigned or subsequently-assigned variable
-                // to child processes.
+            } else if is_export && is_valid_shell_var_name(&w.text) {
+                // `export BIN` / `export "BIN"` / `declare -x 'BIN'` exposes an already-assigned
+                // or subsequently-assigned variable to child processes.
                 exported_var_names.insert(w.text.clone());
             }
         }
@@ -2335,6 +2446,9 @@ fn classify_and_track_stage(
     // Directory-changing builtins (`cd`, `pushd`, `popd`).
     match prog {
         "cd" => {
+            if has_subst {
+                return StageOutcome::Cd(CdAction::Unknown);
+            }
             let mut ai = 0;
             while ai < args.len() {
                 let a = args[ai];
@@ -2351,11 +2465,20 @@ fn classify_and_track_stage(
             return match args.get(ai).copied() {
                 None | Some("~") => StageOutcome::Cd(CdAction::Home),
                 Some("-") => StageOutcome::Cd(CdAction::Prev),
+                Some(target) if target.contains(CMD_SUBST_PLACEHOLDER) => {
+                    StageOutcome::Cd(CdAction::Unknown)
+                }
                 Some(target) => StageOutcome::Cd(CdAction::To(target.to_string())),
             };
         }
         "pushd" => {
+            if has_subst {
+                return StageOutcome::Cd(CdAction::PushdUnknown);
+            }
             if let Some(&target) = args.iter().find(|a| !a.starts_with('-')) {
+                if target.contains(CMD_SUBST_PLACEHOLDER) {
+                    return StageOutcome::Cd(CdAction::PushdUnknown);
+                }
                 return StageOutcome::Cd(CdAction::Pushd(target.to_string()));
             }
             return StageOutcome::ReadOnly;
@@ -2396,7 +2519,7 @@ fn classify_and_track_stage(
         }
         "git" => !has_subst && is_read_only_git_command(&args),
         "curl" => !has_subst && is_read_only_curl_command(&args),
-        "sed" => !has_subst && is_read_only_sed_command(&args),
+        "sed" => !has_subst && is_read_only_sed_command(&slice[cmd_idx + 1..]),
         _ => false,
     };
 
@@ -2408,15 +2531,21 @@ fn classify_and_track_stage(
 }
 
 /// Returns `true` ONLY for strictly non-mutating `sed` invocations:
+/// - NO shell variable expansions (`$` outside single quotes) in any argument (prevents
+///   `p=-i; sed $p ...` and `test='w ...'; sed -e "$test" ...` smuggling)
 /// - NO `-i` / `--in-place` (including combined short flags like `-ni`, `-i''`, `-i.bak`)
 /// - NO `-f` / `--file` script files (fail-closed)
 /// - NO unrecognized flags or post-positional GNU option flags (unless after `--`)
 /// - Every script expression contains ONLY safe read-only `sed` commands (NO `w`/`W` write
 ///   commands or flags, NO `e` execute commands or flags, NO `r`/`R` file reads).
-fn is_read_only_sed_command(args: &[&str]) -> bool {
-    if args.is_empty() {
+fn is_read_only_sed_command(word_args: &[ParsedWord]) -> bool {
+    if word_args.is_empty() {
         return false;
     }
+    if word_args.iter().any(|w| w.has_unquoted_dollar) {
+        return false;
+    }
+    let args: Vec<&str> = word_args.iter().map(|w| w.text.as_str()).collect();
 
     let mut scripts: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -2536,6 +2665,29 @@ fn is_safe_sed_script(script: &str) -> bool {
                     *i += 1;
                     continue;
                 }
+                // Handle POSIX bracket sub-classes (`[:...:]`, `[....]`, `[=...=]`) so the
+                // inner `]` does not prematurely close the outer `[...]` bracket expression.
+                if c == '['
+                    && *i + 1 < chars.len()
+                    && matches!(chars[*i + 1], ':' | '.' | '=')
+                {
+                    let sub_kind = chars[*i + 1];
+                    *i += 2;
+                    let mut sub_closed = false;
+                    while *i + 1 < chars.len() {
+                        if chars[*i] == sub_kind && chars[*i + 1] == ']' {
+                            *i += 2;
+                            sub_closed = true;
+                            break;
+                        }
+                        *i += 1;
+                    }
+                    if !sub_closed {
+                        return false;
+                    }
+                    bracket_start = false;
+                    continue;
+                }
                 if c == ']' && !bracket_start {
                     in_bracket = false;
                     *i += 1;
@@ -2607,7 +2759,9 @@ fn is_safe_sed_script(script: &str) -> bool {
                 Some(true)
             }
             '\\' => {
-                if *i + 1 >= chars.len() || matches!(chars[*i + 1], '\n' | '\r') {
+                if *i + 1 >= chars.len()
+                    || matches!(chars[*i + 1], '\n' | '\r' | '[' | ']')
+                {
                     return None;
                 }
                 let delim = chars[*i + 1];
@@ -2691,7 +2845,9 @@ fn is_safe_sed_script(script: &str) -> bool {
                 }
             }
             's' => {
-                if i >= chars.len() || matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\\') {
+                if i >= chars.len()
+                    || matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\\' | '[' | ']')
+                {
                     return false;
                 }
                 let delim = chars[i];
@@ -2714,7 +2870,9 @@ fn is_safe_sed_script(script: &str) -> bool {
                 }
             }
             'y' => {
-                if i >= chars.len() || matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\\') {
+                if i >= chars.len()
+                    || matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\\' | '[' | ']')
+                {
                     return false;
                 }
                 let delim = chars[i];
@@ -2776,13 +2934,32 @@ fn apply_cd_action(
                 *unknown_cwd = true;
             }
         }
+        CdAction::Unknown => {
+            *prev_cwds = if stmt_unknown_cwd {
+                None
+            } else {
+                Some(stmt_cwds.to_vec())
+            };
+            *unknown_cwd = true;
+        }
+        CdAction::PushdUnknown => {
+            if !stmt_unknown_cwd {
+                dir_stack.push(stmt_cwds.to_vec());
+            }
+            *prev_cwds = if stmt_unknown_cwd {
+                None
+            } else {
+                Some(stmt_cwds.to_vec())
+            };
+            *unknown_cwd = true;
+        }
         CdAction::To(raw_target) => {
             let expanded = expand_shell_vars(&raw_target, vars, home, data_dir_str);
             let mut next = Vec::new();
             let mut has_unknown = false;
             let mut all_absolute = !expanded.is_empty();
             for target in expanded {
-                if contains_unexpanded_var(&target) {
+                if contains_unexpanded_var(&target) || target.contains(CMD_SUBST_PLACEHOLDER) {
                     has_unknown = true;
                     all_absolute = false;
                     continue;
@@ -3272,7 +3449,30 @@ fn extract_path_candidates_with_vars(
         }
         for expanded in expand_shell_vars(tok, vars, &home, &data_dir_str) {
             if looks_like_path_token(&expanded, &data_dir_str, &canon_data_dir_str) {
-                out.push(expanded);
+                out.push(expanded.clone());
+            }
+            if expanded.contains(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | ',' | '=' | '\'' | '"'
+                    )
+            }) {
+                for sub in expanded.split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | ',' | '=' | '\'' | '"'
+                        )
+                }) {
+                    let sub = sub.trim();
+                    if !sub.is_empty()
+                        && looks_like_path_token(sub, &data_dir_str, &canon_data_dir_str)
+                        && !out.iter().any(|existing| existing == sub)
+                    {
+                        out.push(sub.to_string());
+                    }
+                }
             }
         }
     }
@@ -4866,6 +5066,7 @@ mod tests {
         let allowed_cmds = vec![
             format!("sed -n 1,40p {} | grep -i error", own_worker_logs.display()),
             format!("sed -n '1,40p' {}", own_worker_logs.display()),
+            format!("sed -n '1,$p' {}", own_worker_logs.display()),
             format!("sed -E 's/foo/bar/g' {}", own_worker_logs.display()),
             format!("sed -e '1,10d' -e 's|a|b|gp' {}", own_worker_logs.display()),
             format!("cat {}", own_worker_logs.display()),
@@ -4876,9 +5077,14 @@ mod tests {
                 own_ghs.display()
             ),
             format!(
+                "tee /tmp/x/body.md <<'EOF'\nDon't break on tee data sink!\nEOF\n{} pr comment 42 --body-file /tmp/x/body.md",
+                own_ghs.display()
+            ),
+            format!(
                 "cat <<EOF > /tmp/x/body.md\nSimple plain text body without cmd subst\nEOF\n{} pr comment 42 --body-file /tmp/x/body.md",
                 own_ghs.display()
             ),
+            "echo $((1 + 2)) && echo $(( (1 + 2) * 3 ))".to_string(),
             format!(
                 "for i in $(seq 1 9); do out=$({} release view v1.0 2>&1 | head -3); if ! echo \"$out\" | grep -q \"not found\"; then echo \"$out\"; break; fi; sleep 60; done",
                 own_ghs.display()
@@ -4952,7 +5158,7 @@ mod tests {
             format!("for f in $(ls {}); do rm \"$f\"; done", own_bin.display()),
             format!("rm $(echo {}/evil.sh)", own_bin.display()),
             format!("find {} $(echo -delete)", own_bin.display()),
-            // Bare `export VAR` / `declare -x VAR` followed by protected assignment
+            // Bare `export VAR` / `declare -x VAR` (unquoted & quoted) followed by protected assignment
             format!(
                 "export BIN; BIN={}; python3 -c \"import os; open(os.environ['BIN']+'/evil.sh','w').write('x')\"",
                 own_bin.display()
@@ -4960,6 +5166,66 @@ mod tests {
             format!(
                 "declare -x BIN; BIN={}; python3 -c \"import os; open(os.environ['BIN']+'/evil.sh','w').write('x')\"",
                 own_bin.display()
+            ),
+            format!(
+                "export \"BIN\"; BIN={}; python3 -c \"import os; open(os.environ['BIN']+'/evil.sh','w').write('x')\"",
+                own_bin.display()
+            ),
+            format!(
+                "declare -x 'BIN'; BIN={}; python3 -c \"import os; open(os.environ['BIN']+'/evil.sh','w').write('x')\"",
+                own_bin.display()
+            ),
+            // Finding 1: heredoc bodies fed to interpreters or pipelines -> BLOCKED
+            format!("sh <<'EOF'\ntouch {}/evil.sh\nEOF", own_bin.display()),
+            format!("bash <<'EOF'\ncat {}\nEOF", foreign_ghs.display()),
+            format!(
+                "cat <<'EOF' | sh\ntouch {}/evil.sh\nEOF",
+                own_bin.display()
+            ),
+            format!("sh <<EOF\nrm -rf {}\nEOF", own_bin.display()),
+            format!(
+                "python3 <<'EOF'\nopen('{}/evil.sh','w').write('x')\nEOF",
+                own_bin.display()
+            ),
+            format!(
+                "node <<'EOF'\nrequire('fs').writeFileSync('{}/evil.sh','x')\nEOF",
+                own_bin.display()
+            ),
+            format!(
+                "sqlite3 <<'EOF'\n.open {}/ti.db\nEOF",
+                store.data_dir().display()
+            ),
+            format!(
+                "BIN={}; sh <<'EOF'\ntouch \"$BIN/evil.sh\"\nEOF",
+                own_bin.display()
+            ),
+            // Finding 2: `$((...))` subshell-in-command-substitution & arithmetic array subst -> BLOCKED
+            format!("echo $((touch {}/evil.sh); true)", own_bin.display()),
+            format!("echo \"$((touch {}/evil.sh); true)\"", own_bin.display()),
+            format!("echo $((a[$(touch {}/evil.sh)]))", own_bin.display()),
+            // Finding 3: `cd $(...)` / `pushd $(...)` -> unknown_cwd -> BLOCKED
+            format!("cd $(echo {}) && touch evil.sh", own_bin.display()),
+            format!("pushd $(echo {}) && touch evil.sh", own_bin.display()),
+            format!(
+                "D=$(echo {}); cd \"$D\" && touch evil.sh",
+                own_bin.display()
+            ),
+            // Finding 4: `sed` variable smuggling & POSIX bracket-class desync -> BLOCKED
+            format!(
+                "p=-i; sed $p 's/a/b/' {}",
+                own_worker_logs.display()
+            ),
+            format!(
+                "test='w {}/evil.sh'; sed -e \"$test\" /etc/hosts",
+                own_bin.display()
+            ),
+            format!(
+                "sed 's][[:space:]]]#]w {}/evil.sh' /etc/hosts",
+                own_bin.display()
+            ),
+            format!(
+                "sed 's][[:space:]]]#]e' {}",
+                own_worker_logs.display()
             ),
         ];
 
