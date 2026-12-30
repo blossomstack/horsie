@@ -57,10 +57,10 @@ use crate::server_bridge::{
 };
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::settings_ui::{
-    StatusBadgeTone, settings_content_scroll, settings_divider, settings_feedback_banner,
-    settings_header_card, settings_page_header, settings_row, settings_section_card,
-    settings_shell, settings_sidebar, settings_sidebar_group, settings_sidebar_item,
-    settings_status_badge,
+    SETTINGS_SIDEBAR_WIDTH, StatusBadgeTone, settings_content_scroll, settings_divider,
+    settings_feedback_banner, settings_header_card, settings_page_header, settings_row,
+    settings_section_card, settings_shell, settings_sidebar, settings_sidebar_group,
+    settings_sidebar_item, settings_status_badge,
 };
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
@@ -1515,6 +1515,7 @@ pub struct TiApp {
 
     // Navigation & Appearance
     active_view: ActiveView,
+    previous_view: ActiveView,
     stats_time_range: horsie_core::MetricsTimeRange,
     stats_space_id: Option<String>,
     stats_summary: horsie_core::MetricsSummary,
@@ -3091,11 +3092,7 @@ impl TiApp {
                         show_main_windows();
                     }
                     TrayCommand::OpenSettings => {
-                        app.active_view = ActiveView::Settings;
-                        if app.settings_tab == SettingsTab::Stats {
-                            app.refresh_stats_summary();
-                        }
-                        cx.notify();
+                        app.open_settings_view(None, Some(window), cx);
                         show_main_windows();
                     }
                     TrayCommand::Quit => {
@@ -3460,6 +3457,11 @@ impl TiApp {
             custom_openai,
             extension_names,
             active_view: initial_view,
+            previous_view: if initial_view == ActiveView::Settings {
+                ActiveView::Chat
+            } else {
+                initial_view
+            },
             stats_time_range: horsie_core::MetricsTimeRange::Last7d,
             stats_space_id: None,
             stats_summary: horsie_core::MetricsSummary::default(),
@@ -11747,6 +11749,9 @@ impl TiApp {
     fn open_stats_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_stats_summary();
         self.usage_dropdown_open = false;
+        if self.active_view != ActiveView::Settings {
+            self.previous_view = self.active_view;
+        }
         self.settings_tab = SettingsTab::Stats;
         self.active_view = ActiveView::Settings;
         cx.notify();
@@ -15464,21 +15469,97 @@ impl TiApp {
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_id = self.active_session.as_ref().map(|s| s.id.clone());
+    fn active_is_root(&self) -> bool {
+        let ti_space_id = self
+            .spaces
+            .iter()
+            .find(|s| s.is_root())
+            .map(|s| s.id.as_str())
+            .unwrap_or(crate::comms::TI_ROOT_SPACE_ID);
+        self.active_space_id == ti_space_id || self.active_space().is_some_and(|s| s.is_root())
+    }
+
+    fn open_settings_view(
+        &mut self,
+        tab: Option<SettingsTab>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_view != ActiveView::Settings {
+            self.previous_view = self.active_view;
+        }
+        if let Some(tab) = tab {
+            self.settings_tab = tab;
+            if tab.is_advanced() {
+                self.settings_advanced_expanded = true;
+            }
+        }
+        self.active_view = ActiveView::Settings;
+        self.settings_feedback = None;
+        if let Some(window) = window {
+            self.maybe_start_vertex_discovery(window, cx);
+            self.maybe_start_openai_discovery(window, cx);
+            self.maybe_start_custom_openai_discovery(window, cx);
+            self.sync_space_select(window, cx);
+            match self.settings_tab {
+                SettingsTab::Stats => self.refresh_stats_summary(),
+                SettingsTab::Spaces => {
+                    self.computer_control_permissions = check_computer_control_permissions();
+                    self.refresh_active_space_plugins(false, cx);
+                }
+                SettingsTab::Bots => self.ensure_settings_bot_selected(window, cx),
+                SettingsTab::ExternalAgents => self.probe_external_agents(window, cx),
+                SettingsTab::General
+                | SettingsTab::ServerConnection
+                | SettingsTab::NativeAgent
+                | SettingsTab::ClassifierAndUtility => {}
+            }
+        } else if self.settings_tab == SettingsTab::Stats {
+            self.refresh_stats_summary();
+        }
+        cx.notify();
+    }
+
+    fn close_settings_view(&mut self, cx: &mut Context<Self>) {
+        let target = if self.previous_view == ActiveView::Settings {
+            ActiveView::Chat
+        } else {
+            self.previous_view
+        };
+        self.active_view = target;
+        self.settings_feedback = None;
+        cx.notify();
+    }
+
+    fn render_macos_drag_inset(&self, id: &'static str, window: &Window) -> AnyElement {
+        let inset = macos_top_drag_inset(cfg!(target_os = "macos"), window.is_fullscreen());
+        if inset <= 0.0 {
+            return div().into_any_element();
+        }
+        div()
+            .id(id)
+            .w_full()
+            .h(px(inset))
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .into_any_element()
+    }
+
+    /// Column 1 — Global Rail (~200px): HQ entries (`Horsie`, `Inbox`, `Comms`),
+    /// always-visible non-root Spaces list with circular avatars, and bottom Settings trigger.
+    fn render_global_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_bot_id = self.active_bot.as_ref().map(|b| b.id.clone());
-        let in_settings = self.active_view == ActiveView::Settings;
-        let in_issues = self.active_view == ActiveView::Issues;
         let in_comms = self.active_view == ActiveView::Comms;
         let in_user_inbox = self.active_view == ActiveView::UserInbox;
+        let in_bot = self.active_view == ActiveView::Bot;
         let user_inbox_open_count = self.user_inbox.open_count;
         let user_inbox_has_urgent = self.user_inbox.has_open_urgent();
-        let in_bot = self.active_view == ActiveView::Bot;
-        let open_issues_count = self
-            .issues
-            .iter()
-            .filter(|i| i.status != IssueStatus::Done)
-            .count();
         let theme = cx.theme();
         let ti_space_id = self
             .spaces
@@ -15486,8 +15567,7 @@ impl TiApp {
             .find(|s| s.is_root())
             .map(|s| s.id.clone())
             .unwrap_or_else(|| crate::comms::TI_ROOT_SPACE_ID.to_string());
-        let active_is_root = self.active_space_id == ti_space_id
-            || self.active_space().is_some_and(|s| s.is_root());
+        let active_is_root = self.active_is_root();
         let ti_is_active = in_bot
             && active_is_root
             && active_bot_id.as_deref() == Some(self.ti_bot.id.as_str());
@@ -15502,9 +15582,9 @@ impl TiApp {
             .copied()
             .unwrap_or(0);
         let ti_status = if ti_has_q {
-            Some((gpui::Hsla::from(rgb(0xd29922)), "● Input".to_string()))
+            Some((gpui::Hsla::from(rgb(0xd29922)), "●".to_string()))
         } else if ti_is_running {
-            Some((gpui::Hsla::from(rgb(0x3fb950)), "● Running".to_string()))
+            Some((gpui::Hsla::from(rgb(0x3fb950)), "●".to_string()))
         } else if self.ti_bot.paused {
             Some((theme.muted_foreground, "Paused".to_string()))
         } else if ti_unread_count > 0 {
@@ -15516,17 +15596,45 @@ impl TiApp {
         let ti_icon = self.ti_bot.icon.clone();
         let ti_name = self.ti_bot.name.clone();
         let ti_avatar = render_bot_avatar(
-            "sidebar-ti-avatar",
+            "rail-ti-avatar",
             self.bot_avatar_path(&self.ti_bot),
             &ti_icon,
-            20.0,
+            22.0,
             theme.border.into(),
             theme.secondary.into(),
             theme.foreground.into(),
         );
 
+        let jump_label = if self.global_hotkey != GlobalHotkeyPreset::Disabled {
+            format!("Jump…  {}", self.global_hotkey.short_badge())
+        } else {
+            "Jump…".to_string()
+        };
+
+        // Count active (running) sessions in the currently hydrated active space.
+        let active_space_running_count = self
+            .sessions
+            .iter()
+            .filter(|s| self.session_runs.get(&s.id).is_some_and(|r| r.is_running))
+            .count()
+            + usize::from(
+                self.bots.iter().any(|b| {
+                    self.session_runs
+                        .get(&b.session_id)
+                        .is_some_and(|r| r.is_running)
+                }),
+            );
+
+        let non_root_spaces: Vec<SpaceMeta> = self
+            .spaces
+            .iter()
+            .filter(|s| !s.is_root())
+            .cloned()
+            .collect();
+
         div()
-            .w(px(260.0))
+            .w(px(GLOBAL_RAIL_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .min_h_0()
             .overflow_hidden()
@@ -15535,81 +15643,48 @@ impl TiApp {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
+            // macOS traffic-light drag inset (38px windowed/zoomed, 0px fullscreen)
+            .child(self.render_macos_drag_inset("global-rail-drag-inset", window))
+            // Compact Jump… search button
             .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.foreground)
-                            .child("HORSIE"),
-                    )
-                    .child(
-                        Button::new("sidebar-quick-switcher-btn")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Search)
-                            .tooltip(if self.global_hotkey != GlobalHotkeyPreset::Disabled {
-                                format!("Jump… ({})", self.global_hotkey.short_badge())
-                            } else {
-                                "Jump…".to_string()
-                            })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.open_floating_quick_switcher(cx);
-                            })),
-                    ),
+                div().px_2p5().pt_1().pb_2().child(
+                    div()
+                        .id("rail-quick-switcher-btn")
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme.background.opacity(0.6))
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .hover(|s| {
+                            s.bg(theme.secondary)
+                                .text_color(theme.foreground)
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.open_floating_quick_switcher(cx);
+                        }))
+                        .child(Icon::new(IconName::Search).xsmall())
+                        .child(div().flex_1().truncate().child(jump_label)),
+                ),
             )
-            // Space switcher at top of sidebar + 1-click Space Settings shortcut
+            // HQ / Global section: Horsie, Inbox, Comms
             .child(
                 div()
                     .px_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Select::new(&self.space_select)
-                                .small()
-                                .menu_width(px(210.0)),
-                        ),
-                    )
-                    .child(
-                        Button::new("open-space-settings-btn")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings2)
-                            .tooltip("Space settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.sync_space_select(window, cx);
-                                this.select_settings_tab(SettingsTab::Spaces, window, cx);
-                                this.active_view = ActiveView::Settings;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            // Pinned HQ entries: Horsie (root space), Inbox & Comms
-            .child(
-                div()
-                    .px_2()
-                    .pt_2()
-                    .pb_1p5()
+                    .pb_2()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
-                            .id("sidebar-ti-entry")
+                            .id("rail-ti-entry")
                             .px_2()
                             .py_1p5()
                             .rounded_md()
@@ -15657,7 +15732,7 @@ impl TiApp {
                     )
                     .child(
                         div()
-                            .id("sidebar-user-inbox-entry")
+                            .id("rail-user-inbox-entry")
                             .px_2()
                             .py_1p5()
                             .rounded_md()
@@ -15690,8 +15765,8 @@ impl TiApp {
                                     .text_color(theme.foreground)
                                     .child(
                                         div()
-                                            .w(px(20.0))
-                                            .h(px(20.0))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -15728,7 +15803,7 @@ impl TiApp {
                     )
                     .child(
                         div()
-                            .id("sidebar-comms-entry")
+                            .id("rail-comms-entry")
                             .px_2()
                             .py_1p5()
                             .rounded_md()
@@ -15761,8 +15836,8 @@ impl TiApp {
                                     .text_color(theme.foreground)
                                     .child(
                                         div()
-                                            .w(px(20.0))
-                                            .h(px(20.0))
+                                            .w(px(22.0))
+                                            .h(px(22.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -15783,53 +15858,98 @@ impl TiApp {
                             ),
                     ),
             )
-            // Active space pinned entries: Space Maintainer Bot (when not root) & Issues
+            // Always-visible Spaces list (replaces hidden Space Switcher dropdown)
             .child(
                 div()
-                    .px_2()
-                    .pt_1p5()
-                    .pb_1p5()
+                    .flex_1()
+                    .min_h_0()
                     .border_t_1()
                     .border_color(theme.border)
                     .flex()
                     .flex_col()
-                    .gap_0p5()
-                    .children(
-                        self.bots
-                            .iter()
-                            .filter(|_| !active_is_root)
-                            .take(1)
-                            .map(|bot| {
-                                let is_active =
-                                    in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
-                                let bid = bot.id.clone();
-                                let run_state = self.session_runs.get(&bot.session_id);
-                                let is_running = run_state.map(|r| r.is_running).unwrap_or(false);
-                                let has_q = run_state
-                                    .map(|r| r.pending_question.is_some())
-                                    .unwrap_or(false);
-                                let active_status = if has_q {
-                                    Some((gpui::Hsla::from(rgb(0xd29922)), "● Input"))
-                                } else if is_running {
-                                    Some((gpui::Hsla::from(rgb(0x3fb950)), "● Running"))
-                                } else if bot.paused {
-                                    Some((theme.muted_foreground, "Paused"))
+                    .child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .pb_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("SPACES"),
+                            )
+                            .child(
+                                Button::new("rail-new-space-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip("New space")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_view(
+                                            Some(SettingsTab::Spaces),
+                                            Some(window),
+                                            cx,
+                                        );
+                                        this.new_space_input
+                                            .update(cx, |input, cx| input.focus(window, cx));
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("rail-spaces-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_2()
+                            .pb_2()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(non_root_spaces.into_iter().map(|space| {
+                                let is_selected = space.id == self.active_space_id
+                                    && should_show_space_rail(self.active_view, active_is_root);
+                                let sp_id = space.id.clone();
+                                let avatar_path = if space.id == self.active_space_id {
+                                    self.bots
+                                        .first()
+                                        .and_then(|b| self.bot_avatar_path(b))
+                                        .or_else(|| {
+                                            self.bot_avatar_cache.resolve_path_for_space(&space.id)
+                                        })
                                 } else {
-                                    None
+                                    self.bot_avatar_cache.resolve_path_for_space(&space.id)
+                                };
+                                let fallback_icon = if space.id == self.active_space_id {
+                                    self.bots
+                                        .first()
+                                        .map(|b| b.icon.clone())
+                                        .unwrap_or_else(|| "🤖".to_string())
+                                } else {
+                                    "🤖".to_string()
+                                };
+                                let running_count = if space.id == self.active_space_id {
+                                    active_space_running_count
+                                } else {
+                                    0
                                 };
 
                                 div()
-                                    .id(SharedString::from(format!("bot-{}", bot.id)))
+                                    .id(SharedString::from(format!("rail-space-{}", space.id)))
                                     .px_2()
                                     .py_1p5()
                                     .rounded_md()
-                                    .bg(if is_active {
+                                    .bg(if is_selected {
                                         theme.secondary
                                     } else {
                                         theme.sidebar
                                     })
                                     .border_1()
-                                    .border_color(if is_active {
+                                    .border_color(if is_selected {
                                         theme.border
                                     } else {
                                         theme.sidebar
@@ -15841,55 +15961,290 @@ impl TiApp {
                                     .justify_between()
                                     .gap_2()
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_bot(bid.clone(), window, cx);
+                                        if this.active_space_id != sp_id {
+                                            this.switch_space(sp_id.clone(), window, cx);
+                                        }
+                                        if !matches!(
+                                            this.active_view,
+                                            ActiveView::Bot
+                                                | ActiveView::Chat
+                                                | ActiveView::Issues
+                                        ) {
+                                            this.active_view = if this.active_bot.is_some() {
+                                                ActiveView::Bot
+                                            } else {
+                                                ActiveView::Chat
+                                            };
+                                            cx.notify();
+                                        }
                                     }))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap_2()
-                                            .overflow_hidden()
                                             .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
+                                            .font_weight(if is_selected {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_selected {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
                                             .child(render_bot_avatar(
-                                                SharedString::from(format!("sidebar-bot-avatar-{}", bot.id)),
-                                                self.bot_avatar_path(bot),
-                                                &bot.icon,
-                                                20.0,
+                                                SharedString::from(format!(
+                                                    "rail-space-avatar-{}",
+                                                    space.id
+                                                )),
+                                                avatar_path,
+                                                &fallback_icon,
+                                                22.0,
                                                 theme.border.into(),
                                                 theme.secondary.into(),
                                                 theme.foreground.into(),
                                             ))
-                                            .child(div().truncate().child(bot.name.clone())),
+                                            .child(div().min_w_0().truncate().child(space.name)),
                                     )
-                                    .when_some(active_status, |el, (dot_color, label)| {
+                                    .when(running_count > 0, |el| {
                                         el.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .text_xs()
-                                                .text_color(dot_color)
-                                                .child(label),
+                                                .text_color(rgb(0x3fb950))
+                                                .child(format!("• {running_count}")),
                                         )
                                     })
-                            }),
-                    )
+                            })),
+                    ),
+            )
+            // Bottom footer: clean Settings (⌘,) button
+            .child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .child(
                         div()
-                            .id("sidebar-issues-entry")
+                            .id("open-settings-page-btn")
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.sidebar)
+                            .border_1()
+                            .border_color(theme.sidebar)
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_view(None, Some(window), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(Icon::new(IconName::Settings).small()),
+                                    )
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground.opacity(0.75))
+                                    .child("⌘,"),
+                            ),
+                    ),
+            )
+    }
+
+    /// Column 2 — Space Elements (~230px): shown ONLY when a non-root Space is selected
+    /// (hidden on global `Horsie` chat, `Inbox`, `Comms`, and `Settings`).
+    fn render_space_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_id = self.active_session.as_ref().map(|s| s.id.clone());
+        let active_bot_id = self.active_bot.as_ref().map(|b| b.id.clone());
+        let in_issues = self.active_view == ActiveView::Issues;
+        let in_bot = self.active_view == ActiveView::Bot;
+        let open_issues_count = self
+            .issues
+            .iter()
+            .filter(|i| i.status != IssueStatus::Done)
+            .count();
+        let active_space_name = self
+            .active_space()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Space".to_string());
+        let theme = cx.theme();
+
+        div()
+            .w(px(SPACE_RAIL_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar.opacity(0.7))
+            .border_r_1()
+            .border_color(theme.border)
+            // Space header: Space name + 1-click Space Settings gear
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(active_space_name),
+                    )
+                    .child(
+                        Button::new("open-space-settings-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Settings2)
+                            .tooltip("Space settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_view(
+                                    Some(SettingsTab::Spaces),
+                                    Some(window),
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            // Pinned space entries: Maintainer Bot & Issues
+            .child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .pb_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(self.bots.iter().take(1).map(|bot| {
+                        let is_active =
+                            in_bot && active_bot_id.as_deref() == Some(bot.id.as_str());
+                        let bid = bot.id.clone();
+                        let run_state = self.session_runs.get(&bot.session_id);
+                        let is_running = run_state.map(|r| r.is_running).unwrap_or(false);
+                        let has_q = run_state
+                            .map(|r| r.pending_question.is_some())
+                            .unwrap_or(false);
+                        let active_status = if has_q {
+                            Some((gpui::Hsla::from(rgb(0xd29922)), "●"))
+                        } else if is_running {
+                            Some((gpui::Hsla::from(rgb(0x3fb950)), "●"))
+                        } else if bot.paused {
+                            Some((theme.muted_foreground, "Paused"))
+                        } else {
+                            None
+                        };
+
+                        div()
+                            .id(SharedString::from(format!("bot-{}", bot.id)))
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(if is_active {
+                                theme.secondary
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                theme.border
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_bot(bid.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(render_bot_avatar(
+                                        SharedString::from(format!(
+                                            "space-rail-bot-avatar-{}",
+                                            bot.id
+                                        )),
+                                        self.bot_avatar_path(bot),
+                                        &bot.icon,
+                                        20.0,
+                                        theme.border.into(),
+                                        theme.secondary.into(),
+                                        theme.foreground.into(),
+                                    ))
+                                    .child(div().min_w_0().truncate().child(bot.name.clone())),
+                            )
+                            .when_some(active_status, |el, (dot_color, label)| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(dot_color)
+                                        .child(label),
+                                )
+                            })
+                    }))
+                    .child(
+                        div()
+                            .id("space-rail-issues-entry")
                             .px_2()
                             .py_1p5()
                             .rounded_md()
                             .bg(if in_issues {
                                 theme.secondary
                             } else {
-                                theme.sidebar
+                                gpui::transparent_black()
                             })
                             .border_1()
                             .border_color(if in_issues {
                                 theme.border
                             } else {
-                                theme.sidebar
+                                gpui::transparent_black()
                             })
                             .hover(|s| s.bg(theme.secondary).border_color(theme.border))
                             .cursor_pointer()
@@ -16006,11 +16361,8 @@ impl TiApp {
                                 .flex_col()
                                 .gap_0p5()
                                 .children(self.sessions.iter().map(|sess| {
-                                    let is_active = !in_settings
-                                        && !in_issues
+                                    let is_active = !in_issues
                                         && !in_bot
-                                        && !in_comms
-                                        && !in_user_inbox
                                         && active_id.as_deref() == Some(sess.id.as_str());
                                     let sid = sess.id.clone();
                                     let sid_del = sess.id.clone();
@@ -16045,13 +16397,13 @@ impl TiApp {
                                         .bg(if is_active {
                                             theme.secondary
                                         } else {
-                                            theme.sidebar
+                                            gpui::transparent_black()
                                         })
                                         .border_1()
                                         .border_color(if is_active {
-                                            theme.primary
+                                            theme.border
                                         } else {
-                                            theme.sidebar
+                                            gpui::transparent_black()
                                         })
                                         .hover(|s| {
                                             s.bg(theme.secondary).border_color(theme.border)
@@ -16067,11 +16419,14 @@ impl TiApp {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .overflow_hidden()
                                                 .flex()
                                                 .flex_col()
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_xs()
                                                         .text_color(theme.foreground)
                                                         .child(title),
@@ -16113,86 +16468,6 @@ impl TiApp {
                                 })),
                         )
                     }),
-            )
-            .child(
-                // Sidebar bottom: clean Settings row (or back to chat)
-                div()
-                    .px_2()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .id("toggle-settings-page-btn")
-                            .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(if in_settings {
-                                theme.secondary
-                            } else {
-                                theme.sidebar
-                            })
-                            .border_1()
-                            .border_color(if in_settings {
-                                theme.border
-                            } else {
-                                theme.sidebar
-                            })
-                            .hover(|s| s.bg(theme.secondary).border_color(theme.border))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if in_settings {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_view = if this.active_view == ActiveView::Settings {
-                                    ActiveView::Chat
-                                } else {
-                                    this.maybe_start_vertex_discovery(window, cx);
-                                    this.maybe_start_openai_discovery(window, cx);
-                                    this.maybe_start_custom_openai_discovery(window, cx);
-                                    this.sync_space_select(window, cx);
-                                    if this.settings_tab == SettingsTab::Stats {
-                                        this.refresh_stats_summary();
-                                    } else if this.settings_tab == SettingsTab::Spaces {
-                                        this.refresh_active_space_plugins(false, cx);
-                                    } else if this.settings_tab == SettingsTab::Bots {
-                                        this.ensure_settings_bot_selected(window, cx);
-                                    }
-                                    ActiveView::Settings
-                                };
-                                this.settings_feedback = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .child(
-                                        Icon::new(if in_settings {
-                                            IconName::ArrowLeft
-                                        } else {
-                                            IconName::Settings
-                                        })
-                                        .small(),
-                                    ),
-                            )
-                            .child(if in_settings {
-                                "Back to Chat"
-                            } else {
-                                "Settings"
-                            }),
-                    ),
             )
     }
 
@@ -16241,7 +16516,7 @@ impl TiApp {
         cx.notify();
     }
 
-    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_page(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active_tab = self.settings_tab;
 
@@ -16272,41 +16547,57 @@ impl TiApp {
         };
 
         let sidebar_header = div()
-            .px_3p5()
-            .py_3()
-            .border_b_1()
-            .border_color(theme.border)
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
+            .flex_col()
+            .child(self.render_macos_drag_inset("settings-sidebar-drag-inset", window))
             .child(
                 div()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border)
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
                     .child(
-                        Icon::new(IconName::Settings)
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
+                        div()
+                            .id("back-from-settings-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_settings_view(cx);
+                            }))
+                            .child(Icon::new(IconName::ArrowLeft).xsmall())
+                            .child("Back"),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Settings"),
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Settings"),
+                            ),
                     ),
-            )
-            .child(
-                Button::new("back-to-chat-btn")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_view = ActiveView::Chat;
-                        cx.notify();
-                    })),
             )
             .into_any_element();
 
@@ -24095,7 +24386,7 @@ impl TiApp {
                     )
                 },
             )
-            // Full-width Kanban Board (4 columns; issue details render as a floating overlay above)
+            // Full-width Kanban Board (4 columns; horizontally scrollable so narrow canvases never crush columns)
             .child(
                 div()
                     .flex_1()
@@ -24105,9 +24396,11 @@ impl TiApp {
                     // 4 Kanban Columns
                     .child(
                         div()
+                            .id("issues-kanban-scroll")
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
+                            .overflow_x_scroll()
                             .p_3()
                             .flex()
                             .gap_3()
@@ -24121,7 +24414,7 @@ impl TiApp {
 
                                 div()
                                     .flex_1()
-                                    .min_w(px(180.0))
+                                    .min_w(px(168.0))
                                     .h_full()
                                     .min_h_0()
                                     .rounded_lg()
@@ -26770,7 +27063,9 @@ impl TiApp {
         } else {
             px(0.0)
         };
-        let timeline_width = window.viewport_size().width - px(260.0) - subagent_reserved;
+        let left_rail_width =
+            px(active_left_rail_width(self.active_view, self.active_is_root()));
+        let timeline_width = window.viewport_size().width - left_rail_width - subagent_reserved;
         let timeline_side_padding = ((timeline_width - px(760.0)) / 2.0).max(px(24.0));
 
         div()
@@ -28300,11 +28595,13 @@ impl TiApp {
                                 })
                                 .hover(|s| s.bg(theme.accent).text_color(theme.accent_foreground))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.active_view = ActiveView::Settings;
-                                    this.settings_tab = SettingsTab::Spaces;
+                                    this.open_settings_view(
+                                        Some(SettingsTab::Spaces),
+                                        Some(window),
+                                        cx,
+                                    );
                                     this.computer_control_permissions =
                                         check_computer_control_permissions();
-                                    this.sync_space_select(window, cx);
                                     cx.notify();
                                 }))
                                 .child(if cc_actively_running {
@@ -29316,7 +29613,6 @@ impl TiApp {
                 self.open_stats_view(cx);
             }
             QuickSwitchTarget::Settings { tab } => {
-                self.active_view = ActiveView::Settings;
                 let target_tab = match tab {
                     QuickSettingsTab::General => SettingsTab::General,
                     QuickSettingsTab::ServerConnection => SettingsTab::ServerConnection,
@@ -29326,7 +29622,7 @@ impl TiApp {
                     QuickSettingsTab::Spaces => SettingsTab::Spaces,
                     QuickSettingsTab::Bots => SettingsTab::Bots,
                 };
-                self.select_settings_tab(target_tab, window, cx);
+                self.open_settings_view(Some(target_tab), Some(window), cx);
             }
             QuickSwitchTarget::NewSession => {
                 self.open_new_session_view(window, cx);
@@ -29490,6 +29786,11 @@ impl Render for TiApp {
                     {
                         this.handle_issue_overlay_escape(window, cx);
                         cx.stop_propagation();
+                        return;
+                    }
+                    if this.active_view == ActiveView::Settings {
+                        this.close_settings_view(cx);
+                        cx.stop_propagation();
                     }
                 } else if this.active_page_viewer.is_some()
                     && !event.keystroke.modifiers.platform
@@ -29529,12 +29830,8 @@ impl Render for TiApp {
                     }
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-                this.active_view = ActiveView::Settings;
-                if this.settings_tab == SettingsTab::Stats {
-                    this.refresh_stats_summary();
-                }
-                cx.notify();
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_view(None, Some(window), cx);
             }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
                 this.open_new_session_view(window, cx);
@@ -29606,7 +29903,8 @@ impl Render for TiApp {
                 if this.resizing_subagent_panel {
                     let viewport_w: f32 = window.viewport_size().width.into();
                     let pointer_x: f32 = event.position.x.into();
-                    let max_w = (viewport_w - 260.0 - 320.0).clamp(280.0, 900.0);
+                    let left_rail = active_left_rail_width(this.active_view, this.active_is_root());
+                    let max_w = (viewport_w - left_rail - 320.0).clamp(280.0, 900.0);
                     let new_w = (viewport_w - pointer_x).clamp(280.0, max_w);
                     if (this.subagent_panel_width - new_w).abs() > 0.5 {
                         this.subagent_panel_width = new_w;
@@ -29632,27 +29930,56 @@ impl Render for TiApp {
                     }
                 }),
             )
-            .when(!(cfg!(target_os = "macos") && window.is_fullscreen()), |el| {
+            .when(!cfg!(target_os = "macos"), |el| {
                 el.child(self.render_title_bar(window, cx))
             })
-            .child(
+            .child(if self.active_view == ActiveView::Settings {
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .flex()
-                    .child(self.render_sidebar(cx))
-                    .child(match self.active_view {
-                        ActiveView::Chat => self.render_chat_view(window, cx).into_any_element(),
-                        ActiveView::Bot => self.render_bot_view(window, cx).into_any_element(),
-                        ActiveView::Issues => self.render_issues_view(cx).into_any_element(),
-                        ActiveView::Comms => self.render_comms_view(cx).into_any_element(),
-                        ActiveView::UserInbox => {
-                            self.render_user_inbox_view(cx).into_any_element()
-                        }
-                        ActiveView::Settings => self.render_settings_page(cx).into_any_element(),
-                    })
+                    .child(self.render_settings_page(window, cx))
+            } else {
+                let show_space_rail =
+                    should_show_space_rail(self.active_view, self.active_is_root());
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    // Column 1 — Global Rail
+                    .child(self.render_global_rail(window, cx))
+                    // Column 2 — Space Elements (hidden on root Horsie chat, Inbox, Comms)
+                    .when(show_space_rail, |el| el.child(self.render_space_rail(cx)))
+                    // Column 3 — Detail Canvas
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .child(match self.active_view {
+                                ActiveView::Chat => {
+                                    self.render_chat_view(window, cx).into_any_element()
+                                }
+                                ActiveView::Bot => {
+                                    self.render_bot_view(window, cx).into_any_element()
+                                }
+                                ActiveView::Issues => {
+                                    self.render_issues_view(cx).into_any_element()
+                                }
+                                ActiveView::Comms => self.render_comms_view(cx).into_any_element(),
+                                ActiveView::UserInbox => {
+                                    self.render_user_inbox_view(cx).into_any_element()
+                                }
+                                ActiveView::Settings => unreachable!(),
+                            }),
+                    )
                     .when_some(
                         if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
                             self.active_subagent_session.clone()
@@ -29683,8 +30010,8 @@ impl Render for TiApp {
                             )
                             .child(self.render_subagent_panel(&sub_meta, window, cx))
                         },
-                    ),
-            )
+                    )
+            })
             .when(self.active_page_viewer.is_some(), |el| {
                 el.child(self.render_page_viewer_overlay(window, cx))
             })
@@ -31770,5 +32097,91 @@ fn resolve_space_only_notification_view(
             }
         }
         other => other,
+    }
+}
+
+/// Fixed width for Column 1 (Global Rail).
+const GLOBAL_RAIL_WIDTH: f32 = 200.0;
+
+/// Fixed width for Column 2 (Space Elements Rail).
+const SPACE_RAIL_WIDTH: f32 = 230.0;
+
+/// Top drag inset reserved for native macOS traffic lights when windowed/zoomed.
+const MACOS_TRAFFIC_LIGHT_INSET: f32 = 38.0;
+
+/// Returns `true` when Column 2 (Space Elements Rail) should be visible:
+/// only when a non-root space is selected and viewing space-scoped content.
+fn should_show_space_rail(active_view: ActiveView, active_is_root: bool) -> bool {
+    !active_is_root
+        && matches!(
+            active_view,
+            ActiveView::Chat | ActiveView::Bot | ActiveView::Issues
+        )
+}
+
+/// Total width of the visible left-hand navigation rail(s) for layout offset math.
+fn active_left_rail_width(active_view: ActiveView, active_is_root: bool) -> f32 {
+    if active_view == ActiveView::Settings {
+        SETTINGS_SIDEBAR_WIDTH
+    } else if should_show_space_rail(active_view, active_is_root) {
+        GLOBAL_RAIL_WIDTH + SPACE_RAIL_WIDTH
+    } else {
+        GLOBAL_RAIL_WIDTH
+    }
+}
+
+/// Top drag inset height for macOS chromeless traffic-light embedding.
+fn macos_top_drag_inset(is_macos: bool, is_fullscreen: bool) -> f32 {
+    if is_macos && !is_fullscreen {
+        MACOS_TRAFFIC_LIGHT_INSET
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod shell_layout_tests {
+    use super::{
+        ActiveView, GLOBAL_RAIL_WIDTH, MACOS_TRAFFIC_LIGHT_INSET, SETTINGS_SIDEBAR_WIDTH,
+        SPACE_RAIL_WIDTH, active_left_rail_width, macos_top_drag_inset, should_show_space_rail,
+    };
+
+    #[test]
+    fn space_rail_visibility_hides_on_root_and_global_views() {
+        assert!(!should_show_space_rail(ActiveView::Bot, true));
+        assert!(!should_show_space_rail(ActiveView::Chat, true));
+        assert!(!should_show_space_rail(ActiveView::Issues, true));
+        assert!(!should_show_space_rail(ActiveView::Comms, false));
+        assert!(!should_show_space_rail(ActiveView::UserInbox, false));
+        assert!(!should_show_space_rail(ActiveView::Settings, false));
+        assert!(should_show_space_rail(ActiveView::Bot, false));
+        assert!(should_show_space_rail(ActiveView::Chat, false));
+        assert!(should_show_space_rail(ActiveView::Issues, false));
+    }
+
+    #[test]
+    fn left_rail_width_tracks_visible_columns() {
+        assert_eq!(active_left_rail_width(ActiveView::Bot, true), GLOBAL_RAIL_WIDTH);
+        assert_eq!(active_left_rail_width(ActiveView::Comms, false), GLOBAL_RAIL_WIDTH);
+        assert_eq!(active_left_rail_width(ActiveView::UserInbox, false), GLOBAL_RAIL_WIDTH);
+        assert_eq!(
+            active_left_rail_width(ActiveView::Chat, false),
+            GLOBAL_RAIL_WIDTH + SPACE_RAIL_WIDTH
+        );
+        assert_eq!(
+            active_left_rail_width(ActiveView::Issues, false),
+            GLOBAL_RAIL_WIDTH + SPACE_RAIL_WIDTH
+        );
+        assert_eq!(
+            active_left_rail_width(ActiveView::Settings, false),
+            SETTINGS_SIDEBAR_WIDTH
+        );
+    }
+
+    #[test]
+    fn macos_drag_inset_collapses_in_fullscreen_and_non_macos() {
+        assert_eq!(macos_top_drag_inset(true, false), MACOS_TRAFFIC_LIGHT_INSET);
+        assert_eq!(macos_top_drag_inset(true, true), 0.0);
+        assert_eq!(macos_top_drag_inset(false, false), 0.0);
     }
 }

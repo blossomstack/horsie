@@ -449,11 +449,16 @@ fn main() {
         let mut desktop_notif_rx = Some(desktop_notif_rx);
         let mut notif_click_rx = Some(notif_click_rx);
         let desktop_notifications_enabled = desktop_notifications_enabled.clone();
+        let mut window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..TitleBar::window_options()
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(titlebar) = window_options.titlebar.as_mut() {
+            titlebar.traffic_light_position = Some(gpui::point(px(12.0), px(12.0)));
+        }
         gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..TitleBar::window_options()
-            },
+            window_options,
             cx,
             move |window, cx| {
                 #[cfg(target_os = "macos")]
