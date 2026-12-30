@@ -543,6 +543,18 @@ impl SessionStore {
         status: UserInboxStatus,
         note: Option<&str>,
     ) -> Result<UserInboxItemRecord, UserInboxError> {
+        self.resolve_user_inbox_item_with_transition(id, expected_space_id, status, note)
+            .map(|(record, _was_open)| record)
+    }
+
+    /// Marks an item `done` or `dismissed` and reports whether it transitioned from `open`.
+    pub fn resolve_user_inbox_item_with_transition(
+        &self,
+        id: &str,
+        expected_space_id: Option<&str>,
+        status: UserInboxStatus,
+        note: Option<&str>,
+    ) -> Result<(UserInboxItemRecord, bool), UserInboxError> {
         if !matches!(status, UserInboxStatus::Done | UserInboxStatus::Dismissed) {
             return Err(UserInboxError::Invalid(
                 "resolve status must be 'done' or 'dismissed'".to_string(),
@@ -562,6 +574,7 @@ impl SessionStore {
                 )));
             }
         }
+        let was_open = existing.status == UserInboxStatus::Open;
 
         let note = normalize_opt(note);
         let now = Utc::now().to_rfc3339();
@@ -580,7 +593,7 @@ impl SessionStore {
             .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("commit user_inbox resolve: {e}")))?;
-        Ok(record)
+        Ok((record, was_open))
     }
 
     /// Reopens a resolved or dismissed item back to `open`.

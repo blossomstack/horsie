@@ -145,13 +145,19 @@ pub async fn submit_question_answer(
     Path(request_id): Path<String>,
     Json(req): Json<SubmitQuestionAnswerRequest>,
 ) -> ApiResult<Json<BrokerSubmitResponse>> {
+    let pending_request = state.agent.question_broker.get_pending(&request_id);
     let answer = QuestionAnswer {
         question_id: request_id,
         selected_options: req.selected_options,
         freeform_text: req.freeform_text,
         declined: req.declined,
     };
-    let delivered = state.agent.question_broker.submit_answer(answer);
+    let delivered = state.agent.question_broker.submit_answer(answer.clone());
+    if delivered {
+        if let Some(question_req) = pending_request {
+            state.record_question_answer_comms_feed_item(&question_req, &answer);
+        }
+    }
     Ok(Json(BrokerSubmitResponse::new(delivered)))
 }
 

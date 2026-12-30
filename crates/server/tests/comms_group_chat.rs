@@ -1580,3 +1580,414 @@ async fn comms_get_attachment_falls_back_to_session_attachments_and_enforces_sec
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn user_inbox_resolve_and_dismiss_mirror_to_comms_once() {
+    use horsie_extensions::{UpsertUserInboxItem, UserInboxKind, UserInboxUrgency};
+
+    let dir = TempDir::new("horsie-comms-user-inbox-mirror");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let infra = store.create_space("Infra").expect("create infra");
+    let infra_bot = store
+        .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+        .expect("ensure infra bot");
+    let _root_bot = store
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+        .expect("ensure root bot");
+
+    let done_item = store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: infra.id.clone(),
+            bot_id: Some(infra_bot.id.clone()),
+            session_id: Some(infra_bot.session_id.clone()),
+            kind: UserInboxKind::Approval,
+            urgency: UserInboxUrgency::High,
+            title: "Approve production deploy".to_string(),
+            summary: "Ready to roll out v2.".to_string(),
+            link: None,
+            dedup_key: Some("deploy-v2".to_string()),
+        })
+        .expect("create done item");
+
+    let dismiss_item = store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: ROOT_SPACE_ID.to_string(),
+            bot_id: Some(_root_bot.id.clone()),
+            session_id: Some(_root_bot.session_id.clone()),
+            kind: UserInboxKind::Action,
+            urgency: UserInboxUrgency::Normal,
+            title: "Review weekly summary".to_string(),
+            summary: "Optional read.".to_string(),
+            link: None,
+            dedup_key: Some("weekly".to_string()),
+        })
+        .expect("create dismiss item");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Resolve with note -> mirrors to Comms addressed to @Infra
+    let resp = http
+        .post(format!(
+            "{base_url}/api/v1/user-inbox/{}/resolve",
+            done_item.id
+        ))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({ "status": "done", "note": "Ship it!" }))
+        .send()
+        .await
+        .expect("resolve done item");
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let sse_done = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.sender_type == "user"
+                && e.item.recipient_alias == "@Infra"
+                && e.item.body.contains("Approve production deploy"))
+    })
+    .await;
+    match sse_done {
+        ServerEvent::CommsFeedItemCreated(e) => {
+            assert_eq!(e.item.body, "**Done:** Approve production deploy\n\nShip it!");
+            assert_eq!(e.item.recipient_space_id.as_deref(), Some(infra.id.as_str()));
+        }
+        _ => panic!("expected CommsFeedItemCreated"),
+    }
+
+    // 2. Repeated resolve on already-done item must NOT duplicate in Comms
+    let resp_dup = http
+        .post(format!(
+            "{base_url}/api/v1/user-inbox/{}/resolve",
+            done_item.id
+        ))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({ "status": "done", "note": "Ship it again" }))
+        .send()
+        .await
+        .expect("repeat resolve");
+    assert_eq!(resp_dup.status().as_u16(), 200);
+
+    // 3. Dismiss root-space item without note -> mirrors to Comms addressed to @Horsie
+    let resp_dismiss = http
+        .post(format!(
+            "{base_url}/api/v1/user-inbox/{}/resolve",
+            dismiss_item.id
+        ))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({ "status": "dismissed" }))
+        .send()
+        .await
+        .expect("dismiss item");
+    assert_eq!(resp_dismiss.status().as_u16(), 200);
+
+    let sse_dismiss = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.sender_type == "user"
+                && e.item.recipient_alias == "@Horsie"
+                && e.item.body.contains("Review weekly summary"))
+    })
+    .await;
+    match sse_dismiss {
+        ServerEvent::CommsFeedItemCreated(e) => {
+            assert_eq!(e.item.body, "**Dismissed:** Review weekly summary");
+            assert_eq!(e.item.recipient_space_id.as_deref(), Some(ROOT_SPACE_ID));
+        }
+        _ => panic!("expected CommsFeedItemCreated"),
+    }
+
+    let feed: CommsFeedResponse = http
+        .get(format!("{base_url}/api/v1/comms/feed?limit=50"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get feed")
+        .json()
+        .await
+        .expect("parse feed");
+    let deploy_entries: Vec<_> = feed
+        .items
+        .iter()
+        .filter(|i| i.body.contains("Approve production deploy"))
+        .collect();
+    assert_eq!(
+        deploy_entries.len(),
+        1,
+        "repeated resolve must not duplicate Comms feed item"
+    );
+
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ask_user_answer_mirrors_for_maintainer_only_not_coding_session() {
+    use horsie_core::{QuestionOption, QuestionRequest};
+
+    let dir = TempDir::new("horsie-comms-question-answer-mirror");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let infra = store.create_space("Infra").expect("create infra");
+    let infra_bot = store
+        .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+        .expect("ensure infra bot");
+    let coding_sess = store
+        .create_session_in_space(&infra.id, Some("Code task".into()), "demo", "demo-1")
+        .expect("create coding session");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Maintainer bot asks a question -> answer mirrors into Comms
+    let bot_q_id = horsie_core::new_id();
+    let bot_req = QuestionRequest {
+        id: bot_q_id.clone(),
+        session_id: infra_bot.session_id.clone(),
+        tool_call_id: "tc-bot".to_string(),
+        prompt: "Which region should we deploy to?".to_string(),
+        options: vec![
+            QuestionOption {
+                id: "us-west".to_string(),
+                label: "US West".to_string(),
+                description: None,
+            },
+            QuestionOption {
+                id: "eu-central".to_string(),
+                label: "EU Central".to_string(),
+                description: None,
+            },
+        ],
+        allow_multiple: false,
+        allow_freeform: true,
+    };
+    let (ask_tx, _ask_rx) = broadcast::channel(8);
+    let broker = state.agent.question_broker.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let bot_req_task = bot_req.clone();
+    let ask_handle = tokio::spawn(async move {
+        broker.ask(bot_req_task, &ask_tx, cancel).await
+    });
+
+    // Wait until question is registered in broker
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.agent.question_broker.get_pending(&bot_q_id).is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "question not registered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let answer_resp = http
+        .post(format!("{base_url}/api/v1/questions/{bot_q_id}/answer"))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({
+            "selectedOptions": ["us-west"],
+            "freeformText": "Keep latency low",
+            "declined": false
+        }))
+        .send()
+        .await
+        .expect("submit bot question answer");
+    assert_eq!(answer_resp.status().as_u16(), 200);
+    let _ = ask_handle.await.expect("ask join").expect("ask ok");
+
+    let sse = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.sender_type == "user"
+                && e.item.recipient_alias == "@Infra"
+                && e.item.body.contains("US West"))
+    })
+    .await;
+    match sse {
+        ServerEvent::CommsFeedItemCreated(e) => {
+            assert_eq!(
+                e.item.body,
+                "> Which region should we deploy to?\n\nUS West\n\nKeep latency low"
+            );
+        }
+        _ => panic!("expected CommsFeedItemCreated"),
+    }
+
+    // 2. Coding session asks a question -> answer must NOT mirror into Comms
+    let code_q_id = horsie_core::new_id();
+    let code_req = QuestionRequest {
+        id: code_q_id.clone(),
+        session_id: coding_sess.id.clone(),
+        tool_call_id: "tc-code".to_string(),
+        prompt: "Rename local variable?".to_string(),
+        options: vec![QuestionOption {
+            id: "yes".to_string(),
+            label: "Yes".to_string(),
+            description: None,
+        }],
+        allow_multiple: false,
+        allow_freeform: false,
+    };
+    let (ask_tx, _ask_rx) = broadcast::channel(8);
+    let broker = state.agent.question_broker.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let code_ask_handle = tokio::spawn(async move {
+        broker.ask(code_req, &ask_tx, cancel).await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.agent.question_broker.get_pending(&code_q_id).is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "code question not registered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let code_answer_resp = http
+        .post(format!("{base_url}/api/v1/questions/{code_q_id}/answer"))
+        .bearer_auth("test-token")
+        .json(&serde_json::json!({
+            "selectedOptions": ["yes"],
+            "freeformText": null,
+            "declined": false
+        }))
+        .send()
+        .await
+        .expect("submit coding question answer");
+    assert_eq!(code_answer_resp.status().as_u16(), 200);
+    let _ = code_ask_handle.await.expect("code ask join").expect("code ask ok");
+
+    let feed: CommsFeedResponse = http
+        .get(format!("{base_url}/api/v1/comms/feed?limit=50"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get feed")
+        .json()
+        .await
+        .expect("parse feed");
+    assert!(
+        feed.items
+            .iter()
+            .all(|i| !i.body.contains("Rename local variable?")),
+        "coding-session ask_user answer must NOT appear in Comms"
+    );
+
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn maintainer_reply_mirrors_for_user_inbox_resolved_wakeup_only() {
+    let dir = TempDir::new("horsie-comms-wakeup-reply-mirror");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let infra = store.create_space("Infra").expect("create infra");
+    let infra_bot = store
+        .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
+        .expect("ensure infra bot");
+    let demo_target = horsie_core::AgentTarget::native("demo", "demo-default");
+    store
+        .set_session_target(&infra_bot.session_id, &demo_target)
+        .expect("set demo target");
+    state
+        .settings
+        .update(|s| {
+            s.default_target = Some(demo_target.clone());
+        })
+        .expect("set default target");
+
+    // 1. user_inbox_resolved wake-up -> maintainer's reply MUST mirror to Comms
+    store
+        .enqueue_bot_inbox_message(
+            &infra_bot.id,
+            "user",
+            "user_inbox_resolved",
+            horsie_core::InboxSeverity::Urgent,
+            "User inbox item done: Deploy v2",
+            "The user marked Deploy v2 as done.",
+            "{}",
+        )
+        .expect("enqueue user_inbox_resolved");
+    state.process_bot_inbox_wakeups(chrono::Utc::now());
+
+    let sse = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.source_kind == "maintainer_to_user"
+                && e.item.sender_space_id.as_deref() == Some(infra.id.as_str()))
+    })
+    .await;
+    let first_reply_id = match sse {
+        ServerEvent::CommsFeedItemCreated(e) => e.item.id,
+        _ => panic!("expected maintainer_to_user CommsFeedItemCreated"),
+    };
+
+    // Wait for the session loop to become idle before next wake-up
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while state.is_session_running(&infra_bot.session_id) {
+        assert!(tokio::time::Instant::now() < deadline, "bot stayed running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. session_finished wake-up -> maintainer's reply MUST NOT mirror to Comms
+    store
+        .enqueue_bot_inbox_message(
+            &infra_bot.id,
+            "session",
+            "session_finished",
+            horsie_core::InboxSeverity::Urgent,
+            "Session finished",
+            "Automated coding session finished.",
+            "{}",
+        )
+        .expect("enqueue session_finished");
+    state.process_bot_inbox_wakeups(chrono::Utc::now());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !state.is_session_running(&infra_bot.session_id)
+            && store
+                .in_flight_bot_inbox_prompts(&infra_bot.id)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "second wakeup stayed running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let feed: CommsFeedResponse = Client::new()
+        .get(format!("http://{}/api/v1/comms/feed?limit=50", handle.local_addr))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get feed")
+        .json()
+        .await
+        .expect("parse feed");
+    let bot_replies: Vec<_> = feed
+        .items
+        .iter()
+        .filter(|i| i.source_kind == "maintainer_to_user")
+        .collect();
+    assert_eq!(bot_replies.len(), 1, "only user_inbox_resolved reply should mirror");
+    assert_eq!(bot_replies[0].id, first_reply_id);
+
+    let _ = handle.shutdown().await;
+}
