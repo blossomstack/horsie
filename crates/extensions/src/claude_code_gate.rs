@@ -35,7 +35,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use horsie_core::policy::{
-    extract_read_only_bash_path_args, is_plugin_hooks_target, is_read_only_bash_command,
+    extract_read_only_bash_path_args, is_bot_readonly_bin_protected_path, is_plugin_hooks_target,
+    is_read_only_bash_command, is_read_only_bash_command_for_bot,
     is_within_own_custom_plugins_safe_subdir, resolve_path,
 };
 use horsie_core::{
@@ -448,6 +449,12 @@ fn evaluate_maintainer_tool_call(
                     bot.bot_dir.display(),
                 ));
             }
+            if is_bot_readonly_bin_protected_path(&resolved, &bot.bot_dir) {
+                return GateDecision::Block(format!(
+                    "Space Maintainer Bot cannot modify its own `bin/` directory or `readonly-bin.json` manifest ('{}').",
+                    resolved.display(),
+                ));
+            }
             let bot_plugins_dir = store.bot_plugins_dir(&bot.id);
             let bot_custom_plugins_dir = store.bot_custom_plugins_dir(&bot.id);
             if is_within_dir(&resolved, &bot_plugins_dir)
@@ -496,9 +503,9 @@ fn evaluate_maintainer_tool_call(
                     "Missing required argument 'command' for Bash; blocking tool call.".to_string(),
                 );
             };
-            if !is_read_only_bash_command(raw_cmd, effective_cwd) {
+            if !is_read_only_bash_command_for_bot(raw_cmd, effective_cwd, &bot.bot_dir) {
                 return GateDecision::Block(
-                    "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                    "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff, read-only pipelines, or explicitly allowlisted scripts in its own bin/). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
                         .to_string(),
                 );
             }
@@ -605,9 +612,15 @@ fn check_protected_ti_data_path(
         return None;
     }
 
-    // Non-maintainer bot (e.g., legacy extra bot): may write its own bot_dir (except hooks and
-    // non-custom plugins), and nothing else inside data_dir.
+    // Non-maintainer bot (e.g., legacy extra bot): may write its own bot_dir (except hooks,
+    // bin/, readonly-bin.json, and non-custom plugins), and nothing else inside data_dir.
     if let Ok(Some(bot)) = store.get_bot_by_session_id(session_id) {
+        if is_bot_readonly_bin_protected_path(resolved, &bot.bot_dir) {
+            return Some(format!(
+                "Modifying bot bin/ or readonly-bin.json manifest requires explicit user approval: {}",
+                resolved.display()
+            ));
+        }
         let bot_custom = store.bot_custom_plugins_dir(&bot.id);
         if is_plugin_hooks_target(resolved, Some(&bot_custom), store.data_dir()) {
             return Some(format!(
@@ -1522,6 +1535,128 @@ mod tests {
                 assert!(
                     candidates.iter().any(|c| c == &expected),
                     "expected '{expected}' in extracted candidates for '{cmd}', got {candidates:?}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn maintainer_gate_allows_readonly_pipelines_and_own_manifest_bin_and_blocks_escalation() {
+        let dir = make_temp_dir("ti-cc-gate-ro-pipelines-bin");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.create_space("Alpha").expect("create space A");
+        let space_b = store.create_space("Beta").expect("create space B");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("bot A");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("bot B");
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_b = store.workspace_dir(&space_b.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let bot_a_bin = bot_a.bot_dir.join("bin");
+        let bot_b_bin = bot_b.bot_dir.join("bin");
+        std::fs::create_dir_all(&bot_a_bin).unwrap();
+        std::fs::create_dir_all(&bot_b_bin).unwrap();
+
+        let ghs_a = bot_a_bin.join("ghs");
+        let cycle_a = bot_a_bin.join("cycle-check.sh");
+        let evil_a = bot_a_bin.join("evil.sh");
+        let ghs_b = bot_b_bin.join("ghs");
+        for p in [&ghs_a, &cycle_a, &evil_a, &ghs_b] {
+            write_file_with_mode(p, b"#!/bin/sh\necho ok\n", 0o755).unwrap();
+        }
+        horsie_core::policy::write_bot_readonly_bin_manifest(
+            &bot_a.bot_dir,
+            &["ghs".to_string(), "cycle-check.sh".to_string()],
+        )
+        .unwrap();
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            bot_a.session_id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&bot_a.session_id, &ws_a, PermissionMode::FullAuto, true);
+
+        // 1. Read-only pipelines & allowlisted own bin/ scripts are ALLOWED.
+        for cmd in [
+            "ls | wc -l".to_string(),
+            "cat README.md | sort | uniq".to_string(),
+            format!("git -C {} log --oneline | head -3", ws_a.display()),
+            format!("{} pr list -R org/repo", ghs_a.display()),
+            format!("{} | head -20", cycle_a.display()),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_ok(), "expected allowed command '{cmd}', got {res:?}");
+        }
+
+        // 2. Cross-space pipelines, unsafe pipes, unlisted/other-bot bin/ scripts, and
+        //    cross-space args to allowlisted bin/ scripts are BLOCKED.
+        for cmd in [
+            format!("cat {}/secret.txt | head -1", ws_b.display()),
+            format!("cat ../{}/secret.txt | head -1", space_b.id),
+            format!("ls | grep foo {}/secret.txt", ws_b.display()),
+            "ls | tee /tmp/pwn".to_string(),
+            "ls | sort -o /tmp/pwn".to_string(),
+            format!("{} --help", evil_a.display()),
+            format!("{} pr list", ghs_b.display()),
+            format!("{} {}/secret.txt", ghs_a.display(), ws_b.display()),
+            format!("{} $SECRET", ghs_a.display()),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(res.is_err(), "expected blocked command '{cmd}'");
+        }
+
+        // 3. Maintainer CANNOT write/edit inside its own bin/ or readonly-bin.json manifest.
+        for tool in ["Write", "Edit"] {
+            for target in [
+                ghs_a.clone(),
+                bot_a_bin.join("new.sh"),
+                horsie_core::policy::bot_readonly_bin_manifest_path(&bot_a.bot_dir),
+            ] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": tool,
+                            "tool_input": { "file_path": target.to_string_lossy() },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "expected {tool} on '{}' to be blocked for maintainer",
+                    target.display()
                 );
             }
         }
