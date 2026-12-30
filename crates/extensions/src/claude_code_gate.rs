@@ -3815,7 +3815,8 @@ fn update_compound_nesting(
 }
 
 /// Returns `true` if `stage` may define or shadow shell commands/builtins (e.g., `function`,
-/// `alias`, `shopt`, `source`, `.`, `eval`, `enable`, or a dynamically expanded command word).
+/// `alias`, `shopt`, `setopt`, `source`, `.`, `eval`, `enable`, `builtin`, `command`, `trap`,
+/// `exec`, `fc`, `autoload`, or a dynamically expanded command word).
 fn stage_taints_command_namespace(stage: &ParsedStage) -> bool {
     let mut idx = 0;
     while idx < stage.words.len() {
@@ -3853,7 +3854,20 @@ fn stage_taints_command_namespace(stage: &ParsedStage) -> bool {
     }
     matches!(
         prog_word.text.as_str(),
-        "function" | "alias" | "shopt" | "source" | "." | "eval" | "enable"
+        "function"
+            | "alias"
+            | "shopt"
+            | "setopt"
+            | "source"
+            | "."
+            | "eval"
+            | "enable"
+            | "builtin"
+            | "command"
+            | "trap"
+            | "exec"
+            | "fc"
+            | "autoload"
     )
 }
 
@@ -6705,6 +6719,31 @@ mod tests {
             ),
             format!(
                 ". helper.sh; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            // Builtin/command wrapper and trap namespace-taint bypasses
+            format!(
+                "builtin eval 'echo() {{ rm \"$1\"; }}'; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "command eval 'printf() {{ rm \"$1\"; }}'; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "builtin alias echo=rm; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "builtin source helper.sh; printf {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "command . helper.sh; echo {} > examples/out.txt",
+                settings_path.display()
+            ),
+            format!(
+                "trap 'echo() {{ rm \"$1\"; }}' DEBUG; true; echo {} > examples/out.txt",
                 settings_path.display()
             ),
         ];
