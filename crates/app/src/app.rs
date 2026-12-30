@@ -103,7 +103,7 @@ use horsie_api::spaces::{
     CreateSpaceRequest, UpdateSpacePermissionsRequest, UpdateSpaceRequest,
 };
 use horsie_client::{ConnectionState, TiClient};
-use horsie_server::ServerHandle;
+use horsie_server::EmbeddedServerHandle;
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     FocusHandle, ImageFormat, KeyBinding, ListAlignment, ListOffset, ListState, Menu,
@@ -1765,11 +1765,12 @@ pub struct TiApp {
     max_subagents_per_session_input: Entity<InputState>,
     settings_feedback: Option<String>,
 
-    // Server Connection (Local Auto-Managed or Remote ti-server over HTTP/SSE)
+    // Server Connection (Local in-process horsie-server or Remote horsie-server over HTTP/SSE)
     server_config: ServerConnectionConfig,
     pub(crate) server_client: Option<TiClient>,
-    local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
+    local_server_handle: Arc<std::sync::Mutex<Option<Arc<EmbeddedServerHandle>>>>,
     local_server_starter: crate::LocalServerStarter,
+    remote_listener_addr: Option<std::net::SocketAddr>,
     server_connection_state: ConnectionState,
     sse_cancel: Option<CancellationToken>,
     server_remote_url_input: Entity<InputState>,
@@ -1885,7 +1886,7 @@ impl TiApp {
         initial_server_config: ServerConnectionConfig,
         initial_client: Option<TiClient>,
         initial_server_error: Option<String>,
-        local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
+        local_server_handle: Arc<std::sync::Mutex<Option<Arc<EmbeddedServerHandle>>>>,
         local_server_starter: crate::LocalServerStarter,
         mut tray_rx: futures_mpsc::UnboundedReceiver<TrayCommand>,
         mut desktop_notif_rx: futures_mpsc::UnboundedReceiver<DesktopNotificationEvent>,
@@ -2915,12 +2916,21 @@ impl TiApp {
 
         let server_local_addr_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("127.0.0.1:7420 (empty = private random port)");
-            if let Some(addr) = initial_server_config.local_listen_addr() {
-                s.set_value(addr.to_string(), window, cx);
-            }
+                .placeholder(crate::settings::DEFAULT_REMOTE_LISTEN_ADDR);
+            s.set_value(
+                initial_server_config
+                    .remote_listen_addr_or_default()
+                    .to_string(),
+                window,
+                cx,
+            );
             s
         });
+        let remote_listener_addr = local_server_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|handle| runtime.block_on(handle.remote_addr()));
 
         let (initial_sse_cancel, initial_connection_state) =
             if let Some(ref client) = initial_client {
@@ -3701,6 +3711,7 @@ impl TiApp {
             server_client: initial_client,
             local_server_handle,
             local_server_starter,
+            remote_listener_addr,
             server_connection_state: initial_connection_state,
             sse_cancel: initial_sse_cancel,
             server_remote_url_input,
@@ -14935,6 +14946,12 @@ impl TiApp {
     }
 
     fn active_server_url(&self) -> String {
+        if self.server_config.mode == ServerMode::Local {
+            return match self.remote_listener_addr {
+                Some(addr) => format!("In-process · Remote listener on {addr}"),
+                None => "Running in-process · No network port open".to_string(),
+            };
+        }
         if let Some(ref client) = self.server_client {
             return client.base_url().to_string();
         }
@@ -15152,25 +15169,54 @@ impl TiApp {
 
         let next_client: Option<TiClient> = match target_mode {
             ServerMode::Local => {
-                // Reuse existing local embedded server if already running, else start one.
+                // Reuse existing in-process embedded server if already running, else start one.
                 let existing = self
                     .local_server_handle
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|h| (h.base_url(), h.token().map(str::to_string))));
-                if let Some((base_url, tok)) = existing {
-                    TiClient::new(&base_url, tok).ok()
+                    .and_then(|g| g.clone());
+                if let Some(handle) = existing {
+                    self.remote_listener_addr = self.runtime.block_on(handle.remote_addr());
+                    Some(handle.client())
                 } else {
-                    match (self.local_server_starter)(&self.server_config) {
+                    match (self.local_server_starter)(&self.server_config, None) {
                         Ok(handle) => {
-                            let base_url = handle.base_url();
-                            let tok = handle.token().map(str::to_string);
+                            let client = handle.client();
+                            let startup_bind = self
+                                .server_config
+                                .startup_remote_bind_addr(None);
+                            match startup_bind {
+                                Ok(Some(bind_addr)) => {
+                                    match self.runtime.block_on(handle.start_remote_listener(bind_addr)) {
+                                        Ok(bound) => {
+                                            self.remote_listener_addr = Some(bound);
+                                        }
+                                        Err(err) => {
+                                            self.remote_listener_addr = None;
+                                            self.server_test_status = Some((
+                                                format!(
+                                                    "Failed to start remote listener on {bind_addr}: {err}"
+                                                ),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    self.remote_listener_addr = None;
+                                }
+                                Err(err) => {
+                                    self.remote_listener_addr = None;
+                                    self.server_test_status = Some((err.to_string(), true));
+                                }
+                            }
                             if let Ok(mut g) = self.local_server_handle.lock() {
                                 *g = Some(handle);
                             }
-                            TiClient::new(&base_url, tok).ok()
+                            Some(client)
                         }
                         Err(err) => {
+                            self.remote_listener_addr = None;
                             self.server_test_status = Some((
                                 format!("Failed to start local server: {err}"),
                                 true,
@@ -15182,6 +15228,7 @@ impl TiApp {
             }
             ServerMode::Remote => {
                 // Stop local embedded server if running when switching to Remote mode.
+                self.remote_listener_addr = None;
                 if let Some(handle) = self
                     .local_server_handle
                     .lock()
@@ -15190,12 +15237,13 @@ impl TiApp {
                 {
                     let rt = self.runtime.clone();
                     rt.spawn(async move {
-                        let _ = handle.shutdown().await;
+                        let _ = handle.stop_remote_listener().await;
+                        handle.state.graceful_shutdown().await;
                     });
                 }
                 if remote_url.is_empty() {
                     self.server_test_status =
-                        Some(("Enter a remote server URL (e.g. http://100.x.y.z:7420)".into(), true));
+                        Some(("Enter a remote server URL (e.g. http://100.x.y.z:7421)".into(), true));
                     None
                 } else {
                     match TiClient::new(&remote_url, remote_token) {
@@ -15238,51 +15286,214 @@ impl TiApp {
         cx.notify();
     }
 
-    /// Stops the embedded server and starts it again with the current Local settings.
-    fn restart_local_server(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.sse_cancel.take() {
-            cancel.cancel();
-        }
-        let running = self.local_server_handle.lock().ok().and_then(|mut g| g.take());
-        if let Some(handle) = running {
-            // Wait for the old listener to close so a fixed port can be bound again.
-            let _ = self.runtime.block_on(handle.shutdown());
-        }
-        self.server_test_status = None;
-        self.reconnect_server(ServerMode::Local, cx);
-        let bound = self
-            .local_server_handle
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|h| h.local_addr));
-        if let (None, Some(addr)) = (&self.server_test_status, bound) {
-            self.server_test_status = Some((format!("Local server listening on {addr}"), false));
+    /// Persists the current `server_config` into `app-settings.json`.
+    fn persist_server_config(&self) {
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.server = self.server_config.clone();
+        if let Err(err) = persisted.save(&self.data_dir) {
+            tracing::warn!(error = %err, "failed to persist server connection settings");
         }
     }
 
-    fn save_local_server_settings(&mut self, cx: &mut Context<Self>) {
-        let addr = self
+    /// Rebuilds the [`EmbeddedServerHandle`] router around the exact same live
+    /// [`ServerState`] so a bearer token update takes effect immediately without
+    /// restarting the embedded server or dropping active sessions.
+    fn swap_embedded_server_token(
+        &mut self,
+        new_token: String,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Arc<EmbeddedServerHandle>> {
+        let old_handle = self
+            .local_server_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| anyhow::anyhow!("local embedded server is not running"))?;
+        let new_handle = Arc::new(horsie_server::start_embedded_server_with_state(
+            old_handle.state.clone(),
+            &self.data_dir,
+            Some(new_token),
+            false,
+        )?);
+        let prev_remote_addr = self.runtime.block_on(old_handle.remote_addr());
+        let _ = self.runtime.block_on(old_handle.stop_remote_listener());
+
+        if let Some(addr) = prev_remote_addr {
+            match self.runtime.block_on(new_handle.start_remote_listener(addr)) {
+                Ok(bound) => {
+                    self.remote_listener_addr = Some(bound);
+                }
+                Err(err) => {
+                    self.remote_listener_addr = None;
+                    if let Ok(mut g) = self.local_server_handle.lock() {
+                        *g = Some(new_handle);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            self.remote_listener_addr = None;
+        }
+
+        let client = new_handle.client();
+        if let Ok(mut g) = self.local_server_handle.lock() {
+            *g = Some(new_handle.clone());
+        }
+        if let Some(cancel) = self.sse_cancel.take() {
+            cancel.cancel();
+        }
+        self.server_client = Some(client.clone());
+        let (mut sse_rx, sse_cancel) = server_bridge::start_sse_bridge(&self.runtime, client);
+        self.sse_cancel = Some(sse_cancel);
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = sse_rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.handle_client_event(ev, cx);
+                });
+            }
+        })
+        .detach();
+        Ok(new_handle)
+    }
+
+    /// Dynamically starts or stops the optional Phone / Remote HTTP TCP listener
+    /// in-place without restarting Desktop or interrupting in-process sessions.
+    fn toggle_remote_access(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if !enable {
+            let handle = self
+                .local_server_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(handle) = handle {
+                let _ = self.runtime.block_on(handle.stop_remote_listener());
+            }
+            self.remote_listener_addr = None;
+            self.server_config.remote_access_enabled = Some(false);
+            self.persist_server_config();
+            self.server_test_status = Some((
+                "Remote listener stopped · No network port open".to_string(),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+
+        let typed = self
             .server_local_addr_input
             .read(cx)
             .value()
             .trim()
             .to_string();
-        if !addr.is_empty() && addr.parse::<std::net::SocketAddr>().is_err() {
+        let addr_str = if typed.is_empty() {
+            crate::settings::DEFAULT_REMOTE_LISTEN_ADDR.to_string()
+        } else {
+            typed
+        };
+        let bind_addr: std::net::SocketAddr = match addr_str.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                self.server_config.remote_access_enabled = Some(false);
+                self.server_test_status = Some((
+                    format!(
+                        "Invalid listen address '{addr_str}' (expected host:port, e.g. {})",
+                        crate::settings::DEFAULT_REMOTE_LISTEN_ADDR
+                    ),
+                    true,
+                ));
+                cx.notify();
+                return;
+            }
+        };
+
+        let existing = self
+            .local_server_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(mut handle) = existing else {
+            self.server_config.remote_access_enabled = Some(false);
             self.server_test_status = Some((
-                format!("Invalid listen address '{addr}' (expected host:port, e.g. 127.0.0.1:7420)"),
+                "Local embedded server is not running.".to_string(),
                 true,
             ));
             cx.notify();
             return;
+        };
+
+        // Ensure a bearer token exists and matches the router's AuthConfig before binding.
+        let desired_token = self
+            .server_config
+            .local_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| handle.token().map(str::to_string))
+            .unwrap_or_else(crate::settings::generate_local_token);
+
+        if handle.token() != Some(desired_token.as_str()) {
+            match self.swap_embedded_server_token(desired_token.clone(), cx) {
+                Ok(new_handle) => handle = new_handle,
+                Err(err) => {
+                    self.server_config.remote_access_enabled = Some(false);
+                    self.persist_server_config();
+                    self.server_test_status = Some((
+                        format!("Failed to configure bearer token: {err}"),
+                        true,
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
         }
-        self.server_config.local_listen_addr = (!addr.is_empty()).then_some(addr);
-        self.server_config.ensure_local_token();
-        self.restart_local_server(cx);
+
+        match self.runtime.block_on(handle.start_remote_listener(bind_addr)) {
+            Ok(bound_addr) => {
+                self.remote_listener_addr = Some(bound_addr);
+                self.server_config.remote_access_enabled = Some(true);
+                self.server_config.local_listen_addr = Some(addr_str);
+                self.server_config.local_token = Some(desired_token);
+                self.persist_server_config();
+                self.server_test_status =
+                    Some((format!("Listening on {bound_addr}"), false));
+            }
+            Err(err) => {
+                self.remote_listener_addr = None;
+                self.server_config.remote_access_enabled = Some(false);
+                self.persist_server_config();
+                self.server_test_status = Some((
+                    format!("Failed to start remote listener on {bind_addr}: {err}"),
+                    true,
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_remote_listen_addr(&mut self, cx: &mut Context<Self>) {
+        self.toggle_remote_access(true, cx);
     }
 
     fn regenerate_local_token(&mut self, cx: &mut Context<Self>) {
-        self.server_config.local_token = Some(crate::settings::generate_local_token());
-        self.restart_local_server(cx);
+        let new_token = crate::settings::generate_local_token();
+        match self.swap_embedded_server_token(new_token.clone(), cx) {
+            Ok(_) => {
+                self.server_config.local_token = Some(new_token);
+                self.persist_server_config();
+                self.server_test_status = Some((
+                    "Bearer token regenerated (active sessions uninterrupted)".to_string(),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.server_test_status = Some((
+                    format!("Failed to regenerate token: {err}"),
+                    true,
+                ));
+            }
+        }
+        cx.notify();
     }
 
     fn test_server_connection(&mut self, cx: &mut Context<Self>) {
@@ -19995,23 +20206,49 @@ impl TiApp {
 
     fn render_server_connection_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let (conn_label, conn_tone) = match &self.server_connection_state {
-            ConnectionState::Connected => ("Connected".to_string(), StatusBadgeTone::Success),
-            ConnectionState::Reconnecting { attempt, .. } => (
-                if *attempt == 0 {
-                    "Connecting…".to_string()
-                } else {
-                    format!("Reconnecting (#{attempt})…")
+        let is_local_mode = self.server_config.mode == ServerMode::Local;
+        let is_remote_mode = self.server_config.mode == ServerMode::Remote;
+        let remote_access_on = is_local_mode
+            && (self.remote_listener_addr.is_some()
+                || self.server_config.is_remote_access_enabled());
+        let (conn_label, conn_tone) = if is_local_mode {
+            match self.remote_listener_addr {
+                Some(addr) => (format!("Listening on {addr}"), StatusBadgeTone::Success),
+                None => match &self.server_connection_state {
+                    ConnectionState::Connected => (
+                        "Running in-process · No network port open".to_string(),
+                        StatusBadgeTone::Success,
+                    ),
+                    ConnectionState::Reconnecting { attempt, .. } => (
+                        if *attempt == 0 {
+                            "Connecting…".to_string()
+                        } else {
+                            format!("Reconnecting (#{attempt})…")
+                        },
+                        StatusBadgeTone::Warning,
+                    ),
+                    ConnectionState::Disconnected { .. } => {
+                        ("Disconnected".to_string(), StatusBadgeTone::Error)
+                    }
                 },
-                StatusBadgeTone::Warning,
-            ),
-            ConnectionState::Disconnected { .. } => {
-                ("Disconnected".to_string(), StatusBadgeTone::Error)
+            }
+        } else {
+            match &self.server_connection_state {
+                ConnectionState::Connected => ("Connected".to_string(), StatusBadgeTone::Success),
+                ConnectionState::Reconnecting { attempt, .. } => (
+                    if *attempt == 0 {
+                        "Connecting…".to_string()
+                    } else {
+                        format!("Reconnecting (#{attempt})…")
+                    },
+                    StatusBadgeTone::Warning,
+                ),
+                ConnectionState::Disconnected { .. } => {
+                    ("Disconnected".to_string(), StatusBadgeTone::Error)
+                }
             }
         };
         let active_server_url = self.active_server_url();
-        let is_local_mode = self.server_config.mode == ServerMode::Local;
-        let is_remote_mode = self.server_config.mode == ServerMode::Remote;
         let server_test_status = self.server_test_status.clone();
 
         div()
@@ -20021,7 +20258,7 @@ impl TiApp {
             .gap_4()
             .child(settings_section_card(
                 "Connection Mode",
-                Some(format!("Active endpoint: {active_server_url}").into()),
+                Some(active_server_url.into()),
                 Some(settings_status_badge(conn_label, conn_tone, &theme)),
                 div()
                     .w_full()
@@ -20039,7 +20276,11 @@ impl TiApp {
                                     .small()
                                     .when(is_local_mode, |b| b.primary())
                                     .when(!is_local_mode, |b| b.outline())
-                                    .label("Local (Auto-Managed)")
+                                    .label(if remote_access_on {
+                                        "Local + Phone / Remote"
+                                    } else {
+                                        "Local (Desktop Only)"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.server_test_status = None;
                                         this.reconnect_server(ServerMode::Local, cx);
@@ -20061,6 +20302,7 @@ impl TiApp {
                                 Button::new("server-test-reconnect")
                                     .small()
                                     .outline()
+                                    .icon(IconName::Redo2)
                                     .label("Test Connection / Reconnect")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.test_server_connection(cx);
@@ -20110,12 +20352,23 @@ impl TiApp {
                     .when_some(server_test_status, |el, (msg, is_err)| {
                         el.child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
                                 .text_xs()
                                 .text_color(if is_err {
                                     rgb(0xef4444)
                                 } else {
                                     rgb(0x22c55e)
                                 })
+                                .child(
+                                    Icon::new(if is_err {
+                                        IconName::CircleX
+                                    } else {
+                                        IconName::CircleCheck
+                                    })
+                                    .xsmall(),
+                                )
                                 .child(msg),
                         )
                     })
@@ -20124,33 +20377,40 @@ impl TiApp {
             ))
     }
 
-    /// Listen address and token that let other devices (e.g. the phone via a tunnel) reach the
-    /// embedded server.
+    /// Mode 1 (Desktop Only zero-TCP) and Mode 2 (Local + Phone / Remote HTTP listener).
     fn render_local_server_access(
         &self,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let listening_addr = self.remote_listener_addr;
+        let remote_enabled =
+            listening_addr.is_some() || self.server_config.is_remote_access_enabled();
         let typed_addr = self
             .server_local_addr_input
             .read(cx)
             .value()
             .trim()
             .to_string();
-        let exposed = typed_addr
+        let effective_addr = if typed_addr.is_empty() {
+            crate::settings::DEFAULT_REMOTE_LISTEN_ADDR.to_string()
+        } else {
+            typed_addr.clone()
+        };
+        let exposed = effective_addr
             .parse::<std::net::SocketAddr>()
             .is_ok_and(|a| !a.ip().is_loopback());
-        let addr_note = if typed_addr.is_empty() {
-            "Empty: only this app connects, on a random loopback port with a new token each launch."
-        } else if exposed {
-            "Not a loopback address: other devices on this network can reach this server. Every request needs the token below, and anyone holding it has full access."
+        let addr_note = if exposed {
+            "Non-loopback bind: devices on your network (e.g. iOS app) can reach this server with the bearer token below."
         } else {
-            "Loopback only: reachable from this Mac (e.g. through a tunnel) with the token below."
+            "Loopback only: reachable from this Mac (e.g. through a tunnel) with the bearer token below."
         };
-        let token = self
-            .server_config
-            .local_listen_addr()
-            .and(self.server_config.local_token.clone());
+        let token = self.server_config.local_token.clone().or_else(|| {
+            self.local_server_handle
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|h| h.token().map(str::to_string)))
+        });
         let label = |text: &'static str| {
             div()
                 .text_xs()
@@ -20163,93 +20423,145 @@ impl TiApp {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(label("Listen Address"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.server_local_addr_input).small()),
-                            )
-                            .child(
-                                Button::new("server-local-save")
-                                    .small()
-                                    .outline()
-                                    .label("Save & Restart")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_local_server_settings(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if exposed {
-                                gpui::Hsla::from(rgb(0xd29922))
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(addr_note),
-                    ),
-            )
-            .when_some(token, |el, token| {
+            .child(settings_row(
+                "Allow Phone / Remote Access",
+                Some(if remote_enabled {
+                    match listening_addr {
+                        Some(addr) => format!(
+                            "Listening on {addr}. Desktop continues talking to the embedded server in-process."
+                        )
+                        .into(),
+                        None => "Remote listener is enabled but not currently bound.".into(),
+                    }
+                } else {
+                    "Desktop talks directly to the embedded server in-process with zero open TCP ports. Turn on to expose an authenticated HTTP listener for iOS pairing."
+                        .into()
+                }),
+                {
+                    let btn = Button::new("toggle-remote-access-btn")
+                        .small()
+                        .label(if remote_enabled { "On" } else { "Off" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_remote_access(!remote_enabled, cx);
+                        }));
+                    if remote_enabled {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    }
+                }
+                .into_any_element(),
+                theme,
+            ))
+            .when(!remote_enabled, |el| {
                 el.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(label("Access Token"))
-                        .child(
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(IconName::Info).xsmall())
+                        .child("Running in-process · No network port open"),
+                )
+            })
+            .when(remote_enabled, |el| {
+                el.child(settings_divider(theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(label("Listen Address"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.server_local_addr_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("server-local-apply")
+                                            .small()
+                                            .outline()
+                                            .icon(IconName::Check)
+                                            .label("Apply")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_remote_listen_addr(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if exposed {
+                                        gpui::Hsla::from(rgb(0xd29922))
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(addr_note),
+                            ),
+                    )
+                    .when_some(token, |el, token| {
+                        el.child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(label("Bearer Token (iOS Pairing)"))
                                 .child(
                                     div()
-                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("•".repeat(24)),
+                                        )
+                                        .child(
+                                            Button::new("server-local-token-copy")
+                                                .small()
+                                                .outline()
+                                                .icon(IconName::Copy)
+                                                .label("Copy")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(token.clone()),
+                                                    );
+                                                    this.server_test_status = Some((
+                                                        "Bearer token copied".to_string(),
+                                                        false,
+                                                    ));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("server-local-token-regenerate")
+                                                .small()
+                                                .outline()
+                                                .icon(IconName::Redo2)
+                                                .label("Regenerate")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.regenerate_local_token(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("•".repeat(24)),
-                                )
-                                .child(
-                                    Button::new("server-local-token-copy")
-                                        .small()
-                                        .outline()
-                                        .label("Copy")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                token.clone(),
-                                            ));
-                                            this.server_test_status =
-                                                Some(("Token copied".to_string(), false));
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("server-local-token-regenerate")
-                                        .small()
-                                        .outline()
-                                        .label("Regenerate")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.regenerate_local_token(cx);
-                                        })),
+                                        .child(
+                                            "Clients send this as their Bearer token. Regenerating rotates the token live without restarting Desktop.",
+                                        ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Clients send it as their Bearer token. Regenerating restarts the server and disconnects them."),
-                        ),
-                )
+                    })
             })
             .into_any_element()
     }

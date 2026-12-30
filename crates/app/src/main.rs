@@ -35,8 +35,10 @@ use horsie_extensions::{
 use horsie_server::runtime::{ServerState, register_engine_extensions};
 use horsie_server::settings::SettingsService;
 use horsie_server::ti_tools::{TiAdminContext, TiStateChange};
-use horsie_server::{ServerHandle, start_server_with_state};
-use settings::{AppSettings, ServerConnectionConfig, ServerMode};
+use horsie_server::{EmbeddedServerHandle, start_embedded_server_with_state};
+use settings::{
+    AppSettings, ServerConnectionConfig, ServerMode, generate_local_token, resolve_bind_override,
+};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -221,6 +223,7 @@ fn main() {
     let desktop_notifications_enabled = Arc::new(AtomicBool::new(initial_desktop_notifications));
     let (desktop_notif_tx, desktop_notif_rx) =
         futures::channel::mpsc::unbounded::<notifications::DesktopNotificationEvent>();
+    let bind_override = resolve_bind_override();
     let mut initial_server_config = app_settings.server.clone();
     if initial_server_config.ensure_local_token() {
         let mut persisted = app_settings.clone();
@@ -242,11 +245,10 @@ fn main() {
     let local_engine: Arc<OnceLock<LocalEngine>> = Arc::new(OnceLock::new());
     let extension_names: Arc<OnceLock<Vec<String>>> = Arc::new(OnceLock::new());
 
-    // Closure owned by main.rs to start the embedded ti-server on demand
+    // Closure owned by main.rs to start the embedded in-process horsie-server on demand
     // (on boot in Local Mode, or if the user switches back from Remote Mode to Local Mode).
     // TiApp itself holds ZERO SessionStore / MetricsStore / McpManager / Agent handles!
     let local_server_starter: LocalServerStarter = {
-        let rt = runtime.clone();
         let data_dir = data_dir.clone();
         let store = store.clone();
         let metrics = metrics.clone();
@@ -257,33 +259,32 @@ fn main() {
         let server_settings = server_settings.clone();
         let desktop_notifications_enabled = desktop_notifications_enabled.clone();
         let desktop_notif_tx = desktop_notif_tx.clone();
-        Arc::new(move |server_config: &ServerConnectionConfig| {
-            let srv_cfg = server_config.embedded_server_config(&data_dir)?;
-            let engine = local_engine.get_or_init(|| {
-                build_local_engine(
-                    store.clone(),
-                    metrics.clone(),
-                    providers.clone(),
-                    server_settings.clone(),
-                    state_changes_tx.clone(),
-                )
-            });
-            let _ = extension_names.set(engine.extensions.extension_names());
-            let server_settings = server_settings.clone();
-            let data_dir = data_dir.clone();
-            let store = store.clone();
-            let metrics = metrics.clone();
-            let mcp_manager = engine.mcp_manager.clone();
-            let providers = providers.clone();
-            let extensions = engine.extensions.clone();
-            let agent = engine.agent.clone();
-            let admin_ctx = engine.admin_ctx.clone();
-            let state_rx = state_changes_tx.subscribe();
-            let hook_enabled = desktop_notifications_enabled.clone();
-            let hook_tx = desktop_notif_tx.clone();
-            rt.block_on(async move {
+        Arc::new(
+            move |server_config: &ServerConnectionConfig, explicit_token: Option<String>| {
+                let engine = local_engine.get_or_init(|| {
+                    build_local_engine(
+                        store.clone(),
+                        metrics.clone(),
+                        providers.clone(),
+                        server_settings.clone(),
+                        state_changes_tx.clone(),
+                    )
+                });
+                let _ = extension_names.set(engine.extensions.extension_names());
+                let server_settings = server_settings.clone();
+                let data_dir = data_dir.clone();
+                let store = store.clone();
+                let metrics = metrics.clone();
+                let mcp_manager = engine.mcp_manager.clone();
+                let providers = providers.clone();
+                let extensions = engine.extensions.clone();
+                let agent = engine.agent.clone();
+                let admin_ctx = engine.admin_ctx.clone();
+                let state_rx = state_changes_tx.subscribe();
+                let hook_enabled = desktop_notifications_enabled.clone();
+                let hook_tx = desktop_notif_tx.clone();
                 let server_state = ServerState::from_shared_components(
-                    data_dir,
+                    data_dir.clone(),
                     store,
                     metrics,
                     mcp_manager,
@@ -293,7 +294,8 @@ fn main() {
                     server_settings,
                     true,
                 );
-                server_state.set_server_mode(horsie_server::server_control::ServerRunMode::DesktopLocal);
+                server_state
+                    .set_server_mode(horsie_server::server_control::ServerRunMode::DesktopLocal);
                 server_state.bind_admin_context(&admin_ctx);
                 server_state.spawn_ti_state_bridge(state_rx, false);
                 server_state.notifications.set_local_hook(
@@ -308,30 +310,81 @@ fn main() {
                             .map_err(|_| "desktop notification receiver closed".to_string())
                     }),
                 );
-                start_server_with_state(srv_cfg, server_state).await
-            })
-        })
+                let token = explicit_token.or_else(|| {
+                    server_config
+                        .local_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string)
+                });
+                start_embedded_server_with_state(server_state, &data_dir, token, false)
+                    .map(Arc::new)
+            },
+        )
     };
 
-    // Start local in-process loopback ti-server in Local mode (default),
-    // or connect directly to remote_url in Remote mode.
-    let local_server_handle: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
+    // Start zero-TCP in-process embedded server in Local mode (default),
+    // and optionally bind its TCP listener if upgraded with a fixed bind address,
+    // remote access is enabled, or `--bind` / `HORSIE_BIND` / `TI_BIND` was passed.
+    let local_server_handle: Arc<Mutex<Option<Arc<EmbeddedServerHandle>>>> =
+        Arc::new(Mutex::new(None));
     let mut initial_server_error: Option<String> = None;
     let initial_client: Option<TiClient> = match initial_server_config.mode {
-        ServerMode::Local => match (local_server_starter)(&initial_server_config) {
-            Ok(handle) => {
-                let base_url = handle.base_url();
-                let tok = handle.token().map(str::to_string);
-                tracing::info!(url = %base_url, "started local embedded ti-server");
-                *local_server_handle.lock().expect("local_server lock") = Some(handle);
-                TiClient::new(&base_url, tok).ok()
+        ServerMode::Local => {
+            let startup_bind =
+                initial_server_config.startup_remote_bind_addr(bind_override.as_deref());
+            let override_token = match &startup_bind {
+                Ok(Some(addr))
+                    if !addr.ip().is_loopback() && initial_server_config.local_token.is_none() =>
+                {
+                    Some(generate_local_token())
+                }
+                _ => None,
+            };
+            match (local_server_starter)(&initial_server_config, override_token) {
+                Ok(handle) => {
+                    let client = handle.client();
+                    tracing::info!(
+                        "started embedded horsie-server in-process (zero TCP for desktop)"
+                    );
+                    match startup_bind {
+                        Ok(Some(bind_addr)) => {
+                            if let Err(err) =
+                                runtime.block_on(handle.start_remote_listener(bind_addr))
+                            {
+                                tracing::error!(
+                                    addr = %bind_addr,
+                                    error = %err,
+                                    "failed to start remote TCP listener"
+                                );
+                                initial_server_error = Some(format!(
+                                    "Failed to start remote listener on {bind_addr}: {err}"
+                                ));
+                            } else {
+                                tracing::info!(addr = %bind_addr, "started remote TCP listener");
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::info!(
+                                "remote TCP listener disabled (Desktop-only zero-TCP mode)"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "invalid remote bind address configuration");
+                            initial_server_error = Some(err.to_string());
+                        }
+                    }
+                    *local_server_handle.lock().expect("local_server lock") = Some(handle);
+                    Some(client)
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to start local embedded horsie-server");
+                    initial_server_error = Some(format!("Failed to start local server: {err}"));
+                    None
+                }
             }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to start local embedded ti-server");
-                initial_server_error = Some(format!("Failed to start local server: {err}"));
-                None
-            }
-        },
+        }
         ServerMode::Remote => {
             let url = initial_server_config.remote_url.trim();
             if url.is_empty() {
@@ -374,7 +427,8 @@ fn main() {
                     let _ = rt
                         .spawn(async move {
                             if let Some(h) = handle {
-                                let _ = h.shutdown().await;
+                                let _ = h.stop_remote_listener().await;
+                                h.state.graceful_shutdown().await;
                             }
                             if let Some(mcp) = mcp {
                                 mcp.stop_all().await;
@@ -509,16 +563,22 @@ fn main() {
         cx.activate(true);
     });
     if let Some(handle) = local_server_exit.lock().ok().and_then(|mut g| g.take()) {
-        let _ = runtime_exit.block_on(handle.shutdown());
+        runtime_exit.block_on(async move {
+            let _ = handle.stop_remote_listener().await;
+            handle.state.graceful_shutdown().await;
+        });
     }
     if let Some(engine) = engine_exit.get() {
         runtime_exit.block_on(engine.mcp_manager.stop_all());
     }
 }
 
-/// Starts Local mode's embedded server with the given connection settings.
-pub type LocalServerStarter =
-    Arc<dyn Fn(&ServerConnectionConfig) -> anyhow::Result<ServerHandle> + Send + Sync>;
+/// Starts Local mode's embedded in-process server with an optional explicit bearer token override.
+pub type LocalServerStarter = Arc<
+    dyn Fn(&ServerConnectionConfig, Option<String>) -> anyhow::Result<Arc<EmbeddedServerHandle>>
+        + Send
+        + Sync,
+>;
 
 /// The in-process engine behind Local mode's embedded server.
 struct LocalEngine {
