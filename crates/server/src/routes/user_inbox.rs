@@ -1,4 +1,3 @@
-use crate::convert::to_api_user_inbox_item;
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
@@ -62,7 +61,7 @@ pub async fn list_user_inbox(
         .store
         .list_user_inbox_items(status_filter, space_filter, urgency_filter, query.limit)?
         .iter()
-        .map(to_api_user_inbox_item)
+        .map(|item| state.to_api_user_inbox_item(item))
         .collect();
     let open_count = state.store.count_open_user_inbox_items(space_filter)?;
 
@@ -203,7 +202,7 @@ pub async fn resolve_user_inbox_item(
         }
     }
 
-    Ok(Json(to_api_user_inbox_item(&item)))
+    Ok(Json(state.to_api_user_inbox_item(&item)))
 }
 
 pub async fn reopen_user_inbox_item(
@@ -212,5 +211,5 @@ pub async fn reopen_user_inbox_item(
 ) -> ApiResult<Json<UserInboxItem>> {
     let item = state.store.reopen_user_inbox_item(&item_id, None)?;
     state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
-    Ok(Json(to_api_user_inbox_item(&item)))
+    Ok(Json(state.to_api_user_inbox_item(&item)))
 }

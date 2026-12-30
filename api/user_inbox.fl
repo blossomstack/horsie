@@ -1,5 +1,8 @@
 package horsie.user_inbox;
 
+use horsie.sessions.ApprovalRequest;
+use horsie.sessions.QuestionRequest;
+
 enum UserInboxKind {
     Decision,
     Approval,
@@ -50,6 +53,15 @@ struct UserInboxItem {
     /// Cache-busted avatar URL of the source bot (or space maintainer) when a custom avatar is set.
     #[skip_if_none]
     avatar_url: Option<String>,
+    /// Live pending approval payload hydrated from `ApprovalBroker` when status is `open`.
+    #[skip_if_none]
+    pending_approval: Option<ApprovalRequest>,
+    /// Live pending `ask_user` question payload hydrated from `QuestionBroker` when status is `open`.
+    #[skip_if_none]
+    pending_question: Option<QuestionRequest>,
+    /// RFC 3339 expiration timestamp for time-bounded items (e.g. approval countdowns).
+    #[skip_if_none]
+    expires_at: Option<String>,
 }
 
 struct UserInboxListResponse {

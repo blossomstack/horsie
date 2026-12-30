@@ -498,15 +498,28 @@ impl NotificationDispatcher {
     }
 
     /// Dispatches a `session_waiting_for_input` notification asynchronously if rules match.
+    /// Fires for all non-archived top-level sessions (root bot, space maintainers, and coding
+    /// sessions) because approvals and `ask_user` questions always require human attention.
     pub fn dispatch_waiting_for_input(
         self: &Arc<Self>,
         session: &SessionMeta,
         kind: &WaitingForInputKind,
     ) {
-        if self.should_skip_session(session) {
+        if session.archived_at.is_some() || session.parent_session_id.is_some() {
             return;
         }
+        self.dispatch_waiting_for_input_target(&session.space_id, &session.id, &session.title, kind);
+    }
 
+    /// Dispatches a `session_waiting_for_input` notification for an explicit `(space_id, session_id, title)`
+    /// target (used e.g. for the built-in root bot session when no `sessions` row exists yet).
+    pub fn dispatch_waiting_for_input_target(
+        self: &Arc<Self>,
+        space_id: &str,
+        session_id: &str,
+        session_title: &str,
+        kind: &WaitingForInputKind,
+    ) {
         let (request_id, title, body) = match kind {
             WaitingForInputKind::Approval {
                 request_id,
@@ -522,13 +535,13 @@ impl NotificationDispatcher {
                 };
                 (
                     request_id.clone(),
-                    format!("Approval needed: {}", session.title),
+                    format!("Approval needed: {session_title}"),
                     body,
                 )
             }
             WaitingForInputKind::Question { request_id, prompt } => (
                 request_id.clone(),
-                format!("Question waiting: {}", session.title),
+                format!("Question waiting: {session_title}"),
                 prompt.clone(),
             ),
         };
@@ -536,9 +549,9 @@ impl NotificationDispatcher {
         let event = NotificationEvent {
             kind: NotificationEventKind::SessionWaitingForInput,
             severity: InboxSeverity::Urgent,
-            space_id: Some(session.space_id.clone()),
-            space_name: self.space_name(&session.space_id),
-            session_id: Some(session.id.clone()),
+            space_id: Some(space_id.to_string()),
+            space_name: self.space_name(space_id),
+            session_id: Some(session_id.to_string()),
             request_id: Some(request_id),
             title,
             body,

@@ -341,8 +341,6 @@ pub struct ServerState {
     server_control_executor: std::sync::RwLock<Arc<dyn ServerControlExecutor>>,
     /// Injectable light-model auto-router for untagged Comms messages.
     comms_auto_router: std::sync::RwLock<Arc<dyn crate::comms_router::CommsAutoRouter>>,
-    /// Approval request IDs already mirrored into Comms so duplicates emit at most once.
-    mirrored_approval_ids: Arc<Mutex<HashSet<String>>>,
     pub shutdown: CancellationToken,
 }
 
@@ -652,7 +650,6 @@ impl ServerState {
                     settings.clone(),
                 ),
             )),
-            mirrored_approval_ids: Arc::new(Mutex::new(HashSet::new())),
             shutdown,
         });
 
@@ -678,14 +675,14 @@ impl ServerState {
             Ok(count) if count > 0 => {
                 tracing::info!(
                     count,
-                    "dismissed stale open approval user inbox items on startup"
+                    "dismissed stale open approval/question user inbox items on startup"
                 );
             }
             Ok(_) => {}
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to dismiss stale open approval user inbox items on startup"
+                    "failed to dismiss stale open approval/question user inbox items on startup"
                 );
             }
         }
@@ -1003,13 +1000,28 @@ impl ServerState {
         )));
     }
 
+    pub fn to_api_user_inbox_item(
+        &self,
+        record: &horsie_extensions::UserInboxItemRecord,
+    ) -> horsie_api::user_inbox::UserInboxItem {
+        crate::convert::to_api_user_inbox_item_hydrated(
+            record,
+            &self.agent.approval_broker,
+            &self.agent.question_broker,
+        )
+    }
+
     pub fn emit_user_inbox_updated(&self, item_id: Option<String>, space_id: Option<String>) {
         let open_count = self
             .store
             .count_open_user_inbox_items(None)
             .unwrap_or(0);
+        let item = item_id
+            .as_deref()
+            .and_then(|id| self.store.get_user_inbox_item(id).ok().flatten())
+            .map(|rec| self.to_api_user_inbox_item(&rec));
         self.emit_state_change(ServerEvent::UserInboxUpdated(
-            horsie_api::events::UserInboxUpdatedEvent::new(item_id, space_id, open_count),
+            horsie_api::events::UserInboxUpdatedEvent::new(item_id, space_id, open_count, item),
         ));
     }
 
@@ -2488,9 +2500,9 @@ impl ServerState {
         enqueue_session_turn_outcome_with_forwarded(&self.store, &sess, &outcome).delivery_target()
     }
 
-    /// Queues an `Urgent` `session_waiting_for_input` event when a space coding session blocks on
-    /// a pending tool approval or `ask_user` question, skipping bot, subagent, archived, and
-    /// root-space sessions. The caller delivers it with [`Self::deliver_bot_inbox_event`].
+    /// Dispatches desktop/iOS notifications for all non-archived sessions (root bot, space
+    /// maintainers, and coding sessions) and queues an `Urgent` `session_waiting_for_input`
+    /// bot inbox event for space coding sessions.
     fn record_session_waiting_for_input(
         &self,
         session_id: &str,
@@ -2499,13 +2511,28 @@ impl ServerState {
         if self.shutdown.is_cancelled() {
             return None;
         }
-        let sess = self.store.get_session(session_id).ok().flatten()?;
-        if sess.archived_at.is_some() {
-            return None;
+        match self.store.get_session(session_id) {
+            Ok(Some(sess)) => {
+                if sess.archived_at.is_some() {
+                    return None;
+                }
+                self.notifications.dispatch_waiting_for_input(&sess, &kind);
+                enqueue_session_waiting_for_input_with_forwarded(&self.store, &sess, &kind)
+                    .delivery_target()
+            }
+            _ if session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+                || session_id == horsie_extensions::LEGACY_TI_SESSION_ID =>
+            {
+                self.notifications.dispatch_waiting_for_input_target(
+                    horsie_core::ROOT_SPACE_ID,
+                    session_id,
+                    horsie_core::ROOT_SPACE_NAME,
+                    &kind,
+                );
+                None
+            }
+            _ => None,
         }
-        self.notifications.dispatch_waiting_for_input(&sess, &kind);
-        enqueue_session_waiting_for_input_with_forwarded(&self.store, &sess, &kind)
-            .delivery_target()
     }
 
     /// Forwards an `ask_user` question (`AgentEvent::QuestionAsked`) into Comms Group Chat
@@ -2575,100 +2602,79 @@ impl ServerState {
         self.emit_comms_feed_item_created(&record);
     }
 
-    /// Mirrors a pending tool approval (`AgentEvent::ApprovalRequested`) into Comms Group Chat
-    /// strictly for maintainer bot sessions and the built-in Horsie root bot (never regular
-    /// coding sessions). Deduplicates by `request.id`.
-    fn record_approval_comms_feed_item(&self, request: &horsie_core::ApprovalRequest) {
-        if self.shutdown.is_cancelled() {
-            return;
-        }
-        let is_root_bot = request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-            || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
-        if !horsie_extensions::is_maintainer_bot_session_id(&request.session_id) && !is_root_bot {
-            return;
-        }
-        let space_id = match self.store.get_session(&request.session_id) {
+    /// Resolves `(space_id, bot_id, session_title)` for any non-archived session (root bot,
+    /// space maintainer, or coding session). Returns `None` for archived or unknown sessions.
+    fn resolve_user_inbox_session_context(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Option<String>, String)> {
+        let is_root_bot = session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+            || session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
+        match self.store.get_session(session_id) {
             Ok(Some(sess)) => {
                 if sess.archived_at.is_some() {
-                    return;
+                    return None;
                 }
-                sess.space_id
+                let bot_id = self
+                    .store
+                    .get_bot_by_session_id(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.id)
+                    .or_else(|| {
+                        if is_root_bot {
+                            self.store
+                                .get_space_bot(horsie_core::ROOT_SPACE_ID)
+                                .ok()
+                                .flatten()
+                                .map(|b| b.id)
+                        } else {
+                            None
+                        }
+                    });
+                Some((sess.space_id, bot_id, sess.title))
             }
-            _ if is_root_bot => horsie_core::ROOT_SPACE_ID.to_string(),
-            _ => return,
-        };
-        if let Ok(mut seen) = self.mirrored_approval_ids.lock()
-            && !seen.insert(request.id.clone())
-        {
-            return;
-        }
-        let (space_name, sender_icon) =
-            crate::horsie_message_user_tool::resolve_space_comms_sender(&self.store, &space_id);
-        let record = horsie_extensions::CommsFeedItemRecord {
-            id: horsie_core::new_id(),
-            source_kind: APPROVAL_SOURCE_KIND.to_string(),
-            created_at: Utc::now().to_rfc3339(),
-            sender_type: "bot".to_string(),
-            sender_name: space_name.clone(),
-            sender_icon,
-            sender_space_id: Some(space_id),
-            sender_space_name: Some(space_name),
-            recipient_alias: "@You".to_string(),
-            recipient_space_id: None,
-            recipient_space_name: None,
-            recipient_session_id: Some(request.session_id.clone()),
-            recipient_session_title: None,
-            subject: Some("Approval needed".to_string()),
-            body: format_approval_comms_body(request),
-            kind: None,
-            thread_id: None,
-            hop_count: None,
-            attachments: Vec::new(),
-            routed_by: None,
-        };
-        if let Err(err) = self.store.insert_comms_feed_item(&record) {
-            if let Ok(mut seen) = self.mirrored_approval_ids.lock() {
-                seen.remove(&request.id);
+            _ if is_root_bot => {
+                let bot_id = self
+                    .store
+                    .get_space_bot(horsie_core::ROOT_SPACE_ID)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.id);
+                Some((
+                    horsie_core::ROOT_SPACE_ID.to_string(),
+                    bot_id,
+                    horsie_core::ROOT_SPACE_NAME.to_string(),
+                ))
             }
-            tracing::warn!(
-                session_id = %request.session_id,
-                approval_id = %request.id,
-                error = %err,
-                "failed to persist approval comms feed item"
-            );
-            return;
+            _ => None,
         }
-        self.emit_comms_feed_item_created(&record);
     }
 
-    /// Surfaces a pending tool approval (`AgentEvent::ApprovalRequested`) for a non-archived
-    /// coding session as an auto-resolving User Inbox ("For Me") item with a one-tap
-    /// `horsie://session/<id>` link. Bot sessions are already mirrored into Comms.
-    fn record_coding_approval_user_inbox_item(&self, request: &horsie_core::ApprovalRequest) {
+    /// Surfaces a pending tool approval (`AgentEvent::ApprovalRequested`) for ANY non-archived
+    /// session (root bot, space maintainers, and coding sessions) into User Inbox ("For Me")
+    /// with a `horsie://session/<id>` link and live hydrated `pending_approval` + `expires_at`.
+    fn record_approval_user_inbox_item(&self, request: &horsie_core::ApprovalRequest) {
         if self.shutdown.is_cancelled() {
             return;
         }
-        let is_root_bot = request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-            || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
-        if horsie_extensions::is_maintainer_bot_session_id(&request.session_id) || is_root_bot {
+        let Some((space_id, bot_id, session_title)) =
+            self.resolve_user_inbox_session_context(&request.session_id)
+        else {
             return;
-        }
-        let sess = match self.store.get_session(&request.session_id) {
-            Ok(Some(sess)) if sess.archived_at.is_none() => sess,
-            _ => return,
         };
-        let title = format_approval_user_inbox_title(&request.tool_name, &sess.title);
+        let title = format_approval_user_inbox_title(&request.tool_name, &session_title);
         let summary = format_approval_user_inbox_summary(request);
         match self
             .store
             .upsert_user_inbox_item(horsie_extensions::UpsertUserInboxItem {
-                space_id: sess.space_id,
-                bot_id: None,
+                space_id,
+                bot_id,
                 session_id: Some(request.session_id.clone()),
                 title,
                 summary,
                 kind: horsie_extensions::UserInboxKind::Approval,
-                urgency: horsie_extensions::UserInboxUrgency::High,
+                urgency: horsie_extensions::UserInboxUrgency::Urgent,
                 link: Some(format!("horsie://session/{}", request.session_id)),
                 dedup_key: Some(format!("approval:{}", request.id)),
             }) {
@@ -2680,19 +2686,76 @@ impl ServerState {
                     session_id = %request.session_id,
                     approval_id = %request.id,
                     error = %err,
-                    "failed to upsert coding approval user inbox item"
+                    "failed to upsert approval user inbox item"
                 );
             }
         }
     }
 
-    /// Auto-dismisses the User Inbox item associated with a resolved coding-session approval
-    /// without waking the space maintainer or emitting a Comms feed item.
-    fn dismiss_coding_approval_user_inbox_item(&self, approval_id: &str) {
-        let dedup_key = format!("approval:{approval_id}");
+    /// Surfaces a pending `ask_user` question (`AgentEvent::QuestionAsked`) for ANY non-archived
+    /// session (root bot, space maintainers, and coding sessions) into User Inbox ("For Me")
+    /// with a `horsie://session/<id>` link and live hydrated `pending_question`.
+    fn record_question_user_inbox_item(&self, request: &horsie_core::QuestionRequest) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let Some((space_id, bot_id, session_title)) =
+            self.resolve_user_inbox_session_context(&request.session_id)
+        else {
+            return;
+        };
+        let title = format_question_user_inbox_title(&request.prompt, &session_title);
+        let summary = format_question_user_inbox_summary(request);
         match self
             .store
-            .dismiss_user_inbox_by_dedup_key(&dedup_key, Some("Approval resolved"))
+            .upsert_user_inbox_item(horsie_extensions::UpsertUserInboxItem {
+                space_id,
+                bot_id,
+                session_id: Some(request.session_id.clone()),
+                title,
+                summary,
+                kind: horsie_extensions::UserInboxKind::Decision,
+                urgency: horsie_extensions::UserInboxUrgency::High,
+                link: Some(format!("horsie://session/{}", request.session_id)),
+                dedup_key: Some(format!("question:{}", request.id)),
+            }) {
+            Ok(item) => {
+                self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %request.session_id,
+                    question_id = %request.id,
+                    error = %err,
+                    "failed to upsert question user inbox item"
+                );
+            }
+        }
+    }
+
+    /// Auto-dismisses the User Inbox item associated with a resolved approval without waking
+    /// the space maintainer or emitting a Comms feed item. Records `"Timed out"` when the
+    /// decision indicates a timeout.
+    fn dismiss_approval_user_inbox_item(
+        &self,
+        approval_id: &str,
+        decision: &horsie_core::ApprovalDecision,
+    ) {
+        let dedup_key = format!("approval:{approval_id}");
+        let note = match decision {
+            horsie_core::ApprovalDecision::Deny(reason)
+                if {
+                    let lower = reason.to_ascii_lowercase();
+                    lower.contains("timed out") || lower.contains("timeout")
+                } =>
+            {
+                "Timed out"
+            }
+            _ => "Approval resolved",
+        };
+        match self
+            .store
+            .dismiss_user_inbox_by_dedup_key(&dedup_key, Some(note))
         {
             Ok(items) => {
                 for item in items {
@@ -2703,7 +2766,30 @@ impl ServerState {
                 tracing::warn!(
                     approval_id = %approval_id,
                     error = %err,
-                    "failed to auto-dismiss coding approval user inbox item"
+                    "failed to auto-dismiss approval user inbox item"
+                );
+            }
+        }
+    }
+
+    /// Auto-dismisses the User Inbox item associated with an answered `ask_user` question
+    /// without waking the space maintainer or emitting extra Comms noise.
+    fn dismiss_question_user_inbox_item(&self, question_id: &str) {
+        let dedup_key = format!("question:{question_id}");
+        match self
+            .store
+            .dismiss_user_inbox_by_dedup_key(&dedup_key, Some("Question answered"))
+        {
+            Ok(items) => {
+                for item in items {
+                    self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    question_id = %question_id,
+                    error = %err,
+                    "failed to auto-dismiss question user inbox item"
                 );
             }
         }
@@ -2822,16 +2908,21 @@ impl ServerState {
                                 let _ = event_tx.send(api_ev);
                                 if let AgentEvent::QuestionAsked { ref request } = ev {
                                     state.record_question_comms_feed_item(request);
+                                    state.record_question_user_inbox_item(request);
+                                }
+                                if let AgentEvent::QuestionAnswered { ref answer, .. } = ev {
+                                    state.dismiss_question_user_inbox_item(&answer.question_id);
                                 }
                                 if let AgentEvent::ApprovalRequested { ref request } = ev {
-                                    state.record_approval_comms_feed_item(request);
-                                    state.record_coding_approval_user_inbox_item(request);
+                                    state.record_approval_user_inbox_item(request);
                                 }
                                 if let AgentEvent::ApprovalResolved {
-                                    ref approval_id, ..
+                                    ref approval_id,
+                                    ref decision,
+                                    ..
                                 } = ev
                                 {
-                                    state.dismiss_coding_approval_user_inbox_item(approval_id);
+                                    state.dismiss_approval_user_inbox_item(approval_id, decision);
                                 }
                                 if let Some(kind) = waiting_for_input_kind(&ev) {
                                     let msg = state.record_session_waiting_for_input(sid, kind);
@@ -3785,7 +3876,6 @@ fn agent_event_session_id(ev: &AgentEvent) -> &str {
 }
 
 pub const QUESTION_SOURCE_KIND: &str = "question";
-pub const APPROVAL_SOURCE_KIND: &str = "approval";
 const MAX_COMMS_QUESTION_OPTIONS: usize = 6;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -3822,22 +3912,32 @@ fn format_approval_user_inbox_summary(request: &horsie_core::ApprovalRequest) ->
     truncate_chars(&combined, 240)
 }
 
-fn format_approval_comms_body(request: &horsie_core::ApprovalRequest) -> String {
-    let brief = format_approval_brief(&request.tool_name, &request.arguments);
-    let mut header = format!("**{}**", request.tool_name);
-    if brief != request.tool_name && !brief.trim().is_empty() {
-        header.push_str(&format!(": `{brief}`"));
+fn format_question_user_inbox_title(prompt: &str, session_title: &str) -> String {
+    let trimmed_prompt = prompt.trim();
+    if !trimmed_prompt.is_empty() {
+        format!("Question: {}", truncate_chars(trimmed_prompt, 72))
+    } else {
+        let trimmed_session = session_title.trim();
+        if trimmed_session.is_empty() {
+            "Question".to_string()
+        } else {
+            format!("Question · {}", truncate_chars(trimmed_session, 48))
+        }
     }
-    let mut parts = vec![header];
-    let reason = request.reason.trim();
-    if !reason.is_empty() {
-        parts.push(reason.to_string());
+}
+
+fn format_question_user_inbox_summary(request: &horsie_core::QuestionRequest) -> String {
+    let labels: Vec<&str> = request
+        .options
+        .iter()
+        .map(|o| o.label.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !labels.is_empty() {
+        truncate_chars(&labels.join(" · "), 240)
+    } else {
+        truncate_chars(&request.prompt, 240)
     }
-    parts.push(format!(
-        "[Review & approve in session](horsie://session/{})",
-        request.session_id
-    ));
-    parts.join("\n\n")
 }
 
 fn format_question_comms_body(

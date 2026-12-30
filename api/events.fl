@@ -14,6 +14,7 @@ use horsie.sessions.QuestionRequest;
 use horsie.sessions.Session;
 use horsie.sessions.ToolCall;
 use horsie.sessions.ToolResult;
+use horsie.user_inbox.UserInboxItem;
 
 #[type_tag = "type"]
 #[content_tag = "value"]
@@ -216,6 +217,8 @@ struct UserInboxUpdatedEvent {
     #[skip_if_none]
     space_id: Option<String>,
     open_count: u64,
+    #[skip_if_none]
+    item: Option<UserInboxItem>,
 }
 
 struct InterSpaceMessageCreatedEvent {

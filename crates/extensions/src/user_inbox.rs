@@ -762,8 +762,8 @@ impl SessionStore {
     }
 
     /// Auto-dismisses any stale `open` user inbox items whose `dedup_key` starts with
-    /// `approval:` (used on server startup because in-memory approval brokers do not persist
-    /// across restarts). Never touches normal user inbox items.
+    /// `approval:` or `question:` (used on server startup because in-memory approval and
+    /// question brokers do not persist across restarts). Never touches normal user inbox items.
     pub fn dismiss_open_approval_user_inbox_items(
         &self,
         note: Option<&str>,
@@ -773,7 +773,7 @@ impl SessionStore {
 
         let mut conn = self.lock_db();
         let tx = write_tx(&mut conn).map_err(|e| {
-            AgentError::Storage(format!("begin user_inbox startup approval cleanup tx: {e}"))
+            AgentError::Storage(format!("begin user_inbox startup interactive cleanup tx: {e}"))
         })?;
         let count = tx
             .execute(
@@ -783,14 +783,14 @@ impl SessionStore {
                      resolved_at = ?2,
                      updated_at = ?3
                  WHERE status = 'open'
-                   AND dedup_key LIKE 'approval:%'",
+                   AND (dedup_key LIKE 'approval:%' OR dedup_key LIKE 'question:%')",
                 params![note, now, now],
             )
             .map_err(|e| {
-                AgentError::Storage(format!("dismiss open approval user_inbox items: {e}"))
+                AgentError::Storage(format!("dismiss open interactive user_inbox items: {e}"))
             })?;
         tx.commit().map_err(|e| {
-            AgentError::Storage(format!("commit user_inbox startup approval cleanup: {e}"))
+            AgentError::Storage(format!("commit user_inbox startup interactive cleanup: {e}"))
         })?;
         Ok(count)
     }
@@ -997,6 +997,20 @@ mod tests {
             })
             .unwrap();
 
+        let quest_1 = store
+            .upsert_user_inbox_item(UpsertUserInboxItem {
+                space_id: space.id.clone(),
+                bot_id: None,
+                session_id: Some("sess-3".to_string()),
+                title: "Question: Pick strategy".to_string(),
+                summary: "Which approach?".to_string(),
+                kind: UserInboxKind::Decision,
+                urgency: UserInboxUrgency::High,
+                link: Some("horsie://session/sess-3".to_string()),
+                dedup_key: Some("question:q-1".to_string()),
+            })
+            .unwrap();
+
         let dismissed = store
             .dismiss_user_inbox_by_dedup_key("approval:req-1", Some("Approval resolved"))
             .unwrap();
@@ -1017,19 +1031,26 @@ mod tests {
                 .is_empty()
         );
 
-        // Normal item and appr_2 are still open
-        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 2);
+        // Normal item, appr_2, and quest_1 are still open
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 3);
 
-        // Startup cleanup dismisses only open approval:* items
+        // Startup cleanup dismisses open approval:* and question:* items
         let cleaned = store
             .dismiss_open_approval_user_inbox_items(Some("Expired on server restart"))
             .unwrap();
-        assert_eq!(cleaned, 1);
+        assert_eq!(cleaned, 2);
 
         let appr_2_after = store.get_user_inbox_item(&appr_2.id).unwrap().unwrap();
         assert_eq!(appr_2_after.status, UserInboxStatus::Dismissed);
         assert_eq!(
             appr_2_after.resolution_note.as_deref(),
+            Some("Expired on server restart")
+        );
+
+        let quest_1_after = store.get_user_inbox_item(&quest_1.id).unwrap().unwrap();
+        assert_eq!(quest_1_after.status, UserInboxStatus::Dismissed);
+        assert_eq!(
+            quest_1_after.resolution_note.as_deref(),
             Some("Expired on server restart")
         );
 

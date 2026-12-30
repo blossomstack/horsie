@@ -134,6 +134,10 @@ impl QuestionBroker {
         guard.get(question_id).map(|(req, _)| req.clone())
     }
 
+    pub fn get_pending_by_id(&self, question_id: &str) -> Option<QuestionRequest> {
+        self.get_pending(question_id)
+    }
+
     pub fn pending_for_session(&self, session_id: &str) -> Option<QuestionRequest> {
         let guard = self.pending.lock().expect("question broker mutex poisoned");
         guard

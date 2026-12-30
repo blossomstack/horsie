@@ -254,6 +254,9 @@ mod tests {
             created_at.to_string(),
             None,
             None,
+            None,
+            None,
+            None,
         )
     }
 

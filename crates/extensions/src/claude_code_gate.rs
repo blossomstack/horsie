@@ -289,23 +289,22 @@ impl ClaudeCodePreToolUseGate {
             source: PolicyDecisionSource::Rule,
         };
 
-        match tokio::time::timeout(
-            self.approval_timeout,
-            self.approval_broker.request(req, &self.events, cancel),
-        )
-        .await
+        match self
+            .approval_broker
+            .request_with_timeout(req, &self.events, cancel, self.approval_timeout)
+            .await
         {
-            Ok(Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession)) => Ok(()),
-            Ok(Ok(ApprovalDecision::Deny(msg))) => {
+            Some(Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession)) => Ok(()),
+            Some(Ok(ApprovalDecision::Deny(msg))) => {
                 if msg.trim().is_empty() {
                     Err(format!("Permission denied by user: {reason}"))
                 } else {
                     Err(msg)
                 }
             }
-            Ok(Err(AgentError::Interrupted)) => Err("Tool call cancelled.".to_string()),
-            Ok(Err(err)) => Err(format!("Approval failed (blocking tool call): {err}")),
-            Err(_) => Err(GATE_APPROVAL_TIMEOUT_MSG.to_string()),
+            Some(Err(AgentError::Interrupted)) => Err("Tool call cancelled.".to_string()),
+            Some(Err(err)) => Err(format!("Approval failed (blocking tool call): {err}")),
+            None => Err(GATE_APPROVAL_TIMEOUT_MSG.to_string()),
         }
     }
 }

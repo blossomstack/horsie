@@ -452,14 +452,28 @@ mod tests {
             "2026-12-29T00:00:00Z".to_string(),
             None,
             None,
+            Some(sessions::ApprovalRequest::new(
+                "appr-1".to_string(),
+                "sess-1".to_string(),
+                "tc-1".to_string(),
+                "bash".to_string(),
+                serde_json::json!({ "command": "cargo test" }),
+                "Needs approval".to_string(),
+                common::PolicyDecisionSource::Rule,
+            )),
+            None,
+            Some("2026-12-29T00:09:30Z".to_string()),
         );
-        let list = user_inbox::UserInboxListResponse::new(vec![item], 1);
+        let list = user_inbox::UserInboxListResponse::new(vec![item.clone()], 1);
         let json = serde_json::to_value(&list).expect("serialize UserInboxListResponse");
         assert_eq!(json["openCount"], 1);
         assert_eq!(json["items"][0]["spaceId"], "space-1");
         assert_eq!(json["items"][0]["spaceName"], "TiAgent");
         assert_eq!(json["items"][0]["spaceIcon"], "🧭");
         assert_eq!(json["items"][0]["dedupKey"], "deploy-1");
+        assert_eq!(json["items"][0]["pendingApproval"]["id"], "appr-1");
+        assert!(json["items"][0].get("pendingQuestion").is_none());
+        assert_eq!(json["items"][0]["expiresAt"], "2026-12-29T00:09:30Z");
         assert!(json["items"][0].get("resolutionNote").is_none());
         let decoded: user_inbox::UserInboxListResponse =
             serde_json::from_value(json).expect("deserialize UserInboxListResponse");
@@ -469,12 +483,14 @@ mod tests {
             Some("item-1".to_string()),
             Some("space-1".to_string()),
             1,
+            Some(item),
         ));
         let ev_json = serde_json::to_value(&ev).expect("serialize UserInboxUpdated");
         assert_eq!(ev_json["type"], "UserInboxUpdated");
         assert_eq!(ev_json["value"]["itemId"], "item-1");
         assert_eq!(ev_json["value"]["spaceId"], "space-1");
         assert_eq!(ev_json["value"]["openCount"], 1);
+        assert_eq!(ev_json["value"]["item"]["expiresAt"], "2026-12-29T00:09:30Z");
         let decoded_ev: events::ServerEvent =
             serde_json::from_value(ev_json).expect("deserialize UserInboxUpdated");
         assert_eq!(decoded_ev, ev);
