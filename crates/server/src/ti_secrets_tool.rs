@@ -47,7 +47,7 @@ pub(crate) fn resolve_ti_secrets_access(
 
     if is_ti_secrets_write_action(action) {
         return Err(
-            "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Ti Agent bot."
+            "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
                 .to_string(),
         );
     }
@@ -271,7 +271,7 @@ impl Tool for TiSecretsTool {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
-                        "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Ti Agent bot.",
+                        "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot.",
                     ));
                 }
                 let Some(alias) = call
@@ -399,7 +399,7 @@ impl Tool for TiSecretsTool {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
-                        "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Ti Agent bot.",
+                        "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot.",
                     ));
                 }
                 let Some(alias) = call

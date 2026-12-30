@@ -160,7 +160,7 @@ impl AgentRuntime for NativeAgentRuntime {
         RuntimeInfo {
             id: RUNTIME_NATIVE.to_string(),
             name: "Native Agent".to_string(),
-            description: "Ti Agent built-in agent loop with direct LLM provider APIs, MCP, skills, and safety classifier.".to_string(),
+            description: "Horsie built-in agent loop with direct LLM provider APIs, MCP, skills, and safety classifier.".to_string(),
             capabilities: RuntimeCapabilities::native(),
         }
     }

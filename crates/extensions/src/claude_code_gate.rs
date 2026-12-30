@@ -90,7 +90,7 @@ impl ClaudeCodeGatePluginDir {
         let manifest = json!({
             "name": "ti-gate",
             "version": "1.0.0",
-            "description": "Ti Agent security and read-only enforcement gate"
+            "description": "Horsie security and read-only enforcement gate"
         });
         let manifest_path = plugin_meta_dir.join("plugin.json");
         std::fs::write(

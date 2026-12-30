@@ -29,7 +29,7 @@ pub const TI_SERVER_CONTROL_TOOL_NAME: &str = "horsie_server_control";
 const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 60;
 const MAX_DRAIN_TIMEOUT_SECS: u64 = 3600;
 const ONLY_TI_BOT_MSG: &str =
-    "Ti Agent server control tools are only available to the built-in Ti Agent bot.";
+    "Horsie server control tools are only available to the built-in Horsie bot.";
 
 /// Whether this `ServerState` is running inside the desktop app (Local mode) or as a standalone
 /// headless `ti-server` daemon.
@@ -721,7 +721,7 @@ impl Tool for TiServerStatusTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_SERVER_STATUS_TOOL_NAME.to_string(),
-            description: "Inspect the running Ti Agent server/app status: version, git commit, \
+            description: "Inspect the running Horsie server/app status: version, git commit, \
                 PID, uptime, server mode (desktop_local vs headless_server), draining/restarting \
                 state, configured providers/models, external runtime availability, and currently \
                 running sessions grouped by space. Read-only; Ti bot only."
@@ -783,7 +783,7 @@ impl Tool for TiServerControlTool {
                     .unwrap_or(DEFAULT_DRAIN_TIMEOUT_SECS);
                 Some(format!(
                     "'ti_server_control' action 'restart' (force={force}, drain_timeout_secs={timeout}) \
-                     will restart the Ti Agent server/app and requires the user's confirmation"
+                     will restart the Horsie server/app and requires the user's confirmation"
                 ))
             }
             "deploy" => {
@@ -796,7 +796,7 @@ impl Tool for TiServerControlTool {
                     .unwrap_or("<missing>");
                 Some(format!(
                     "'ti_server_control' action 'deploy' (ref='{git_ref}', force={force}) \
-                     will build, install, and restart Ti Agent and requires the user's confirmation"
+                     will build, install, and restart Horsie and requires the user's confirmation"
                 ))
             }
             other => Some(format!(
@@ -809,7 +809,7 @@ impl Tool for TiServerControlTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_SERVER_CONTROL_TOOL_NAME.to_string(),
-            description: "Control the Ti Agent server/app lifecycle (Ti bot only; ALWAYS requires \
+            description: "Control the Horsie server/app lifecycle (Ti bot only; ALWAYS requires \
                 user confirmation). Supports `restart` (drains active turns in other sessions up \
                 to `drain_timeout_secs` unless `force: true`, then restarts cleanly) and `deploy` \
                 (triggers the configured deploy script for a git `ref` in detached mode)."

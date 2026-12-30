@@ -91,7 +91,7 @@ fn build_space_memory_prompt(
          - Access and manage space memory exclusively via the `horsie_memory` tool (`scope: \"space\"`, actions: `list`, `read`, `write`, `edit`, `delete`).\n\
          - Paths are relative forward-slash paths such as `index.md`, `preferences.md`, or `projects/index.md`.\n\n\
          How space memory is organized:\n\
-         - Memory files are Markdown (`.md`) files stored in Ti Agent's database.\n\
+         - Memory files are Markdown (`.md`) files stored in Horsie's database.\n\
          - The root `index.md` lists relative paths to memory files (or sub-folder `index.md` files for hierarchical topics) along with concise summaries, e.g.:\n\
            `- [preferences.md](preferences.md) — User preferences and recurring conventions.`\n\
            `- [projects/index.md](projects/index.md) — Sub-index for project architecture notes.`\n\
@@ -138,7 +138,7 @@ fn build_bot_memory_prompt(
          {space_memory_note}\
          - Paths are relative forward-slash paths such as `index.md`, `notes.md`, or `plans/index.md`.\n\n\
          How bot memory is organized:\n\
-         - Memory files are Markdown (`.md`) files stored in Ti Agent's database.\n\
+         - Memory files are Markdown (`.md`) files stored in Horsie's database.\n\
          - The root `index.md` lists relative paths to memory files (or sub-folder `index.md` files for hierarchical topics) along with concise summaries, e.g.:\n\
            `- [notes.md](notes.md) — Ongoing working notes and learned preferences.`\n\
            `- [plans/index.md](plans/index.md) — Sub-index for multi-step plans and tracking notes.`\n\
@@ -170,7 +170,7 @@ fn build_custom_plugins_prompt(scope: &str, scope_id: &str, scope_name: &str) ->
 
     format!(
         "<custom_plugins scope=\"{scope}\" id=\"{scope_id}\" name=\"{scope_name}\">\n\
-         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks stored in Ti Agent's database exclusively via the `horsie_plugins` tool (`scope: \"{scope}\"`, actions: `list`, `read`, `write`, `edit`, `delete`). Changes take effect automatically on subsequent turns and tool calls.\n\
+         You can create, inspect, and manage custom skills, subagents, and lifecycle hooks stored in Horsie's database exclusively via the `horsie_plugins` tool (`scope: \"{scope}\"`, actions: `list`, `read`, `write`, `edit`, `delete`). Changes take effect automatically on subsequent turns and tool calls.\n\
          - {isolation_note}\n\
          - `skills/<name>/SKILL.md` — reusable skill (YAML frontmatter `name`, `description` + Markdown instructions):\n\
            ```markdown\n\
@@ -256,7 +256,7 @@ impl Hook for SessionContextHook {
                 let sample_issue_uri = TiLink::issue_number(&space_name, 50).to_uri();
                 let scope_line = if bot.space_id == ROOT_SPACE_ID {
                     format!(
-                        "- Space \"{space_name}\" is the root space, and you are the built-in Ti bot that runs this Ti Agent server: \
+                        "- Space \"{space_name}\" is the root space, and you are the built-in Ti bot that runs this Horsie server: \
                          besides this space's tools you have the server-wide `ti_*` tools (settings, spaces, providers, models, bots, sessions), \
                          which no other bot has. Other spaces belong to their own maintainer bots. Destructive server-wide actions \
                          (deleting spaces, bots, or sessions; changing provider or app settings) always ask the user for confirmation.\n"

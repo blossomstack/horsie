@@ -2322,7 +2322,7 @@ pub fn materialize_ephemeral_plugins(
             let manifest = json!({
                 "name": if bundle_id == DIRECT_PLUGIN_ID { "ti-direct" } else { bundle_id.as_str() },
                 "version": "1.0.0",
-                "description": "Ti Agent profile plugin bundle"
+                "description": "Horsie profile plugin bundle"
             });
             let manifest_path = meta_dir.join("plugin.json");
             let _ = std::fs::write(

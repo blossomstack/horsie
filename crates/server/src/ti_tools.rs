@@ -507,7 +507,7 @@ impl Hook for TiAdminToolGateHook {
     ) -> Result<HookAction> {
         if session_id != BUILTIN_TI_SESSION_ID && is_ti_admin_tool(&call.name) {
             return Ok(HookAction::Block(
-                "Ti Agent management tools are only available to the built-in Ti Agent bot."
+                "Horsie management tools are only available to the built-in Horsie bot."
                     .to_string(),
             ));
         }
@@ -537,7 +537,7 @@ impl Tool for TiSettingsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_settings".to_string(),
-            description: "Inspect or update general Ti Agent application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id, fleet_maintainer_instructions_md).".to_string(),
+            description: "Inspect or update general Horsie application settings (theme, thinking_level, archive_retention_days, max_subagents_per_session, active_space_id, fleet_maintainer_instructions_md).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -764,7 +764,7 @@ impl Tool for TiSpacesTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_spaces".to_string(),
-            description: "Manage Ti Agent spaces: list, create, rename, update_defaults, switch, or delete spaces.".to_string(),
+            description: "Manage Horsie spaces: list, create, rename, update_defaults, switch, or delete spaces.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1199,7 +1199,7 @@ impl Tool for TiProvidersTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "horsie_providers".to_string(),
-            description: "Inspect or configure Ti Agent model providers (vertex, openai, anthropic).".to_string(),
+            description: "Inspect or configure Horsie model providers (vertex, openai, anthropic).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1818,7 +1818,7 @@ impl Tool for TiBotsTool {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            "Cannot delete the built-in Ti Agent bot.",
+                            "Cannot delete the built-in Horsie bot.",
                         ));
                     }
                     let bot_session_id = self
@@ -1871,7 +1871,7 @@ impl Tool for TiBotsTool {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            "The built-in Ti Agent bot is already open in the floating panel.",
+                            "The built-in Horsie bot is already open in the floating panel.",
                         ));
                     }
                     self.admin.emit(TiStateChange::OpenBot {
@@ -2404,7 +2404,7 @@ impl Tool for TiSessionsTool {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
-                        "Cannot archive or delete the built-in Ti Agent bot session.",
+                        "Cannot archive or delete the built-in Horsie bot session.",
                     ));
                 }
                 let sess = match self.admin.store.get_session(sid) {
@@ -3113,7 +3113,7 @@ impl Extension for TiAdminExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Agent Built-in Admin Tools"
+        "Horsie Built-in Admin Tools"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {

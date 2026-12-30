@@ -682,10 +682,10 @@ impl NotificationDispatcher {
             request_id: None,
             title: title
                 .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Ti Agent Test Notification".to_string()),
+                .unwrap_or_else(|| "Horsie Test Notification".to_string()),
             body: body
                 .filter(|b| !b.trim().is_empty())
-                .unwrap_or_else(|| "This is a test notification from Ti Agent.".to_string()),
+                .unwrap_or_else(|| "This is a test notification from Horsie.".to_string()),
         };
         let payload = event.to_payload();
         let mut outcomes =

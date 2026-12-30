@@ -441,7 +441,7 @@ impl Tool for TiPageTool {
         ToolDefinition {
             name: TI_PAGE_TOOL_NAME.to_string(),
             description: "Publish, update, inspect, list, or archive structured multi-section **Pages** \
-                with native blocks (`markdown`, `callout`, `metrics`, `choice`, `image`) stored in Ti Agent's database \
+                with native blocks (`markdown`, `callout`, `metrics`, `choice`, `image`) stored in Horsie's database \
                 instead of dumping long walls of markdown in chat. Strictly scoped to the caller's own space."
                 .to_string(),
             input_schema: json!({
