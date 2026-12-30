@@ -3,11 +3,24 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/blossomstack/horsie/actions/workflows/ci.yml/badge.svg)](https://github.com/blossomstack/horsie/actions/workflows/ci.yml)
 
+**Early release · macOS Apple Silicon GUI · Linux server**
+
 An open-source, local-first multi-space AI agent workbench built in Rust with [GPUI](https://gpui.rs) — plus a native iOS companion app — by [BlossomStack](https://horsie.dev).
 
 Horsie is free and [MIT-licensed](LICENSE). Your sessions, memory, workspaces, and API keys stay local on your machine under `~/.horsie`.
 
-> **iOS Companion:** Free; source not yet public.
+> **iOS Companion:** Free; source not yet public; not available yet.
+
+## Try in 30 seconds
+
+No API key required — `DemoProvider` (`demo` / `ti-demo-v1`, **"Demo (Local Offline)"**) is registered automatically on startup.
+
+```bash
+git clone https://github.com/blossomstack/horsie.git && cd horsie
+cargo +1.100.0 run --release -p horsie-app --bin horsie
+```
+
+Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`).
 
 ## Highlights
 
@@ -23,6 +36,12 @@ Horsie is free and [MIT-licensed](LICENSE). Your sessions, memory, workspaces, a
 ### macOS Desktop App
 
 Download the latest release archive (`Horsie-<tag>-darwin-arm64.tar.gz`) from [GitHub Releases](https://github.com/blossomstack/horsie/releases), extract `Horsie.app`, and move it to `/Applications`.
+
+Because release builds are currently ad-hoc signed (not notarized), remove the Gatekeeper quarantine attribute before launching `Horsie.app` for the first time:
+
+```bash
+xattr -dr com.apple.quarantine Horsie.app
+```
 
 Verify downloads against `SHA256SUMS.txt` attached to each release.
 
