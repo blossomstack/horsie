@@ -1991,3 +1991,142 @@ async fn maintainer_reply_mirrors_for_user_inbox_resolved_wakeup_only() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
+    use horsie_core::{AgentEvent, ApprovalRequest, PolicyDecisionSource};
+    use horsie_extensions::{BUILTIN_HORSIE_SESSION_ID, ROOT_SPACE_NAME};
+    use horsie_server::runtime::APPROVAL_SOURCE_KIND;
+
+    let data = TempDir::new("horsie-comms-approval");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        data.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let state = handle.state.clone();
+    let store = state.store.clone();
+    let mut sse_rx = state.event_tx.subscribe();
+
+    let space = store.create_space("Ops").expect("create space");
+    let maintainer = store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .expect("ensure maintainer");
+    let coding_sess = store
+        .create_session_in_space(&space.id, Some("Feature work".into()), "demo", "demo-1")
+        .expect("create coding session");
+    let _root = store
+        .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+        .expect("ensure root bot");
+
+    // 1. Coding session approval must NOT mirror into Comms.
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: ApprovalRequest {
+            id: "appr-coding-1".into(),
+            session_id: coding_sess.id.clone(),
+            tool_call_id: "tc-coding".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({ "command": "rm -rf /tmp/foo" }),
+            reason: "Destructive command".into(),
+            source: PolicyDecisionSource::Rule,
+        },
+    });
+
+    // 2. Maintainer bot approval MUST mirror into Comms with deep link.
+    let maintainer_req = ApprovalRequest {
+        id: "appr-maint-1".into(),
+        session_id: maintainer.session_id.clone(),
+        tool_call_id: "tc-maint".into(),
+        tool_name: "horsie_mcp_servers".into(),
+        arguments: serde_json::json!({ "action": "upsert" }),
+        reason: "Needs confirmation before modifying MCP server config.".into(),
+        source: PolicyDecisionSource::Rule,
+    };
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: maintainer_req.clone(),
+    });
+    // Re-emit identical request ID to verify deduplication.
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: maintainer_req,
+    });
+
+    let maint_ev = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.source_kind == APPROVAL_SOURCE_KIND
+                && e.item.recipient_session_id.as_deref() == Some(maintainer.session_id.as_str()))
+    })
+    .await;
+    let ServerEvent::CommsFeedItemCreated(maint_ev) = maint_ev else {
+        unreachable!();
+    };
+    assert_eq!(maint_ev.item.sender_type, "bot");
+    assert_eq!(maint_ev.item.sender_name, "Ops");
+    assert_eq!(maint_ev.item.sender_space_id.as_deref(), Some(space.id.as_str()));
+    assert_eq!(maint_ev.item.recipient_alias, "@You");
+    assert_eq!(maint_ev.item.subject.as_deref(), Some("Approval needed"));
+    assert!(maint_ev.item.body.contains("horsie_mcp_servers"));
+    assert!(maint_ev.item.body.contains("upsert"));
+    assert!(
+        maint_ev
+            .item
+            .body
+            .contains("Needs confirmation before modifying MCP server config.")
+    );
+    assert!(maint_ev.item.body.contains(&format!(
+        "[Review & approve in session](horsie://session/{})",
+        maintainer.session_id
+    )));
+
+    // 3. Root bot approval MUST mirror into Comms attributed to Horsie.
+    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
+        request: ApprovalRequest {
+            id: "appr-root-1".into(),
+            session_id: BUILTIN_HORSIE_SESSION_ID.into(),
+            tool_call_id: "tc-root".into(),
+            tool_name: "horsie_secrets".into(),
+            arguments: serde_json::json!({ "action": "upsert_policy" }),
+            reason: "Secret policy changes require approval.".into(),
+            source: PolicyDecisionSource::Rule,
+        },
+    });
+
+    let root_ev = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
+            if e.item.source_kind == APPROVAL_SOURCE_KIND
+                && e.item.recipient_session_id.as_deref() == Some(BUILTIN_HORSIE_SESSION_ID))
+    })
+    .await;
+    let ServerEvent::CommsFeedItemCreated(root_ev) = root_ev else {
+        unreachable!();
+    };
+    assert_eq!(root_ev.item.sender_name, ROOT_SPACE_NAME);
+    assert_eq!(root_ev.item.sender_space_id.as_deref(), Some(ROOT_SPACE_ID));
+    assert!(root_ev.item.body.contains("horsie_secrets"));
+    assert!(root_ev.item.body.contains("upsert_policy"));
+    assert!(root_ev.item.body.contains(&format!(
+        "[Review & approve in session](horsie://session/{BUILTIN_HORSIE_SESSION_ID})"
+    )));
+
+    // Give the event bridge a moment to process any unexpected duplicates/coding events.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let feed = store
+        .list_comms_feed(None, None, 50)
+        .expect("list comms feed");
+    let approvals: Vec<_> = feed
+        .iter()
+        .filter(|i| i.source_kind == APPROVAL_SOURCE_KIND)
+        .collect();
+    assert_eq!(
+        approvals.len(),
+        2,
+        "expected exactly maintainer + root approvals (no duplicate, no coding session), got: {approvals:?}"
+    );
+    assert!(
+        approvals
+            .iter()
+            .all(|i| i.recipient_session_id.as_deref() != Some(coding_sess.id.as_str()))
+    );
+
+    let _ = handle.shutdown().await;
+}
