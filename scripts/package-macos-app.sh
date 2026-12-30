@@ -15,6 +15,7 @@ OUT_DIR="${REPO_ROOT}/target/bundle"
 VERSION=""
 SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:--}"
 SKIP_SIGN=0
+SKIP_TARBALL=0
 ARCHIVE_PATH=""
 MIN_MACOS_VERSION="13.0"
 
@@ -32,6 +33,7 @@ Options:
   --min-macos VER       LSMinimumSystemVersion (default: 13.0)
   --sign-identity ID    codesign identity (default: \$APPLE_SIGN_IDENTITY or "-" for ad-hoc)
   --skip-sign           Do not run codesign
+  --skip-tarball        Do not create an archive (produce .app bundle only)
   --archive PATH        Optional output archive path (.tar.gz, .tgz, or .zip)
   -h, --help            Show this help message
 EOF
@@ -73,6 +75,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-sign)
       SKIP_SIGN=1
+      shift
+      ;;
+    --skip-tarball)
+      SKIP_TARBALL=1
       shift
       ;;
     --archive)
@@ -188,7 +194,7 @@ fi
 
 echo "Assembled ${APP_DIR} (version ${VERSION})"
 
-if [[ -n "${ARCHIVE_PATH}" ]]; then
+if [[ -n "${ARCHIVE_PATH}" && "${SKIP_TARBALL}" -eq 0 ]]; then
   mkdir -p "$(dirname "${ARCHIVE_PATH}")"
   rm -f "${ARCHIVE_PATH}"
   case "${ARCHIVE_PATH}" in
