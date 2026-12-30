@@ -365,7 +365,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     assert!(!ti_read.is_error, "Ti bot must read any thread");
 
     // ------------------------------------------------------------------------
-    // 3. Loop guard: hops 2..=6 succeed; 7th hop is blocked and alerts Ti bot
+    // 3. Loop guard: hops 2..=10 succeed; 11th hop is blocked and alerts Ti bot
     // ------------------------------------------------------------------------
     for hop in 2..=MAX_INTER_SPACE_HOPS {
         let sender = if hop % 2 == 0 {
@@ -399,7 +399,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
         assert_eq!(payload["hop_count"], hop as i64);
     }
 
-    // 7th hop must be refused AND notify Ti bot with warning severity.
+    // 11th hop must be refused AND notify Ti bot with warning severity.
     let blocked_hop = space_msg_tool
         .execute(
             &call_tool(
@@ -415,8 +415,8 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
             &tool_ctx(&bot_a.session_id),
         )
         .await
-        .expect("7th hop");
-    assert!(blocked_hop.is_error, "7th hop must be blocked by loop guard");
+        .expect("11th hop");
+    assert!(blocked_hop.is_error, "11th hop must be blocked by loop guard");
 
     let ti_bot = store
         .get_space_bot(ROOT_SPACE_ID)
@@ -570,7 +570,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     );
 
     // ------------------------------------------------------------------------
-    // 6. Omitting thread_id hits MAX_INTER_SPACE_PAIR_HOPS (12) for A<->B
+    // 6. Omitting thread_id hits MAX_INTER_SPACE_PAIR_HOPS (24) for A<->B
     // ------------------------------------------------------------------------
     let existing_ab_count = store
         .list_inter_space_messages(Some(&space_a.id), None, 100)
