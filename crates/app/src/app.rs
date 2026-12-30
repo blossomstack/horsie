@@ -1528,7 +1528,7 @@ pub struct TiApp {
     permission_mode: PermissionMode,
     classifier: ClassifierConfig,
     title_model: TitleModelConfig,
-    default_target: Option<AgentTarget>,
+    pub(crate) default_target: Option<AgentTarget>,
     external_agents: ExternalAgentsConfig,
     pub(crate) external_agent_probes: HashMap<String, horsie_core::RuntimeProbeInfo>,
     external_agents_probing: bool,
@@ -13234,8 +13234,13 @@ impl TiApp {
                             app.agy_sign_in_code_input.update(cx, |inp, cx| {
                                 inp.set_value(String::new(), window, cx);
                             });
+                            if status.signed_in && app.onboarding.open {
+                                app.onboarding.selected_runtime =
+                                    Some(crate::onboarding::OnboardingRuntimeChoice::Agy {
+                                        model: app.onboarding.agy_model.clone(),
+                                    });
+                            }
                             app.probe_external_agents(window, cx);
-        app.maybe_trigger_onboarding_on_startup(window, cx);
                         }
                         Err(err) => {
                             app.agy_auth_error = Some(err);
@@ -29997,8 +30002,7 @@ impl Render for TiApp {
                     && !event.keystroke.modifiers.alt
                 {
                     if this.onboarding.open {
-                        this.onboarding.open = false;
-                        cx.notify();
+                        this.close_setup_wizard(cx);
                         cx.stop_propagation();
                         return;
                     }

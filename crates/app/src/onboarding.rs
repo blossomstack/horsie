@@ -187,6 +187,58 @@ pub fn should_auto_open_wizard(
     !onboarding_completed && !has_real_provider && !has_signed_in_cli
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupOnboardingDecision {
+    OpenWizard,
+    MarkCompletedSilently,
+    DoNothing,
+}
+
+/// Returns `true` when `default_target` points to any non-demo provider or external runtime.
+pub fn has_non_demo_default_target(target: Option<&AgentTarget>) -> bool {
+    match target {
+        None => false,
+        Some(AgentTarget::Native { provider_id, .. }) => provider_id != DEMO_PROVIDER_ID,
+        Some(AgentTarget::ClaudeCode { .. } | AgentTarget::Agy { .. } | AgentTarget::Pi { .. }) => {
+            true
+        }
+    }
+}
+
+/// Pure startup decision rule that never falsely opens the wizard on transient probe errors
+/// or for existing users with a configured provider, default target, or external CLI.
+pub fn decide_startup_onboarding(
+    onboarding_completed: bool,
+    has_real_provider: bool,
+    has_non_demo_default: bool,
+    cc_signed_in: Option<bool>,
+    agy_signed_in: Option<bool>,
+    pi_available: bool,
+) -> StartupOnboardingDecision {
+    if onboarding_completed {
+        return StartupOnboardingDecision::DoNothing;
+    }
+    if has_real_provider || has_non_demo_default {
+        return StartupOnboardingDecision::MarkCompletedSilently;
+    }
+    if cc_signed_in == Some(true) || agy_signed_in == Some(true) || pi_available {
+        return StartupOnboardingDecision::MarkCompletedSilently;
+    }
+    let (Some(cc), Some(agy)) = (cc_signed_in, agy_signed_in) else {
+        // Transient error checking CLI auth — bail out without interrupting the user.
+        return StartupOnboardingDecision::DoNothing;
+    };
+    if should_auto_open_wizard(
+        onboarding_completed,
+        has_real_provider,
+        cc || agy || pi_available,
+    ) {
+        StartupOnboardingDecision::OpenWizard
+    } else {
+        StartupOnboardingDecision::MarkCompletedSilently
+    }
+}
+
 pub struct OnboardingState {
     pub open: bool,
     pub step: OnboardingStep,
@@ -260,8 +312,9 @@ impl OnboardingState {
 }
 
 impl TiApp {
-    /// Runs once during startup. Existing configured users (real native provider OR signed-in CLI)
-    /// are silently marked `onboarding_completed = true` and never interrupted.
+    /// Runs once during startup. Existing configured users (real native provider, non-demo
+    /// `default_target`, or signed-in/available external CLI) are silently marked
+    /// `onboarding_completed = true` and never interrupted. Transient auth probe errors bail out.
     pub(crate) fn maybe_trigger_onboarding_on_startup(
         &mut self,
         window: &mut Window,
@@ -271,7 +324,9 @@ impl TiApp {
         if local.onboarding_completed {
             return;
         }
-        if has_real_native_provider(&self.provider_configs) {
+        if has_real_native_provider(&self.provider_configs)
+            || has_non_demo_default_target(self.default_target.as_ref())
+        {
             self.mark_onboarding_completed_silently();
             return;
         }
@@ -283,37 +338,67 @@ impl TiApp {
         }
         self.onboarding.startup_check_in_flight = true;
 
-        let (tx, mut rx) = futures_mpsc::unbounded::<(Option<bool>, Option<bool>)>();
+        let (tx, mut rx) = futures_mpsc::unbounded::<(Option<bool>, Option<bool>, bool)>();
         self.runtime.spawn(async move {
-            let (cc, agy) = tokio::join!(client.get_claude_code_auth(), client.get_agy_auth());
+            let (cc, agy, probes) = tokio::join!(
+                client.get_claude_code_auth(),
+                client.get_agy_auth(),
+                client.probe_external_agents(),
+            );
             let cc_signed_in = cc.ok().map(|s| s.token_configured);
             let agy_signed_in = agy.ok().map(|s| s.signed_in);
-            let _ = tx.unbounded_send((cc_signed_in, agy_signed_in));
+            let pi_available = probes
+                .ok()
+                .map(|list| {
+                    list.iter()
+                        .any(|p| p.runtime_id == horsie_core::RUNTIME_PI && p.available)
+                })
+                .unwrap_or(false);
+            let _ = tx.unbounded_send((cc_signed_in, agy_signed_in, pi_available));
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            if let Some((cc_signed_in, agy_signed_in)) = rx.next().await {
+            if let Some((cc_signed_in, agy_signed_in, pi_available)) = rx.next().await {
                 let _ = this.update_in(cx, |app, window, cx| {
                     app.onboarding.startup_check_in_flight = false;
                     app.onboarding.cc_auth_token_configured = cc_signed_in;
                     if let Some(signed_in) = agy_signed_in {
                         app.agy_auth_signed_in = Some(signed_in);
                     }
-                    let has_signed_in_cli =
-                        cc_signed_in.unwrap_or(false) || agy_signed_in.unwrap_or(false);
                     let has_provider = has_real_native_provider(&app.provider_configs);
+                    let has_default = has_non_demo_default_target(app.default_target.as_ref());
                     let completed = AppSettings::load(&app.data_dir).onboarding_completed;
-                    if should_auto_open_wizard(completed, has_provider, has_signed_in_cli) {
-                        app.onboarding.open_fresh();
-                        app.probe_external_agents(window, cx);
-                    } else if !completed && (has_provider || has_signed_in_cli) {
-                        app.mark_onboarding_completed_silently();
+                    match decide_startup_onboarding(
+                        completed,
+                        has_provider,
+                        has_default,
+                        cc_signed_in,
+                        agy_signed_in,
+                        pi_available,
+                    ) {
+                        StartupOnboardingDecision::OpenWizard => {
+                            app.onboarding.open_fresh();
+                            app.probe_external_agents(window, cx);
+                        }
+                        StartupOnboardingDecision::MarkCompletedSilently => {
+                            app.mark_onboarding_completed_silently();
+                        }
+                        StartupOnboardingDecision::DoNothing => {}
                     }
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    pub(crate) fn close_setup_wizard(&mut self, cx: &mut Context<Self>) {
+        self.onboarding.open = false;
+        self.onboarding.feedback = None;
+        self.onboarding.cc_auth_error = None;
+        self.onboarding.verifying = false;
+        self.agy_auth_error = None;
+        cx.notify();
     }
 
     pub(crate) fn open_setup_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -811,8 +896,7 @@ impl TiApp {
                     .icon(IconName::Close)
                     .tooltip("Close setup wizard")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.onboarding.open = false;
-                        cx.notify();
+                        this.close_setup_wizard(cx);
                     })),
             )
             .into_any_element()
@@ -1334,10 +1418,24 @@ impl TiApp {
                 } else {
                     btn = btn.outline();
                 }
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.onboarding.byok_provider = p;
-                    this.onboarding.feedback = None;
-                    cx.notify();
+                btn.on_click(cx.listener(move |this, _, window, cx| {
+                    if this.onboarding.byok_provider != p {
+                        this.onboarding.byok_provider = p;
+                        this.onboarding.feedback = None;
+                        this.onboarding_api_key_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        this.onboarding_base_url_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        this.onboarding_project_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        this.onboarding_model_input.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        cx.notify();
+                    }
                 }))
             }),
         );
@@ -1664,6 +1762,56 @@ mod tests {
         assert!(!should_auto_open_wizard(false, true, false));
         assert!(!should_auto_open_wizard(false, false, true));
         assert!(!should_auto_open_wizard(true, true, true));
+    }
+
+    #[test]
+    fn startup_decision_handles_transient_errors_default_target_and_pi() {
+        // Fresh install with confirmed false probes -> open wizard.
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, Some(false), Some(false), false),
+            StartupOnboardingDecision::OpenWizard
+        );
+        // Transient auth probe error (None) -> do NOT auto-open or mark completed.
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, None, Some(false), false),
+            StartupOnboardingDecision::DoNothing
+        );
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, Some(false), None, false),
+            StartupOnboardingDecision::DoNothing
+        );
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, None, None, false),
+            StartupOnboardingDecision::DoNothing
+        );
+        // Existing non-demo default target -> silently mark completed.
+        assert!(has_non_demo_default_target(Some(&AgentTarget::claude_code(None))));
+        assert!(has_non_demo_default_target(Some(&AgentTarget::agy(None))));
+        assert!(has_non_demo_default_target(Some(&AgentTarget::native("anthropic", "claude-sonnet-4-20250514"))));
+        assert!(!has_non_demo_default_target(Some(&AgentTarget::native(DEMO_PROVIDER_ID, DEMO_MODEL_ID))));
+        assert!(!has_non_demo_default_target(None));
+        assert_eq!(
+            decide_startup_onboarding(false, false, true, None, None, false),
+            StartupOnboardingDecision::MarkCompletedSilently
+        );
+        // Available pi CLI or confirmed signed-in CLI -> silently mark completed.
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, None, None, true),
+            StartupOnboardingDecision::MarkCompletedSilently
+        );
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, Some(true), None, false),
+            StartupOnboardingDecision::MarkCompletedSilently
+        );
+        assert_eq!(
+            decide_startup_onboarding(false, false, false, None, Some(true), false),
+            StartupOnboardingDecision::MarkCompletedSilently
+        );
+        // Already completed -> do nothing.
+        assert_eq!(
+            decide_startup_onboarding(true, false, false, Some(false), Some(false), false),
+            StartupOnboardingDecision::DoNothing
+        );
     }
 
     #[test]
