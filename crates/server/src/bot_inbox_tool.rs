@@ -1213,7 +1213,7 @@ impl Tool for BotInboxTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: BOT_INBOX_TOOL_NAME.to_string(),
-            description: "Inspect and acknowledge messages in your own bot inbox, and configure your automatic notification/wake-up settings.".to_string(),
+            description: "Inspect and acknowledge messages in your own bot inbox, and configure your automatic notification/wake-up settings. Automatic wake-up delivery is at-least-once: if the server crashes or is killed between a finished turn and its settle commit, unacknowledged events are redelivered with a redelivery note — check what was already done before repeating any non-idempotent action.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
