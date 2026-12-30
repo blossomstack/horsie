@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "horsie-server", about = "Headless HTTP/SSE daemon for Horsie")]
+#[command(
+    name = "horsie-server",
+    version,
+    about = "Headless HTTP/SSE daemon for Horsie"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -145,5 +149,25 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn cli_version_flag_displays_package_version() {
+        for flag in ["--version", "-V"] {
+            let err = Cli::try_parse_from(["horsie-server", flag])
+                .expect_err("expected version flag to short-circuit parsing");
+            assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+            let output = err.to_string();
+            assert_eq!(
+                output.trim(),
+                format!("horsie-server {}", env!("CARGO_PKG_VERSION"))
+            );
+        }
     }
 }
