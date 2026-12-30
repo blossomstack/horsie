@@ -86,21 +86,73 @@ pub async fn resolve_user_inbox_item(
         ));
     }
 
-    let item = state
+    let (item, was_open) = state
         .store
-        .resolve_user_inbox_item(&item_id, None, status, req.note.as_deref())?;
+        .resolve_user_inbox_item_with_transition(&item_id, None, status, req.note.as_deref())?;
 
     state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
 
+    let target_bot = item
+        .bot_id
+        .as_deref()
+        .and_then(|id| state.store.get_bot(id).ok().flatten())
+        .or_else(|| state.store.get_space_bot(&item.space_id).ok().flatten());
+
+    if was_open {
+        let (space_name, _sender_icon) =
+            crate::horsie_message_user_tool::resolve_space_comms_sender(
+                &state.store,
+                &item.space_id,
+            );
+        let label = match status {
+            UserInboxStatus::Done => "Done",
+            UserInboxStatus::Dismissed => "Dismissed",
+            UserInboxStatus::Open => "Open",
+        };
+        let mut comms_body = format!("**{label}:** {}", item.title.trim());
+        if let Some(ref note) = item.resolution_note {
+            let trimmed_note = note.trim();
+            if !trimmed_note.is_empty() {
+                comms_body.push_str("\n\n");
+                comms_body.push_str(trimmed_note);
+            }
+        }
+        let record = horsie_extensions::CommsFeedItemRecord {
+            id: horsie_core::new_id(),
+            source_kind: "user_to_maintainer".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            sender_type: "user".to_string(),
+            sender_name: "You".to_string(),
+            sender_icon: None,
+            sender_space_id: None,
+            sender_space_name: None,
+            recipient_alias: format!("@{space_name}"),
+            recipient_space_id: Some(item.space_id.clone()),
+            recipient_space_name: Some(space_name),
+            recipient_session_id: target_bot.as_ref().map(|b| b.session_id.clone()),
+            recipient_session_title: None,
+            subject: None,
+            body: comms_body,
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: Vec::new(),
+            routed_by: None,
+        };
+        if let Err(err) = state.store.insert_comms_feed_item(&record) {
+            tracing::warn!(
+                item_id = %item.id,
+                space_id = %item.space_id,
+                error = %err,
+                "failed to mirror user inbox resolution into comms"
+            );
+        } else {
+            state.emit_comms_feed_item_created(&record);
+        }
+    }
+
     // Notify originating maintainer (or fallback to space's maintainer bot) so it wakes up and continues unblocked work.
-    let target_bot_id = item.bot_id.clone().or_else(|| {
-        state
-            .store
-            .get_space_bot(&item.space_id)
-            .ok()
-            .flatten()
-            .map(|b| b.id)
-    });
+    let target_bot_id = target_bot.as_ref().map(|b| b.id.clone());
 
     if let Some(bot_id) = target_bot_id {
         let severity = if item.resolution_note.is_some() || item.urgency.is_high_priority() {

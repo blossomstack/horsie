@@ -69,6 +69,11 @@ impl QuestionBroker {
         }
     }
 
+    pub fn get_pending(&self, question_id: &str) -> Option<QuestionRequest> {
+        let guard = self.pending.lock().expect("question broker mutex poisoned");
+        guard.get(question_id).map(|(req, _)| req.clone())
+    }
+
     pub fn pending_for_session(&self, session_id: &str) -> Option<QuestionRequest> {
         let guard = self.pending.lock().expect("question broker mutex poisoned");
         guard

@@ -2310,15 +2310,26 @@ impl ServerState {
             };
             // Settle bot wake-ups immediately once the turn result is known to narrow the
             // crash window between the turn's persisted messages and the settle commit.
-            reports.extend(
-                self.settle_session_wakes(&session_id, self.wake_settle_for(&session_id, &outcome)),
-            );
-            if turn_triggered_by_human && matches!(outcome, SessionTurnOutcome::Finished) {
-                self.emit_maintainer_reply_comms_feed_item(
+            let (turn_reports, wake_triggered_by_human) = self
+                .settle_session_wakes_with_human_flag(
                     &session_id,
-                    &space_id,
-                    history.get(history_len_before..).unwrap_or(&[]),
+                    self.wake_settle_for(&session_id, &outcome),
                 );
+            reports.extend(turn_reports);
+            let turn_messages = history.get(history_len_before..).unwrap_or(&[]);
+            if (turn_triggered_by_human || wake_triggered_by_human)
+                && matches!(outcome, SessionTurnOutcome::Finished)
+            {
+                if !(wake_triggered_by_human
+                    && !turn_triggered_by_human
+                    && turn_called_horsie_message_user(turn_messages))
+                {
+                    self.emit_maintainer_reply_comms_feed_item(
+                        &session_id,
+                        &space_id,
+                        turn_messages,
+                    );
+                }
             }
             if had_real_user_message && matches!(outcome, SessionTurnOutcome::Finished) {
                 if let Some((reason, notice)) =
@@ -2536,6 +2547,67 @@ impl ServerState {
                 question_id = %request.id,
                 error = %err,
                 "failed to persist question comms feed item"
+            );
+            return;
+        }
+        self.emit_comms_feed_item_created(&record);
+    }
+
+    /// Mirrors a user's `ask_user` answer (or decline) into Comms Group Chat strictly for
+    /// maintainer bot sessions and the built-in Horsie root bot (never regular coding sessions).
+    pub(crate) fn record_question_answer_comms_feed_item(
+        &self,
+        request: &horsie_core::QuestionRequest,
+        answer: &horsie_core::QuestionAnswer,
+    ) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let is_root_bot = request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+            || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
+        if !horsie_extensions::is_maintainer_bot_session_id(&request.session_id) && !is_root_bot {
+            return;
+        }
+        let space_id = match self.store.get_session(&request.session_id) {
+            Ok(Some(sess)) => {
+                if sess.archived_at.is_some() {
+                    return;
+                }
+                sess.space_id
+            }
+            _ if is_root_bot => horsie_core::ROOT_SPACE_ID.to_string(),
+            _ => return,
+        };
+        let (space_name, _sender_icon) =
+            crate::horsie_message_user_tool::resolve_space_comms_sender(&self.store, &space_id);
+        let record = horsie_extensions::CommsFeedItemRecord {
+            id: horsie_core::new_id(),
+            source_kind: "user_to_maintainer".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            sender_type: "user".to_string(),
+            sender_name: "You".to_string(),
+            sender_icon: None,
+            sender_space_id: None,
+            sender_space_name: None,
+            recipient_alias: format!("@{space_name}"),
+            recipient_space_id: Some(space_id),
+            recipient_space_name: Some(space_name),
+            recipient_session_id: Some(request.session_id.clone()),
+            recipient_session_title: None,
+            subject: Some("Answer".to_string()),
+            body: format_question_answer_comms_body(request, answer),
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: Vec::new(),
+            routed_by: None,
+        };
+        if let Err(err) = self.store.insert_comms_feed_item(&record) {
+            tracing::warn!(
+                session_id = %request.session_id,
+                question_id = %request.id,
+                error = %err,
+                "failed to persist question answer comms feed item"
             );
             return;
         }
@@ -3052,8 +3124,16 @@ impl ServerState {
     /// a turn's messages but before this method commits `finish_bot_inbox_delivery`, startup
     /// reconciliation resets the in-flight rows and redelivers them with a redelivery note.
     fn settle_session_wakes(&self, session_id: &str, settle: WakeSettle) -> Vec<horsie_core::InboxMessage> {
+        self.settle_session_wakes_with_human_flag(session_id, settle).0
+    }
+
+    fn settle_session_wakes_with_human_flag(
+        &self,
+        session_id: &str,
+        settle: WakeSettle,
+    ) -> (Vec<horsie_core::InboxMessage>, bool) {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let _guard = self.wake_lock.lock().expect("wake_lock mutex poisoned");
         let in_flight = self
@@ -3073,6 +3153,7 @@ impl ServerState {
                 .unwrap_or_default()
         };
         let mut reported = Vec::new();
+        let mut human_triggered = false;
         match settle {
             WakeSettle::Delivered { finished } => {
                 // Commit delivery settlement first so a crash during backoff clearing or
@@ -3088,6 +3169,7 @@ impl ServerState {
                 // A finished turn shows the runtime works again; a Stop doesn't touch it.
                 if finished {
                     let _ = self.store.clear_bot_wake_backoff(&bot.id);
+                    human_triggered = consumed_events.iter().any(is_human_initiated_wake_event);
                 }
                 reported = self.report_delegations(
                     &bot,
@@ -3099,7 +3181,7 @@ impl ServerState {
             }
             WakeSettle::Failed(error) => {
                 if consumed.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 // Back off first, so a wake-up tick can't resend before the backoff is in place.
                 let first_failure = self
@@ -3134,7 +3216,7 @@ impl ServerState {
             }
             WakeSettle::Requeue => {
                 if consumed.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 let requeued = self
                     .store
@@ -3149,7 +3231,7 @@ impl ServerState {
                 );
             }
         }
-        reported
+        (reported, human_triggered)
     }
 
     /// Tells the Ti bot how a maintainer's turn on its delegated tasks ended.
@@ -3572,6 +3654,72 @@ fn format_question_comms_body(
         "[Answer in session](horsie://session/{session_id})"
     ));
     parts.join("\n\n")
+}
+
+fn format_question_answer_comms_body(
+    request: &horsie_core::QuestionRequest,
+    answer: &horsie_core::QuestionAnswer,
+) -> String {
+    let mut parts = Vec::new();
+    let trimmed_prompt = request.prompt.trim();
+    if !trimmed_prompt.is_empty() {
+        parts.push(format!("> {trimmed_prompt}"));
+    }
+    if answer.declined {
+        parts.push("Declined".to_string());
+        return parts.join("\n\n");
+    }
+    let mut answer_parts = Vec::new();
+    if !answer.selected_options.is_empty() {
+        let labels: Vec<String> = answer
+            .selected_options
+            .iter()
+            .map(|id| {
+                request
+                    .options
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(|o| o.label.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect();
+        answer_parts.push(labels.join(", "));
+    }
+    if let Some(ref freeform) = answer.freeform_text {
+        let trimmed = freeform.trim();
+        if !trimmed.is_empty() {
+            answer_parts.push(trimmed.to_string());
+        }
+    }
+    if answer_parts.is_empty() {
+        parts.push("Answered".to_string());
+    } else {
+        parts.push(answer_parts.join("\n\n"));
+    }
+    parts.join("\n\n")
+}
+
+fn is_human_initiated_wake_event(event: &horsie_core::InboxMessage) -> bool {
+    event.event_type == "user_inbox_resolved"
+}
+
+fn turn_called_horsie_message_user(turn_messages: &[Message]) -> bool {
+    let tool_name = crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME;
+    let suffix_dunder = format!("__{tool_name}");
+    let suffix_colon = format!(":{tool_name}");
+    turn_messages.iter().any(|m| {
+        m.role == Role::Assistant
+            && m.content.iter().any(|block| {
+                if let ContentBlock::ToolCall(tc) = block {
+                    tc.name == tool_name
+                        || tc.name.ends_with(&suffix_dunder)
+                        || tc.name.ends_with(&suffix_colon)
+                } else {
+                    false
+                }
+            })
+    })
 }
 
 fn waiting_for_input_kind(ev: &AgentEvent) -> Option<WaitingForInputKind> {
@@ -4468,5 +4616,104 @@ mod wake_tests {
 
         let _ = handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_question_answer_covers_options_freeform_and_decline() {
+        let req = horsie_core::QuestionRequest {
+            id: "q-1".to_string(),
+            session_id: "bot-space-bot-1".to_string(),
+            tool_call_id: "tc-1".to_string(),
+            prompt: "Deploy now?".to_string(),
+            options: vec![
+                horsie_core::QuestionOption {
+                    id: "yes".to_string(),
+                    label: "Yes, deploy".to_string(),
+                    description: None,
+                },
+                horsie_core::QuestionOption {
+                    id: "later".to_string(),
+                    label: "Wait".to_string(),
+                    description: None,
+                },
+            ],
+            allow_multiple: false,
+            allow_freeform: true,
+        };
+        let ans = horsie_core::QuestionAnswer {
+            question_id: "q-1".to_string(),
+            selected_options: vec!["yes".to_string()],
+            freeform_text: Some("Run smoke test after".to_string()),
+            declined: false,
+        };
+        assert_eq!(
+            format_question_answer_comms_body(&req, &ans),
+            "> Deploy now?\n\nYes, deploy\n\nRun smoke test after"
+        );
+
+        let declined = horsie_core::QuestionAnswer {
+            question_id: "q-1".to_string(),
+            selected_options: vec![],
+            freeform_text: None,
+            declined: true,
+        };
+        assert_eq!(
+            format_question_answer_comms_body(&req, &declined),
+            "> Deploy now?\n\nDeclined"
+        );
+    }
+
+    #[test]
+    fn human_initiated_wake_filter_excludes_system_events() {
+        let make = |event_type: &str| InboxMessage {
+            id: horsie_core::new_id(),
+            bot_id: "bot-1".to_string(),
+            source: "user".to_string(),
+            event_type: event_type.to_string(),
+            severity: InboxSeverity::Urgent,
+            title: "t".to_string(),
+            body: "b".to_string(),
+            metadata_json: "{}".to_string(),
+            created_at: Utc::now(),
+            notified_at: None,
+            acked_at: None,
+        };
+        assert!(is_human_initiated_wake_event(&make("user_inbox_resolved")));
+        for excluded in [
+            "session_finished",
+            "session_failed",
+            "session_interrupted",
+            "schedule_fired",
+            "app_started",
+            "delegated_task",
+            "space_message",
+        ] {
+            assert!(
+                !is_human_initiated_wake_event(&make(excluded)),
+                "{excluded} must not trigger comms mirroring"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_horsie_message_user_tool_calls() {
+        let direct = Message::assistant(vec![ContentBlock::ToolCall(horsie_core::ToolCall {
+            id: "tc-1".to_string(),
+            name: "horsie_message_user".to_string(),
+            arguments: serde_json::json!({"body": "hi"}),
+            provider_meta: Default::default(),
+        })]);
+        let mcp = Message::assistant(vec![ContentBlock::ToolCall(horsie_core::ToolCall {
+            id: "tc-2".to_string(),
+            name: "mcp__horsie__horsie_message_user".to_string(),
+            arguments: serde_json::json!({"body": "hi"}),
+            provider_meta: Default::default(),
+        })]);
+        let other = Message::assistant(vec![ContentBlock::Text {
+            text: "Normal reply".to_string(),
+        }]);
+        assert!(turn_called_horsie_message_user(&[direct]));
+        assert!(turn_called_horsie_message_user(&[mcp]));
+        assert!(!turn_called_horsie_message_user(&[other]));
     }
 }
