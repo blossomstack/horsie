@@ -2,13 +2,14 @@ use crate::settings::ServerSettings;
 use crate::ti_tools::SessionStatusSnapshot;
 use horsie_api::{bots, common, events, issues, pages, sessions, settings, spaces, user_inbox};
 use horsie_core::{
-    AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
-    BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig, ExternalAgentsConfig,
-    FileAttachment, ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueMeta,
-    IssueSessionLink, IssueStatus, Message, MetricsSummary, ModelInfo, ModelUsageBreakdown,
-    PermissionMode, PolicyDecisionSource, PolicyVerdict, QuestionAnswer,
-    QuestionOption, QuestionRequest, Role, SessionMeta, SourceUsageBreakdown, SpaceMeta,
-    SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig, ToolCall, ToolResult, Usage,
+    AgentEvent, AgentTarget, ApprovalBroker, ApprovalDecision, ApprovalRequest, BotInboxSettings,
+    BotMeta, BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentConfig,
+    ExternalAgentsConfig, FileAttachment, ImageAttachment, InboxMessage, InboxSeverity,
+    IssueComment, IssueMeta, IssueSessionLink, IssueStatus, Message, MetricsSummary, ModelInfo,
+    ModelUsageBreakdown, PermissionMode, PolicyDecisionSource, PolicyVerdict, QuestionAnswer,
+    QuestionBroker, QuestionOption, QuestionRequest, Role, SessionMeta, SourceUsageBreakdown,
+    SpaceMeta, SpaceUsageBreakdown, StopReason, ThinkingLevel, TitleModelConfig, ToolCall,
+    ToolResult, Usage,
 };
 use horsie_extensions::{
     CalloutTone, ChoiceKind, ChoiceOption, DiscoveredPlugin, McpServerSnapshot, McpServerStatus,
@@ -70,6 +71,9 @@ pub fn to_api_user_inbox_status(v: UserInboxStatus) -> user_inbox::UserInboxStat
     }
 }
 
+/// Default approval expiration window (matches `ClaudeCodePreToolUseGate`'s 570s timeout).
+pub const APPROVAL_EXPIRY_SECS: i64 = 570;
+
 pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxItem {
     user_inbox::UserInboxItem::new(
         v.id.clone(),
@@ -90,6 +94,64 @@ pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxI
         v.updated_at.clone(),
         v.resolved_at.clone(),
         v.avatar_url.clone(),
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn to_api_user_inbox_item_hydrated(
+    v: &UserInboxItemRecord,
+    approval_broker: &ApprovalBroker,
+    question_broker: &QuestionBroker,
+) -> user_inbox::UserInboxItem {
+    let mut pending_approval = None;
+    let mut pending_question = None;
+    let mut expires_at = None;
+
+    if v.status == UserInboxStatus::Open {
+        if let Some(ref key) = v.dedup_key {
+            if let Some(approval_id) = key.strip_prefix("approval:") {
+                pending_approval = approval_broker
+                    .get_pending_by_id(approval_id)
+                    .as_ref()
+                    .map(to_api_approval_request);
+                if let Ok(created) = chrono::DateTime::parse_from_rfc3339(&v.created_at) {
+                    let expiry = created.with_timezone(&chrono::Utc)
+                        + chrono::Duration::seconds(APPROVAL_EXPIRY_SECS);
+                    expires_at = Some(expiry.to_rfc3339());
+                }
+            } else if let Some(question_id) = key.strip_prefix("question:") {
+                pending_question = question_broker
+                    .get_pending_by_id(question_id)
+                    .as_ref()
+                    .map(to_api_question_request);
+            }
+        }
+    }
+
+    user_inbox::UserInboxItem::new(
+        v.id.clone(),
+        v.space_id.clone(),
+        v.space_name.clone(),
+        v.space_icon.clone(),
+        v.bot_id.clone(),
+        v.session_id.clone(),
+        v.title.clone(),
+        v.summary.clone(),
+        to_api_user_inbox_kind(v.kind),
+        to_api_user_inbox_urgency(v.urgency),
+        to_api_user_inbox_status(v.status),
+        v.link.clone(),
+        v.resolution_note.clone(),
+        v.dedup_key.clone(),
+        v.created_at.clone(),
+        v.updated_at.clone(),
+        v.resolved_at.clone(),
+        v.avatar_url.clone(),
+        pending_approval,
+        pending_question,
+        expires_at,
     )
 }
 

@@ -132,21 +132,56 @@ impl ApprovalBroker {
         events: &broadcast::Sender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<ApprovalDecision> {
+        self.request_inner(request, events, cancel, None)
+            .await
+            .expect("unbounded approval request cannot time out")
+    }
+
+    /// Like [`Self::request`], but enforces `timeout` and emits `ApprovalResolved` with
+    /// `ApprovalDecision::Deny("Timed out")` when the deadline elapses before a decision arrives.
+    /// Returns `None` on timeout.
+    pub async fn request_with_timeout(
+        &self,
+        request: ApprovalRequest,
+        events: &broadcast::Sender<AgentEvent>,
+        cancel: CancellationToken,
+        timeout: std::time::Duration,
+    ) -> Option<Result<ApprovalDecision>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.request_inner(request, events, cancel, Some(deadline))
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        request: ApprovalRequest,
+        events: &broadcast::Sender<AgentEvent>,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<Result<ApprovalDecision>> {
         if cancel.is_cancelled() {
-            return Err(AgentError::Interrupted);
+            return Some(Err(AgentError::Interrupted));
         }
 
         let approval_id = request.id.clone();
         let session_id = request.session_id.clone();
         let gate = self.session_gate(&session_id);
-        let _gate_guard = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(AgentError::Interrupted),
-            guard = gate.lock_owned() => guard,
+        let _gate_guard = match deadline {
+            Some(dl) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Some(Err(AgentError::Interrupted)),
+                _ = tokio::time::sleep_until(dl) => return None,
+                guard = gate.lock_owned() => guard,
+            },
+            None => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Some(Err(AgentError::Interrupted)),
+                guard = gate.lock_owned() => guard,
+            },
         };
 
         if cancel.is_cancelled() {
-            return Err(AgentError::Interrupted);
+            return Some(Err(AgentError::Interrupted));
         }
 
         let (tx, rx) = oneshot::channel();
@@ -170,26 +205,60 @@ impl ApprovalBroker {
             request: request.clone(),
         });
 
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(AgentError::Interrupted),
-            res = rx => {
-                match res {
-                    Ok(decision) => {
-                        cleanup.disarm();
+        match deadline {
+            Some(dl) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Some(Err(AgentError::Interrupted)),
+                _ = tokio::time::sleep_until(dl) => {
+                    cleanup.disarm();
+                    if self.remove(&approval_id) {
                         let _ = events.send(AgentEvent::ApprovalResolved {
                             session_id,
                             approval_id,
-                            decision: decision.clone(),
+                            decision: ApprovalDecision::Deny("Timed out".to_string()),
                         });
-                        Ok(decision)
                     }
-                    Err(_) => {
-                        cleanup.disarm();
-                        Err(AgentError::Interrupted)
+                    None
+                }
+                res = rx => {
+                    match res {
+                        Ok(decision) => {
+                            cleanup.disarm();
+                            let _ = events.send(AgentEvent::ApprovalResolved {
+                                session_id,
+                                approval_id,
+                                decision: decision.clone(),
+                            });
+                            Some(Ok(decision))
+                        }
+                        Err(_) => {
+                            cleanup.disarm();
+                            Some(Err(AgentError::Interrupted))
+                        }
                     }
                 }
-            }
+            },
+            None => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Some(Err(AgentError::Interrupted)),
+                res = rx => {
+                    match res {
+                        Ok(decision) => {
+                            cleanup.disarm();
+                            let _ = events.send(AgentEvent::ApprovalResolved {
+                                session_id,
+                                approval_id,
+                                decision: decision.clone(),
+                            });
+                            Some(Ok(decision))
+                        }
+                        Err(_) => {
+                            cleanup.disarm();
+                            Some(Err(AgentError::Interrupted))
+                        }
+                    }
+                }
+            },
         }
     }
 
@@ -206,6 +275,14 @@ impl ApprovalBroker {
         } else {
             false
         }
+    }
+
+    pub fn get_pending_by_id(&self, approval_id: &str) -> Option<ApprovalRequest> {
+        let guard = self
+            .pending
+            .lock()
+            .expect("approval broker pending mutex poisoned");
+        guard.get(approval_id).map(|(req, _)| req.clone())
     }
 
     pub fn pending_for_session(&self, session_id: &str) -> Option<ApprovalRequest> {
@@ -402,5 +479,64 @@ mod tests {
         let res_3 = task_3.await.unwrap();
         assert!(matches!(res_3, Ok(ApprovalDecision::AllowOnce)));
         assert!(broker.pending_for_session("sess-q").is_none());
+    }
+
+    #[tokio::test]
+    async fn request_with_timeout_emits_timed_out_and_get_pending_by_id_works() {
+        let broker = ApprovalBroker::new();
+        let (events, mut rx) = broadcast::channel(16);
+
+        let req = ApprovalRequest {
+            id: "appr-timeout-1".into(),
+            session_id: "sess-t".into(),
+            tool_call_id: "call-t".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "echo hi"}),
+            reason: "needs approval".into(),
+            source: PolicyDecisionSource::Rule,
+        };
+
+        let broker_task = broker.clone();
+        let events_task = events.clone();
+        let handle = tokio::spawn(async move {
+            broker_task
+                .request_with_timeout(
+                    req,
+                    &events_task,
+                    CancellationToken::new(),
+                    std::time::Duration::from_millis(80),
+                )
+                .await
+        });
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev,
+            AgentEvent::ApprovalRequested { ref request } if request.id == "appr-timeout-1"
+        ));
+        assert_eq!(
+            broker.get_pending_by_id("appr-timeout-1").map(|r| r.tool_name),
+            Some("bash".to_string())
+        );
+
+        let res = handle.await.unwrap();
+        assert!(res.is_none(), "expected None on timeout");
+        assert!(broker.get_pending_by_id("appr-timeout-1").is_none());
+
+        let resolved = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            resolved,
+            AgentEvent::ApprovalResolved {
+                ref approval_id,
+                decision: ApprovalDecision::Deny(ref reason),
+                ..
+            } if approval_id == "appr-timeout-1" && reason == "Timed out"
+        ));
     }
 }

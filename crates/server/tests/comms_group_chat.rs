@@ -1993,10 +1993,11 @@ async fn maintainer_reply_mirrors_for_user_inbox_resolved_wakeup_only() {
 }
 
 #[tokio::test]
-async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
+async fn approvals_from_all_sources_go_to_user_inbox_and_not_comms() {
     use horsie_core::{AgentEvent, ApprovalRequest, PolicyDecisionSource};
-    use horsie_extensions::{BUILTIN_HORSIE_SESSION_ID, ROOT_SPACE_NAME};
-    use horsie_server::runtime::APPROVAL_SOURCE_KIND;
+    use horsie_extensions::{
+        BUILTIN_HORSIE_SESSION_ID, UserInboxKind, UserInboxStatus, UserInboxUrgency,
+    };
 
     let data = TempDir::new("horsie-comms-approval");
     let handle = start_server(ServerConfig::local_ephemeral(
@@ -2020,7 +2021,7 @@ async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
         .expect("ensure root bot");
 
-    // 1. Coding session approval must NOT mirror into Comms.
+    // 1. Coding session approval -> User Inbox (Urgent), NOT Comms.
     let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
         request: ApprovalRequest {
             id: "appr-coding-1".into(),
@@ -2033,7 +2034,7 @@ async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
         },
     });
 
-    // 2. Maintainer bot approval MUST mirror into Comms with deep link.
+    // 2. Maintainer bot approval -> User Inbox (Urgent), NOT Comms (deduplicated by request.id).
     let maintainer_req = ApprovalRequest {
         id: "appr-maint-1".into(),
         session_id: maintainer.session_id.clone(),
@@ -2046,39 +2047,11 @@ async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
     let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
         request: maintainer_req.clone(),
     });
-    // Re-emit identical request ID to verify deduplication.
     let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
         request: maintainer_req,
     });
 
-    let maint_ev = next_matching(&mut sse_rx, |ev| {
-        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
-            if e.item.source_kind == APPROVAL_SOURCE_KIND
-                && e.item.recipient_session_id.as_deref() == Some(maintainer.session_id.as_str()))
-    })
-    .await;
-    let ServerEvent::CommsFeedItemCreated(maint_ev) = maint_ev else {
-        unreachable!();
-    };
-    assert_eq!(maint_ev.item.sender_type, "bot");
-    assert_eq!(maint_ev.item.sender_name, "Ops");
-    assert_eq!(maint_ev.item.sender_space_id.as_deref(), Some(space.id.as_str()));
-    assert_eq!(maint_ev.item.recipient_alias, "@You");
-    assert_eq!(maint_ev.item.subject.as_deref(), Some("Approval needed"));
-    assert!(maint_ev.item.body.contains("horsie_mcp_servers"));
-    assert!(maint_ev.item.body.contains("upsert"));
-    assert!(
-        maint_ev
-            .item
-            .body
-            .contains("Needs confirmation before modifying MCP server config.")
-    );
-    assert!(maint_ev.item.body.contains(&format!(
-        "[Review & approve in session](horsie://session/{})",
-        maintainer.session_id
-    )));
-
-    // 3. Root bot approval MUST mirror into Comms attributed to Horsie.
+    // 3. Root bot approval -> User Inbox (Urgent), NOT Comms.
     let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
         request: ApprovalRequest {
             id: "appr-root-1".into(),
@@ -2091,42 +2064,36 @@ async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
         },
     });
 
-    let root_ev = next_matching(&mut sse_rx, |ev| {
-        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
-            if e.item.source_kind == APPROVAL_SOURCE_KIND
-                && e.item.recipient_session_id.as_deref() == Some(BUILTIN_HORSIE_SESSION_ID))
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 3)
     })
     .await;
-    let ServerEvent::CommsFeedItemCreated(root_ev) = root_ev else {
-        unreachable!();
-    };
-    assert_eq!(root_ev.item.sender_name, ROOT_SPACE_NAME);
-    assert_eq!(root_ev.item.sender_space_id.as_deref(), Some(ROOT_SPACE_ID));
-    assert!(root_ev.item.body.contains("horsie_secrets"));
-    assert!(root_ev.item.body.contains("upsert_policy"));
-    assert!(root_ev.item.body.contains(&format!(
-        "[Review & approve in session](horsie://session/{BUILTIN_HORSIE_SESSION_ID})"
-    )));
 
-    // Give the event bridge a moment to process any unexpected duplicates/coding events.
     tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Zero approval mirroring into Comms feed.
     let feed = store
         .list_comms_feed(None, None, 50)
         .expect("list comms feed");
     let approvals: Vec<_> = feed
         .iter()
-        .filter(|i| i.source_kind == APPROVAL_SOURCE_KIND)
+        .filter(|i| i.source_kind == "approval")
         .collect();
-    assert_eq!(
-        approvals.len(),
-        2,
-        "expected exactly maintainer + root approvals (no duplicate, no coding session), got: {approvals:?}"
-    );
     assert!(
-        approvals
-            .iter()
-            .all(|i| i.recipient_session_id.as_deref() != Some(coding_sess.id.as_str()))
+        approvals.is_empty(),
+        "approvals must not be mirrored into Comms feed, got: {approvals:?}"
     );
+
+    // All 3 approvals exist as open Urgent items in User Inbox.
+    let open = store
+        .list_user_inbox_items(Some(UserInboxStatus::Open), None, None, None)
+        .expect("list open user inbox");
+    assert_eq!(open.len(), 3);
+    assert!(open.iter().all(|i| i.kind == UserInboxKind::Approval));
+    assert!(open.iter().all(|i| i.urgency == UserInboxUrgency::Urgent));
+    assert!(open.iter().any(|i| i.dedup_key.as_deref() == Some("approval:appr-coding-1")));
+    assert!(open.iter().any(|i| i.dedup_key.as_deref() == Some("approval:appr-maint-1")));
+    assert!(open.iter().any(|i| i.dedup_key.as_deref() == Some("approval:appr-root-1")));
 
     let _ = handle.shutdown().await;
 }
@@ -2134,10 +2101,7 @@ async fn bot_approval_requested_mirrors_to_comms_and_coding_session_does_not() {
 #[tokio::test]
 async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
     use horsie_core::{AgentEvent, ApprovalDecision, ApprovalRequest, PolicyDecisionSource};
-    use horsie_extensions::{
-        BUILTIN_HORSIE_SESSION_ID, UserInboxKind, UserInboxStatus, UserInboxUrgency,
-    };
-    use horsie_server::runtime::APPROVAL_SOURCE_KIND;
+    use horsie_extensions::{UserInboxKind, UserInboxStatus, UserInboxUrgency};
 
     let data = TempDir::new("horsie-coding-approval-inbox");
     let handle = start_server(ServerConfig::local_ephemeral(
@@ -2157,11 +2121,8 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
     let coding_sess = store
         .create_session_in_space(&space.id, Some("Fix login bug".into()), "demo", "demo-1")
         .expect("create coding session");
-    let _root = store
-        .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
-        .expect("ensure root bot");
 
-    // 1. Coding session ApprovalRequested creates 1 open User Inbox item.
+    // 1. Coding session ApprovalRequested creates 1 open Urgent User Inbox item.
     let approval_id = "appr-coding-inbox-1".to_string();
     let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
         request: ApprovalRequest {
@@ -2186,7 +2147,7 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
     assert_eq!(open_items.len(), 1);
     let item = &open_items[0];
     assert_eq!(item.kind, UserInboxKind::Approval);
-    assert_eq!(item.urgency, UserInboxUrgency::High);
+    assert_eq!(item.urgency, UserInboxUrgency::Urgent);
     assert_eq!(item.dedup_key.as_deref(), Some("approval:appr-coding-inbox-1"));
     assert_eq!(
         item.link.as_deref(),
@@ -2197,42 +2158,6 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
     assert!(item.title.contains("Fix login bug"));
     assert!(item.summary.contains("cargo test"));
     assert!(item.summary.contains("Needs approval to run command."));
-
-    // 2. Bot session approvals mirror to Comms and do NOT create User Inbox items.
-    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
-        request: ApprovalRequest {
-            id: "appr-maint-inbox-1".into(),
-            session_id: maintainer.session_id.clone(),
-            tool_call_id: "tc-maint-1".into(),
-            tool_name: "horsie_mcp_servers".into(),
-            arguments: serde_json::json!({ "action": "list" }),
-            reason: "Maintainer approval".into(),
-            source: PolicyDecisionSource::Rule,
-        },
-    });
-    let _ = state.agent.event_sender().send(AgentEvent::ApprovalRequested {
-        request: ApprovalRequest {
-            id: "appr-root-inbox-1".into(),
-            session_id: BUILTIN_HORSIE_SESSION_ID.into(),
-            tool_call_id: "tc-root-1".into(),
-            tool_name: "horsie_secrets".into(),
-            arguments: serde_json::json!({ "action": "list" }),
-            reason: "Root approval".into(),
-            source: PolicyDecisionSource::Rule,
-        },
-    });
-    let _ = next_matching(&mut sse_rx, |ev| {
-        matches!(ev, ServerEvent::CommsFeedItemCreated(e)
-            if e.item.source_kind == APPROVAL_SOURCE_KIND
-                && e.item.recipient_session_id.as_deref() == Some(BUILTIN_HORSIE_SESSION_ID))
-    })
-    .await;
-
-    assert_eq!(
-        store.count_open_user_inbox_items(None).expect("count open"),
-        1,
-        "bot approvals must not be duplicated into User Inbox"
-    );
 
     // Clear any existing comms feed count baseline before resolving.
     let comms_before = store
@@ -2246,7 +2171,7 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
         .filter(|m| m.event_type == "user_inbox_resolved")
         .count();
 
-    // 3. ApprovalResolved auto-dismisses the User Inbox item with zero noise.
+    // 2. ApprovalResolved auto-dismisses the User Inbox item with zero noise.
     let _ = state.agent.event_sender().send(AgentEvent::ApprovalResolved {
         session_id: coding_sess.id.clone(),
         approval_id: approval_id.clone(),
@@ -2275,7 +2200,7 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
         .len();
     assert_eq!(
         comms_after, comms_before,
-        "auto-dismissing coding approval must not emit a Comms feed item"
+        "auto-dismissing approval must not emit a Comms feed item"
     );
 
     let bot_inbox_after = store
@@ -2286,7 +2211,7 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
         .count();
     assert_eq!(
         bot_inbox_after, bot_inbox_before,
-        "auto-dismissing coding approval must not wake the maintainer bot"
+        "auto-dismissing approval must not wake the maintainer bot"
     );
 
     let _ = handle.shutdown().await;

@@ -368,3 +368,487 @@ async fn submitting_linked_page_auto_resolves_user_inbox_item_and_emits_sse() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn approvals_and_questions_from_all_sources_hydrate_notify_and_auto_dismiss() {
+    use horsie_api::user_inbox::UserInboxKind as ApiKind;
+    use horsie_core::{
+        ApprovalDecision, ApprovalRequest, PolicyDecisionSource, QuestionOption, QuestionRequest,
+        ROOT_SPACE_ID,
+    };
+    use horsie_extensions::BUILTIN_HORSIE_SESSION_ID;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new("horsie-user-inbox-inline-hydration");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let base = handle.base_url();
+    let http = Client::new();
+    let auth = "Bearer test-token";
+
+    let mut sse_rx = handle.state.event_tx.subscribe();
+
+    // Register a local notification hook to verify notifications fire for all 3 session sources.
+    let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel();
+    handle.state.notifications.set_local_hook(
+        "test-local",
+        Arc::new(|| true),
+        Arc::new(move |payload, _sev| {
+            let _ = notif_tx.send(payload);
+            Ok(())
+        }),
+    );
+
+    let space = handle.state.store.create_space("Core").unwrap();
+    let maintainer = handle
+        .state
+        .store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .unwrap();
+    let coding_sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Build API".into()), "demo", "demo-1")
+        .unwrap();
+    let _root = handle
+        .state
+        .store
+        .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+        .unwrap();
+
+    // Spawn 3 live approval requests (root bot, space maintainer, coding session)
+    // and 3 live question requests (root bot, space maintainer, coding session).
+    let approval_broker = handle.state.agent.approval_broker.clone();
+    let question_broker = handle.state.agent.question_broker.clone();
+    let agent_events = handle.state.agent.event_sender();
+
+    let spawn_approval = |id: &str, sid: &str, tool: &str| {
+        let broker = approval_broker.clone();
+        let events = agent_events.clone();
+        let req = ApprovalRequest {
+            id: id.to_string(),
+            session_id: sid.to_string(),
+            tool_call_id: format!("tc-{id}"),
+            tool_name: tool.to_string(),
+            arguments: json!({ "command": "echo ok" }),
+            reason: format!("Confirm {tool}"),
+            source: PolicyDecisionSource::Rule,
+        };
+        tokio::spawn(async move { broker.request(req, &events, CancellationToken::new()).await })
+    };
+
+    let spawn_question = |id: &str, sid: &str, prompt: &str| {
+        let broker = question_broker.clone();
+        let events = agent_events.clone();
+        let req = QuestionRequest {
+            id: id.to_string(),
+            session_id: sid.to_string(),
+            tool_call_id: format!("tc-{id}"),
+            prompt: prompt.to_string(),
+            options: vec![
+                QuestionOption {
+                    id: "opt-a".into(),
+                    label: "Option A".into(),
+                    description: Some("First choice".into()),
+                },
+                QuestionOption {
+                    id: "opt-b".into(),
+                    label: "Option B".into(),
+                    description: None,
+                },
+            ],
+            allow_multiple: false,
+            allow_freeform: true,
+        };
+        tokio::spawn(async move { broker.ask(req, &events, CancellationToken::new()).await })
+    };
+
+    let appr_root_task = spawn_approval("appr-root", BUILTIN_HORSIE_SESSION_ID, "horsie_secrets");
+    let appr_maint_task = spawn_approval("appr-maint", &maintainer.session_id, "horsie_plugins");
+    let appr_coding_task = spawn_approval("appr-coding", &coding_sess.id, "bash");
+
+    let q_root_task = spawn_question("q-root", BUILTIN_HORSIE_SESSION_ID, "Root question?");
+    let q_maint_task = spawn_question("q-maint", &maintainer.session_id, "Maintainer question?");
+    let q_coding_task = spawn_question("q-coding", &coding_sess.id, "Coding question?");
+
+    // Wait until all 6 open items exist and SSE carries a hydrated item.
+    let sixth_ev = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 6)
+    })
+    .await;
+    if let ServerEvent::UserInboxUpdated(u) = sixth_ev {
+        let hydrated = u
+            .item
+            .expect("UserInboxUpdated should include hydrated item");
+        assert!(
+            hydrated.pending_approval.is_some() || hydrated.pending_question.is_some(),
+            "UserInboxUpdated item should be live-hydrated"
+        );
+    }
+
+    // GET /api/v1/user-inbox?status=open returns all 6 items, Urgent approvals before High questions.
+    let list: UserInboxListResponse = http
+        .get(format!("{base}/api/v1/user-inbox?status=open"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.open_count, 6);
+    assert_eq!(list.items.len(), 6);
+
+    // First 3 must be Urgent Approvals, next 3 High Decisions.
+    for item in &list.items[0..3] {
+        assert_eq!(item.kind, ApiKind::Approval);
+        assert_eq!(item.urgency, ApiUrgency::Urgent);
+        let appr = item
+            .pending_approval
+            .as_ref()
+            .expect("open approval item must hydrate pending_approval");
+        assert!(item.pending_question.is_none());
+        let expires_at = item
+            .expires_at
+            .as_ref()
+            .expect("open approval item must include expires_at");
+        let created = chrono::DateTime::parse_from_rfc3339(&item.created_at).unwrap();
+        let expires = chrono::DateTime::parse_from_rfc3339(expires_at).unwrap();
+        assert_eq!((expires - created).num_seconds(), 570);
+        assert_eq!(
+            item.link.as_deref(),
+            Some(format!("horsie://session/{}", appr.session_id).as_str())
+        );
+    }
+    for item in &list.items[3..6] {
+        assert_eq!(item.kind, ApiKind::Decision);
+        assert_eq!(item.urgency, ApiUrgency::High);
+        let q = item
+            .pending_question
+            .as_ref()
+            .expect("open question item must hydrate pending_question");
+        assert!(item.pending_approval.is_none());
+        assert!(item.expires_at.is_none());
+        assert_eq!(q.options.len(), 2);
+        assert_eq!(
+            item.link.as_deref(),
+            Some(format!("horsie://session/{}", q.session_id).as_str())
+        );
+    }
+
+    // Verify notifications fired for all 6 (root bot, maintainer, and coding session).
+    let mut notified_ids = std::collections::HashSet::new();
+    let notif_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while notified_ids.len() < 6 {
+        let payload = tokio::time::timeout_at(notif_deadline, notif_rx.recv())
+            .await
+            .expect("timed out waiting for notifications across all sources")
+            .expect("notif channel open");
+        assert_eq!(payload.event_type, "session_waiting_for_input");
+        if let Some(req_id) = payload.request_id {
+            notified_ids.insert(req_id);
+        }
+    }
+    for expected in [
+        "appr-root",
+        "appr-maint",
+        "appr-coding",
+        "q-root",
+        "q-maint",
+        "q-coding",
+    ] {
+        assert!(
+            notified_ids.contains(expected),
+            "expected notification for {expected}, got {notified_ids:?}"
+        );
+    }
+
+    // Baseline Comms approval items (must be 0) and maintainer user_inbox_resolved wake events.
+    let comms_approvals_before = handle
+        .state
+        .store
+        .list_comms_feed(None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.source_kind == "approval")
+        .count();
+    assert_eq!(comms_approvals_before, 0);
+
+    let bot_wakes_before = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&maintainer.id, false, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "user_inbox_resolved")
+        .count();
+
+    // Answer all 3 approvals via HTTP endpoint.
+    for id in ["appr-root", "appr-maint", "appr-coding"] {
+        let resp = http
+            .post(format!("{base}/api/v1/approvals/{id}/decision"))
+            .header("Authorization", auth)
+            .json(&json!({ "decision": { "type": "AllowOnce" } }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(resp["delivered"], true);
+    }
+
+    // Answer all 3 questions via HTTP endpoint.
+    for id in ["q-root", "q-maint", "q-coding"] {
+        let resp = http
+            .post(format!("{base}/api/v1/questions/{id}/answer"))
+            .header("Authorization", auth)
+            .json(&json!({
+                "selectedOptions": ["opt-a"],
+                "freeformText": null,
+                "declined": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(resp["delivered"], true);
+    }
+
+    assert!(matches!(
+        appr_root_task.await.unwrap(),
+        Ok(ApprovalDecision::AllowOnce)
+    ));
+    assert!(matches!(
+        appr_maint_task.await.unwrap(),
+        Ok(ApprovalDecision::AllowOnce)
+    ));
+    assert!(matches!(
+        appr_coding_task.await.unwrap(),
+        Ok(ApprovalDecision::AllowOnce)
+    ));
+    assert_eq!(q_root_task.await.unwrap().unwrap().selected_options, vec!["opt-a"]);
+    assert_eq!(q_maint_task.await.unwrap().unwrap().selected_options, vec!["opt-a"]);
+    assert_eq!(q_coding_task.await.unwrap().unwrap().selected_options, vec!["opt-a"]);
+
+    // Wait for open_count == 0 via SSE.
+    let _ = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 0)
+    })
+    .await;
+
+    // All 6 items are now Dismissed with pending_approval/pending_question/expires_at cleared.
+    let all_items: UserInboxListResponse = http
+        .get(format!("{base}/api/v1/user-inbox?status=all"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_items.open_count, 0);
+    assert_eq!(all_items.items.len(), 6);
+    for item in &all_items.items {
+        assert_eq!(item.status, ApiStatus::Dismissed);
+        assert!(item.pending_approval.is_none());
+        assert!(item.pending_question.is_none());
+        assert!(item.expires_at.is_none());
+    }
+
+    // Zero maintainer wake-ups and zero Comms approval spam.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let bot_wakes_after = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&maintainer.id, false, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "user_inbox_resolved")
+        .count();
+    assert_eq!(bot_wakes_after, bot_wakes_before);
+
+    let comms_approvals_after = handle
+        .state
+        .store
+        .list_comms_feed(None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.source_kind == "approval")
+        .count();
+    assert_eq!(comms_approvals_after, 0);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_timeout_records_timed_out_note_and_startup_cleans_up_approvals_and_questions() {
+    use horsie_core::{ApprovalRequest, PolicyDecisionSource};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new("horsie-user-inbox-timeout-startup");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+
+    let mut sse_rx = handle.state.event_tx.subscribe();
+    let space = handle.state.store.create_space("TimeoutSpace").unwrap();
+    let sess = handle
+        .state
+        .store
+        .create_session_in_space(&space.id, Some("Runner".into()), "demo", "demo-1")
+        .unwrap();
+
+    // 1. Trigger a real timeout via ApprovalBroker::request_with_timeout.
+    let broker = handle.state.agent.approval_broker.clone();
+    let events = handle.state.agent.event_sender();
+    let req = ApprovalRequest {
+        id: "appr-timeout-e2e".into(),
+        session_id: sess.id.clone(),
+        tool_call_id: "tc-timeout".into(),
+        tool_name: "bash".into(),
+        arguments: json!({ "command": "sleep 1" }),
+        reason: "Needs approval".into(),
+        source: PolicyDecisionSource::Rule,
+    };
+    let task = tokio::spawn(async move {
+        broker
+            .request_with_timeout(
+                req,
+                &events,
+                CancellationToken::new(),
+                Duration::from_millis(80),
+            )
+            .await
+    });
+
+    // Wait for item creation then auto-dismissal on timeout.
+    let _created = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 1)
+    })
+    .await;
+    let dismissed = next_matching(&mut sse_rx, |ev| {
+        matches!(ev, ServerEvent::UserInboxUpdated(e) if e.open_count == 0)
+    })
+    .await;
+    assert!(task.await.unwrap().is_none());
+
+    let ServerEvent::UserInboxUpdated(u) = dismissed else {
+        unreachable!();
+    };
+    let item = u.item.expect("dismissed SSE event should carry item");
+    assert_eq!(item.status, ApiStatus::Dismissed);
+    assert_eq!(item.resolution_note.as_deref(), Some("Timed out"));
+    assert!(item.pending_approval.is_none());
+    assert!(item.expires_at.is_none());
+
+    // 2. Seed stale open approval, question, and normal items, then restart server to verify startup cleanup.
+    let stale_appr = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: None,
+            session_id: Some(sess.id.clone()),
+            title: "Stale approval".into(),
+            summary: "Should expire on restart".into(),
+            kind: UserInboxKind::Approval,
+            urgency: UserInboxUrgency::Urgent,
+            link: Some(format!("horsie://session/{}", sess.id)),
+            dedup_key: Some("approval:stale-1".into()),
+        })
+        .unwrap();
+    let stale_q = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: None,
+            session_id: Some(sess.id.clone()),
+            title: "Stale question".into(),
+            summary: "Should expire on restart".into(),
+            kind: UserInboxKind::Decision,
+            urgency: UserInboxUrgency::High,
+            link: Some(format!("horsie://session/{}", sess.id)),
+            dedup_key: Some("question:stale-1".into()),
+        })
+        .unwrap();
+    let normal = handle
+        .state
+        .store
+        .upsert_user_inbox_item(UpsertUserInboxItem {
+            space_id: space.id.clone(),
+            bot_id: None,
+            session_id: None,
+            title: "Normal inbox task".into(),
+            summary: "Must survive restart".into(),
+            kind: UserInboxKind::Action,
+            urgency: UserInboxUrgency::Normal,
+            link: None,
+            dedup_key: Some("normal:1".into()),
+        })
+        .unwrap();
+
+    handle.shutdown().await.unwrap();
+
+    // Restart server on the same data directory.
+    let handle2 = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("restart server");
+
+    let appr_after = handle2
+        .state
+        .store
+        .get_user_inbox_item(&stale_appr.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(appr_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(
+        appr_after.resolution_note.as_deref(),
+        Some("Expired on server restart")
+    );
+
+    let q_after = handle2
+        .state
+        .store
+        .get_user_inbox_item(&stale_q.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after.status, UserInboxStatus::Dismissed);
+    assert_eq!(
+        q_after.resolution_note.as_deref(),
+        Some("Expired on server restart")
+    );
+
+    let normal_after = handle2
+        .state
+        .store
+        .get_user_inbox_item(&normal.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(normal_after.status, UserInboxStatus::Open);
+    assert!(normal_after.resolved_at.is_none());
+
+    handle2.shutdown().await.unwrap();
+}
