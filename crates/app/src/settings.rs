@@ -2,7 +2,8 @@ use crate::system_tray::GlobalHotkeyPreset;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use horsie_server::ServerConfig;
+
+pub const DEFAULT_REMOTE_LISTEN_ADDR: &str = "0.0.0.0:7421";
 
 fn default_theme() -> String {
     "dark".to_string()
@@ -12,13 +13,53 @@ fn default_true() -> bool {
     true
 }
 
+/// Resolves an explicit CLI `--bind <addr>` / `--bind=<addr>` or `HORSIE_BIND` / `TI_BIND`
+/// override so headless smoke tests and `--bind` invocations always bind a TCP listener.
+pub fn resolve_bind_override() -> Option<String> {
+    let env_horsie = std::env::var("HORSIE_BIND").ok();
+    let env_ti = std::env::var("TI_BIND").ok();
+    resolve_bind_override_with(
+        std::env::args().skip(1),
+        env_horsie.as_deref(),
+        env_ti.as_deref(),
+    )
+}
+
+pub fn resolve_bind_override_with<I, S>(
+    args: I,
+    horsie_bind_env: Option<&str>,
+    ti_bind_env: Option<&str>,
+) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cli_bind: Option<String> = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--bind" {
+            if let Some(val) = iter.next() {
+                cli_bind = Some(val.as_ref().to_string());
+            }
+        } else if let Some(val) = s.strip_prefix("--bind=") {
+            cli_bind = Some(val.to_string());
+        }
+    }
+    cli_bind
+        .or_else(|| horsie_bind_env.map(str::to_string))
+        .or_else(|| ti_bind_env.map(str::to_string))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerMode {
-    /// Automatically starts and connects to an in-process loopback `ti-server`.
+    /// Runs the embedded `horsie-server` in-process with zero TCP ports bound by default.
     #[default]
     Local,
-    /// Connects to an external/remote `ti-server` over HTTP/SSE.
+    /// Connects to an external/remote `horsie-server` over HTTP/SSE.
     Remote,
 }
 
@@ -30,11 +71,18 @@ pub struct ServerConnectionConfig {
     pub remote_url: String,
     #[serde(default)]
     pub remote_token: Option<String>,
-    /// Fixed address for Local mode's embedded server (e.g. "127.0.0.1:7420") so other devices
-    /// can reach it; `None` = a private random loopback port with a per-launch token.
+    /// Whether the optional Phone / Remote HTTP TCP listener is enabled in Local mode.
+    ///
+    /// - `None` on fresh install (no `local_listen_addr`): resolves to `false` (zero TCP ports).
+    /// - `None` on upgrade (persisted non-empty `local_listen_addr`): resolves to `true` so
+    ///   existing LAN/iOS setups continue working seamlessly.
+    /// - `Some(false)`: keeps zero-TCP mode while remembering `local_listen_addr` for later.
+    #[serde(default)]
+    pub remote_access_enabled: Option<bool>,
+    /// Fixed address for Local mode's optional remote TCP listener (e.g. "0.0.0.0:7421").
     #[serde(default)]
     pub local_listen_addr: Option<String>,
-    /// Bearer token for the fixed address; generated once and kept until regenerated.
+    /// Bearer token for the optional remote TCP listener; generated once and kept until regenerated.
     #[serde(default)]
     pub local_token: Option<String>,
 }
@@ -45,6 +93,7 @@ impl Default for ServerConnectionConfig {
             mode: ServerMode::Local,
             remote_url: String::new(),
             remote_token: None,
+            remote_access_enabled: None,
             local_listen_addr: None,
             local_token: None,
         }
@@ -66,41 +115,64 @@ impl ServerConnectionConfig {
             .filter(|a| !a.is_empty())
     }
 
-    /// Generates `local_token` if a fixed address needs one; returns true when it changed.
+    /// Returns whether the optional Phone / Remote TCP listener should be enabled in Local mode.
+    ///
+    /// Fresh installs (`remote_access_enabled: None` and no persisted `local_listen_addr`) default
+    /// to `false` (zero TCP ports bound). Upgraded installs with a persisted `local_listen_addr`
+    /// and `remote_access_enabled: None` default to `true` to preserve existing setups.
+    pub fn is_remote_access_enabled(&self) -> bool {
+        match self.remote_access_enabled {
+            Some(enabled) => enabled,
+            None => self.local_listen_addr().is_some(),
+        }
+    }
+
+    /// Returns the bind address string to display/use when remote access is enabled.
+    pub fn remote_listen_addr_or_default(&self) -> &str {
+        self.local_listen_addr()
+            .unwrap_or(DEFAULT_REMOTE_LISTEN_ADDR)
+    }
+
+    /// Parses the TCP bind address that should be started on boot, if any.
+    ///
+    /// An explicit `--bind` / `HORSIE_BIND` / `TI_BIND` override always wins.
+    pub fn startup_remote_bind_addr(
+        &self,
+        bind_override: Option<&str>,
+    ) -> anyhow::Result<Option<SocketAddr>> {
+        if let Some(raw) = bind_override.map(str::trim).filter(|a| !a.is_empty()) {
+            let addr: SocketAddr = raw.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid --bind address '{raw}' (expected host:port, e.g. 127.0.0.1:7421)"
+                )
+            })?;
+            return Ok(Some(addr));
+        }
+
+        if !self.is_remote_access_enabled() {
+            return Ok(None);
+        }
+
+        let raw = self.remote_listen_addr_or_default();
+        let addr: SocketAddr = raw.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid listen address '{raw}' (expected host:port, e.g. {DEFAULT_REMOTE_LISTEN_ADDR})"
+            )
+        })?;
+        Ok(Some(addr))
+    }
+
+    /// Generates `local_token` if remote access is enabled and needs one; returns true when it changed.
     pub fn ensure_local_token(&mut self) -> bool {
         let missing = self
             .local_token
             .as_deref()
             .is_none_or(|t| t.trim().is_empty());
-        if self.local_listen_addr().is_some() && missing {
+        if self.is_remote_access_enabled() && missing {
             self.local_token = Some(generate_local_token());
             return true;
         }
         false
-    }
-
-    /// How Local mode's embedded server binds and authenticates.
-    pub fn embedded_server_config(&self, data_dir: &Path) -> anyhow::Result<ServerConfig> {
-        let Some(addr) = self.local_listen_addr() else {
-            let token = format!("ti_local_{}", uuid::Uuid::new_v4().simple());
-            return Ok(ServerConfig::local_ephemeral(data_dir.to_path_buf(), Some(token)));
-        };
-        let bind_addr: SocketAddr = addr
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid listen address '{addr}' (expected host:port, e.g. 127.0.0.1:7420)"))?;
-        // A fixed address always requires the token, loopback or not.
-        let token = self
-            .local_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("listen address {bind_addr} has no token"))?;
-        Ok(ServerConfig {
-            bind_addr,
-            data_dir: data_dir.to_path_buf(),
-            token: Some(token.to_string()),
-            disable_auth: false,
-        })
     }
 }
 
@@ -202,12 +274,17 @@ mod tests {
     async fn start_embedded(
         config: &ServerConnectionConfig,
         data_dir: &Path,
-    ) -> anyhow::Result<horsie_server::ServerHandle> {
-        let srv_cfg = config.embedded_server_config(data_dir)?;
+    ) -> anyhow::Result<horsie_server::EmbeddedServerHandle> {
         let state = horsie_server::runtime::ServerState::initialize(data_dir.to_path_buf(), |_| {
             Vec::new()
         })?;
-        horsie_server::start_server_with_state(srv_cfg, state).await
+        let token = config
+            .local_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        horsie_server::start_embedded_server_with_state(state, data_dir, token, false)
     }
 
     fn free_loopback_addr() -> String {
@@ -216,8 +293,97 @@ mod tests {
     }
 
     async fn health_ok(base_url: &str, token: Option<&str>) -> bool {
-        let client = horsie_client::TiClient::new(base_url, token.map(str::to_string)).expect("client");
+        let client =
+            horsie_client::TiClient::new(base_url, token.map(str::to_string)).expect("client");
         client.health().await.is_ok()
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_zero_tcp() {
+        let mut config = ServerConnectionConfig::default();
+        assert!(!config.is_remote_access_enabled());
+        assert!(!config.ensure_local_token());
+        assert_eq!(config.local_token, None);
+        assert_eq!(
+            config.startup_remote_bind_addr(None).expect("resolve"),
+            None
+        );
+    }
+
+    #[test]
+    fn existing_persisted_bind_addr_upgrades_with_remote_access_enabled() {
+        let parsed: AppSettings = serde_json::from_str(
+            r#"{
+                "server": {
+                    "mode": "local",
+                    "local_listen_addr": "0.0.0.0:7421",
+                    "local_token": "legacy-token-123"
+                }
+            }"#,
+        )
+        .expect("parse legacy settings");
+
+        assert_eq!(parsed.server.remote_access_enabled, None);
+        assert!(parsed.server.is_remote_access_enabled());
+        assert_eq!(
+            parsed.server.local_listen_addr(),
+            Some("0.0.0.0:7421")
+        );
+        assert_eq!(
+            parsed.server.local_token.as_deref(),
+            Some("legacy-token-123")
+        );
+        assert_eq!(
+            parsed.server.startup_remote_bind_addr(None).expect("resolve"),
+            Some("0.0.0.0:7421".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn explicit_remote_access_false_stays_zero_tcp_while_remembering_addr() {
+        let config = ServerConnectionConfig {
+            mode: ServerMode::Local,
+            remote_access_enabled: Some(false),
+            local_listen_addr: Some("0.0.0.0:7421".to_string()),
+            local_token: Some("kept-token".to_string()),
+            ..Default::default()
+        };
+        assert!(!config.is_remote_access_enabled());
+        assert_eq!(config.local_listen_addr(), Some("0.0.0.0:7421"));
+        assert_eq!(
+            config.startup_remote_bind_addr(None).expect("resolve"),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_bind_override_forces_tcp_listener_startup() {
+        let config = ServerConnectionConfig {
+            mode: ServerMode::Local,
+            remote_access_enabled: Some(false),
+            local_listen_addr: None,
+            ..Default::default()
+        };
+
+        let from_flag = resolve_bind_override_with(["--bind", "127.0.0.1:7499"], None, None);
+        assert_eq!(from_flag.as_deref(), Some("127.0.0.1:7499"));
+        assert_eq!(
+            config
+                .startup_remote_bind_addr(from_flag.as_deref())
+                .expect("resolve"),
+            Some("127.0.0.1:7499".parse().unwrap())
+        );
+
+        let from_eq = resolve_bind_override_with(["--bind=127.0.0.1:7498"], None, None);
+        assert_eq!(from_eq.as_deref(), Some("127.0.0.1:7498"));
+
+        let from_horsie_env =
+            resolve_bind_override_with(Vec::<&str>::new(), Some("127.0.0.1:7497"), Some("127.0.0.1:7496"));
+        assert_eq!(from_horsie_env.as_deref(), Some("127.0.0.1:7497"));
+
+        let from_ti_env =
+            resolve_bind_override_with(Vec::<&str>::new(), None, Some("127.0.0.1:7496"));
+        assert_eq!(from_ti_env.as_deref(), Some("127.0.0.1:7496"));
     }
 
     #[tokio::test]
@@ -226,6 +392,7 @@ mod tests {
         let addr = free_loopback_addr();
         let mut settings = AppSettings::default();
         settings.server.local_listen_addr = Some(addr.clone());
+        assert!(settings.server.is_remote_access_enabled());
         assert!(settings.server.ensure_local_token());
         let token = settings.server.local_token.clone().expect("token generated");
         assert_eq!(token.len(), 64);
@@ -233,11 +400,24 @@ mod tests {
         settings.save(&dir).expect("save settings");
 
         let handle = start_embedded(&settings.server, &dir).await.expect("start");
-        assert_eq!(handle.local_addr.to_string(), addr);
-        let url = handle.base_url();
+        let bind_addr = settings
+            .server
+            .startup_remote_bind_addr(None)
+            .expect("resolve")
+            .expect("addr");
+        let bound = handle
+            .start_remote_listener(bind_addr)
+            .await
+            .expect("start listener");
+        assert_eq!(bound.to_string(), addr);
+        let url = handle.remote_base_url().await.expect("url");
         assert!(health_ok(&url, Some(&token)).await);
         assert!(!health_ok(&url, Some("wrong-token")).await);
         assert!(!health_ok(&url, None).await);
+        // In-process client always works regardless of remote listener state.
+        assert!(handle.client().health().await.is_ok());
+        assert!(handle.stop_remote_listener().await);
+        assert!(handle.client().health().await.is_ok());
         handle.shutdown().await.expect("shutdown");
 
         // A restart reloads the same token and binds the same address.
@@ -245,34 +425,15 @@ mod tests {
         assert!(!reloaded.ensure_local_token());
         assert_eq!(reloaded.local_token.as_deref(), Some(token.as_str()));
         let handle = start_embedded(&reloaded, &dir).await.expect("restart");
-        assert_eq!(handle.local_addr.to_string(), addr);
-        assert!(health_ok(&handle.base_url(), Some(&token)).await);
+        let bound = handle
+            .start_remote_listener(bind_addr)
+            .await
+            .expect("restart listener");
+        assert_eq!(bound.to_string(), addr);
+        let url = handle.remote_base_url().await.expect("url");
+        assert!(health_ok(&url, Some(&token)).await);
         handle.shutdown().await.expect("shutdown");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unset_address_keeps_ephemeral_loopback_with_a_fresh_token() {
-        let dir = temp_dir("local-ephemeral");
-        let mut config = ServerConnectionConfig::default();
-        assert!(!config.ensure_local_token());
-        assert_eq!(config.local_token, None);
-        let first = config.embedded_server_config(&dir).expect("config");
-        let second = config.embedded_server_config(&dir).expect("config");
-        assert!(first.bind_addr.ip().is_loopback());
-        assert_eq!(first.bind_addr.port(), 0);
-        assert!(first.token.is_some());
-        assert_ne!(first.token, second.token);
-    }
-
-    #[test]
-    fn fixed_address_without_a_token_is_refused() {
-        let dir = temp_dir("local-no-token");
-        let config = ServerConnectionConfig {
-            local_listen_addr: Some("0.0.0.0:7420".to_string()),
-            ..Default::default()
-        };
-        assert!(config.embedded_server_config(&dir).is_err());
     }
 }
