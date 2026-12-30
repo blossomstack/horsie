@@ -3,6 +3,7 @@ name = "horsie-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Headless HTTP/SSE daemon for Horsie"
 
 [lib]

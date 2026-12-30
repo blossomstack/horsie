@@ -1,0 +1,235 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version tag for dry-run (e.g. v0.1.0; defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cargo_version="$(
+            awk '
+              /^\[workspace\.package\]/ { in_section = 1; next }
+              /^\[/ { in_section = 0 }
+              in_section && $1 == "version" {
+                gsub(/"/, "", $3)
+                print $3
+                exit
+              }
+            ' Cargo.toml
+          )"
+          if [[ -z "${cargo_version}" ]]; then
+            echo "error: could not read [workspace.package].version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            expected_tag="v${cargo_version}"
+            if [[ "${tag}" != "${expected_tag}" ]]; then
+              echo "error: tag '${tag}' does not match Cargo.toml version '${expected_tag}'" >&2
+              exit 1
+            fi
+            is_release="true"
+            version="${cargo_version}"
+          else
+            input_version="${INPUT_VERSION}"
+            if [[ -n "${input_version}" ]]; then
+              tag="v${input_version#v}"
+              version="${input_version#v}"
+            else
+              tag="v${cargo_version}"
+              version="${cargo_version}"
+            fi
+            is_release="false"
+          fi
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "is_release=${is_release}" >> "${GITHUB_OUTPUT}"
+          echo "Prepared release metadata: tag=${tag} version=${version} is_release=${is_release}"
+
+  build-server:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: linux-x86_64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server-${{ matrix.target }}
+      - name: Build horsie-server
+        run: cargo build --locked --release -p horsie-server --bin horsie-server
+      - name: Package horsie-server
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          stage="dist/horsie-server-${TAG}-${TARGET}"
+          mkdir -p "${stage}"
+          cp target/release/horsie-server "${stage}/horsie-server"
+          chmod 0755 "${stage}/horsie-server"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/horsie-server-${TAG}-${TARGET}.tar.gz" "horsie-server-${TAG}-${TARGET}"
+          rm -rf "${stage}"
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horsie-server-${{ matrix.target }}
+          path: dist/horsie-server-*.tar.gz
+          if-no-files-found: error
+
+  build-macos-app:
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app-darwin-arm64
+      - name: Build horsie-app
+        run: cargo build --locked --release -p horsie-app --bin horsie
+      - name: Import Apple signing certificate (optional)
+        id: signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APPLE_CERTIFICATE_P12}" && -n "${APPLE_CERTIFICATE_PASSWORD}" && -n "${APPLE_SIGN_IDENTITY}" ]]; then
+            keychain_path="${RUNNER_TEMP}/release-signing.keychain-db"
+            cert_path="${RUNNER_TEMP}/release-cert.p12"
+            keychain_password="$(openssl rand -base64 32)"
+
+            echo -n "${APPLE_CERTIFICATE_P12}" | base64 --decode > "${cert_path}"
+            security create-keychain -p "${keychain_password}" "${keychain_path}"
+            security set-keychain-settings -lut 21600 "${keychain_path}"
+            security unlock-keychain -p "${keychain_password}" "${keychain_path}"
+            security import "${cert_path}" -k "${keychain_path}" -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
+            security list-keychains -d user -s "${keychain_path}" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain_path}" >/dev/null
+            rm -f "${cert_path}"
+
+            echo "has_cert=true" >> "${GITHUB_OUTPUT}"
+            echo "keychain_path=${keychain_path}" >> "${GITHUB_OUTPUT}"
+            echo "Configured Developer ID code signing"
+          else
+            echo "has_cert=false" >> "${GITHUB_OUTPUT}"
+            echo "No Apple signing secrets configured; using ad-hoc signing"
+          fi
+      - name: Package Horsie.app
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          HAS_CERT: ${{ steps.signing.outputs.has_cert }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          sign_identity="-"
+          if [[ "${HAS_CERT}" == "true" && -n "${APPLE_SIGN_IDENTITY}" ]]; then
+            sign_identity="${APPLE_SIGN_IDENTITY}"
+          fi
+          ./scripts/package-macos-app.sh \
+            --binary target/release/horsie \
+            --icon crates/app/assets/AppIcon.icns \
+            --version "${VERSION}" \
+            --out-dir dist/bundle \
+            --sign-identity "${sign_identity}" \
+            --archive "dist/Horsie-${TAG}-darwin-arm64.tar.gz"
+      - name: Clean up temporary keychain
+        if: always() && steps.signing.outputs.has_cert == 'true'
+        shell: bash
+        env:
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
+        run: |
+          rm -f "${RUNNER_TEMP}/release-cert.p12"
+          if [[ -n "${KEYCHAIN_PATH}" && -f "${KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${KEYCHAIN_PATH}"
+          fi
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Horsie-app-darwin-arm64
+          path: dist/Horsie-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build-server, build-macos-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true
