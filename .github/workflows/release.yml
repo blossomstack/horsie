@@ -167,7 +167,6 @@ jobs:
       - name: Package Horsie.app
         shell: bash
         env:
-          TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           HAS_CERT: ${{ steps.signing.outputs.has_cert }}
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
@@ -183,14 +182,66 @@ jobs:
             --version "${VERSION}" \
             --out-dir dist/bundle \
             --sign-identity "${sign_identity}" \
-            --archive "dist/Horsie-${TAG}-darwin-arm64.tar.gz"
-      - name: Clean up temporary keychain
-        if: always() && steps.signing.outputs.has_cert == 'true'
+            --skip-tarball
+      - name: Notarize and staple Horsie.app (optional)
+        shell: bash
+        env:
+          HAS_CERT: ${{ steps.signing.outputs.has_cert }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          if [[ "${HAS_CERT}" == "true" && -n "${APPLE_API_KEY_ID}" && -n "${APPLE_API_ISSUER_ID}" && -n "${APPLE_API_KEY_P8}" ]]; then
+            app_bundle="dist/bundle/Horsie.app"
+            key_path="${RUNNER_TEMP}/apple_api_key.p8"
+            zip_path="${RUNNER_TEMP}/Horsie-notarize.zip"
+
+            (
+              umask 077
+              printf '%s\n' "${APPLE_API_KEY_P8}" > "${key_path}"
+            )
+            chmod 600 "${key_path}"
+
+            rm -f "${zip_path}"
+            ditto -c -k --keepParent "${app_bundle}" "${zip_path}"
+
+            xcrun notarytool submit "${zip_path}" \
+              --key "${key_path}" \
+              --key-id "${APPLE_API_KEY_ID}" \
+              --issuer "${APPLE_API_ISSUER_ID}" \
+              --wait
+
+            xcrun stapler staple "${app_bundle}"
+            xcrun stapler validate "${app_bundle}"
+
+            codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+            spctl --assess --type execute --verbose=4 "${app_bundle}"
+          elif [[ "${HAS_CERT}" != "true" ]]; then
+            echo "::notice::Skipping Apple notarization because signing secrets are not configured."
+          else
+            echo "::notice::Skipping Apple notarization because Apple API key secrets are incomplete."
+          fi
+      - name: Create macOS app tarball
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          archive="dist/Horsie-${TAG}-darwin-arm64.tar.gz"
+          rm -f "${archive}"
+          COPYFILE_DISABLE=1 tar -C dist/bundle -czf "${archive}" Horsie.app
+          echo "Created archive ${archive}"
+      - name: Clean up temporary signing and notarization files
+        if: always()
         shell: bash
         env:
           KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
         run: |
-          rm -f "${RUNNER_TEMP}/release-cert.p12"
+          rm -f "${RUNNER_TEMP}/release-cert.p12" \
+            "${RUNNER_TEMP}/apple_api_key.p8" \
+            "${RUNNER_TEMP}/Horsie-notarize.zip"
           if [[ -n "${KEYCHAIN_PATH}" && -f "${KEYCHAIN_PATH}" ]]; then
             security delete-keychain "${KEYCHAIN_PATH}"
           fi
