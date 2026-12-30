@@ -422,15 +422,87 @@ async fn load_comms_attachment_from_disk(
     load_attachment_from_comms_dir(state, id).await
 }
 
+fn decode_inline_base64(encoded: &str) -> ApiResult<Vec<u8>> {
+    let trimmed = encoded.trim();
+    let cleaned: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(
+            trimmed
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .map(char::from)
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.as_bytes()))
+        .map_err(|e| ServerError::internal(format!("corrupt inline attachment payload: {e}")))
+}
+
+fn normalize_inline_mime_type(raw_mime: &str, bytes: &[u8], filename: &str) -> String {
+    let candidate = raw_mime
+        .split(';')
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !candidate.is_empty()
+        && candidate != DEFAULT_COMMS_MEDIA_TYPE
+        && axum::http::HeaderValue::from_str(&candidate).is_ok()
+    {
+        candidate
+    } else {
+        infer_safe_mime_type(bytes, filename)
+    }
+}
+
+async fn load_inline_comms_attachment_fallback(
+    state: &ServerState,
+    id: &str,
+) -> ApiResult<(CommsAttachmentMeta, Vec<u8>)> {
+    let store = state.store.clone();
+    let id_owned = id.to_string();
+    let found = tokio::task::spawn_blocking(move || store.find_comms_inline_attachment(&id_owned))
+        .await
+        .map_err(|e| ServerError::internal(format!("failed to join inline attachment task: {e}")))?
+        .map_err(ServerError::from)?;
+
+    let Some(att) = found else {
+        return Err(ServerError::not_found(format!("attachment not found: {id}")));
+    };
+
+    let bytes = decode_inline_base64(&att.data_base64)?;
+    let filename = sanitize_attachment_filename(Some(&att.filename));
+    let mime_type = normalize_inline_mime_type(&att.mime_type, &bytes, &filename);
+    let is_image = is_safe_raster_image_mime(&mime_type);
+    let meta = CommsAttachmentMeta {
+        id: att.id,
+        filename,
+        stored_name: String::new(),
+        mime_type,
+        size_bytes: bytes.len() as i64,
+        is_image,
+    };
+    Ok((meta, bytes))
+}
+
 /// Serves an uploaded Comms attachment (`GET /api/v1/comms/attachments/{id}`).
 pub async fn get_comms_attachment(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (meta, _file_path, bytes) = match load_comms_attachment_from_disk(&state, &id).await {
-        Ok(res) => res,
+    let (meta, bytes) = match load_comms_attachment_from_disk(&state, &id).await {
+        Ok((meta, _file_path, bytes)) => (meta, bytes),
         Err(err) if err.status == StatusCode::NOT_FOUND => {
-            load_session_attachment_fallback(&state, &id).await?
+            match load_session_attachment_fallback(&state, &id).await {
+                Ok((meta, _file_path, bytes)) => (meta, bytes),
+                Err(err) if err.status == StatusCode::NOT_FOUND => {
+                    load_inline_comms_attachment_fallback(&state, &id).await?
+                }
+                Err(err) => return Err(err),
+            }
         }
         Err(err) => return Err(err),
     };

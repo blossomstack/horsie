@@ -55,12 +55,12 @@ pub use cli_probe::{
 pub use comms::{
     COMMS_FEED_ITEMS_BACKFILL_MIGRATION, CheckedInsertOptions, CommsAttachmentRecord,
     CommsFeedItemRecord, DEFAULT_COMMS_LIST_LIMIT, INTER_SPACE_HOP_WINDOW_SECS,
-    InsertInterSpaceMessageError, InterSpaceMessageKind, InterSpaceMessageRecord,
-    MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, NewInterSpaceMessage,
-    SpaceBotInfo, extract_comms_attachments, extract_visible_text, format_compaction_body,
-    inter_space_record_to_feed_item, is_human_user_message, is_maintainer_bot_session_id,
-    is_silent_assistant_reply, is_synthetic_bot_user_message, parse_compacted_history_count,
-    parse_compacted_history_message,
+    InlineCommsAttachment, InsertInterSpaceMessageError, InterSpaceMessageKind,
+    InterSpaceMessageRecord, MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS,
+    MAX_INTER_SPACE_PAIR_HOPS, NewInterSpaceMessage, SpaceBotInfo, extract_comms_attachments,
+    extract_visible_text, format_compaction_body, inter_space_record_to_feed_item,
+    is_human_user_message, is_maintainer_bot_session_id, is_silent_assistant_reply,
+    is_synthetic_bot_user_message, parse_compacted_history_count, parse_compacted_history_message,
 };
 pub use core_tools::CoreToolsExtension;
 pub use mcp::{

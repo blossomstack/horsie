@@ -2216,3 +2216,232 @@ async fn coding_session_approval_creates_and_auto_dismisses_user_inbox_item() {
 
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn comms_get_attachment_serves_inline_base64_session_image() {
+    use base64::Engine as _;
+    use reqwest::header;
+
+    let dir = TempDir::new("ti-comms-inline-img");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let store = handle.state.store.clone();
+
+    let space = store
+        .create_space("InlinePhotos")
+        .expect("create space");
+    let bot = store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .expect("ensure bot");
+
+    let base_url = format!("http://{}", handle.local_addr);
+    let http = Client::new();
+
+    // 1. Persist a human message with an inline base64 JPEG (uppercase UUID like iOS sends,
+    //    source_path: None) and mirror it into comms_feed_items (simulating historical/live chat).
+    let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01];
+    let ios_att_id = "550E8400-E29B-41D4-A716-446655440000";
+    let mut img_msg = horsie_core::Message::new(
+        horsie_core::Role::User,
+        vec![
+            horsie_core::ContentBlock::Text {
+                text: "Look at this photo".to_string(),
+            },
+            horsie_core::ContentBlock::Image(horsie_core::ImageAttachment {
+                id: ios_att_id.to_string(),
+                media_type: "image/jpeg".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes),
+                filename: Some("photo.jpg".to_string()),
+                source_path: None,
+            }),
+        ],
+    );
+    img_msg.origin = Some(horsie_core::MESSAGE_ORIGIN_HUMAN.to_string());
+    store
+        .append_message(&bot.session_id, &img_msg)
+        .expect("append inline image message");
+    store
+        .backfill_comms_feed_from_history()
+        .expect("backfill comms feed");
+
+    // Verify feed item advertises the attachment URL with the uppercase UUID.
+    let feed = store
+        .list_comms_feed(Some(&space.id), None, 20)
+        .expect("list comms feed");
+    let feed_item = feed
+        .iter()
+        .find(|item| item.id == img_msg.id)
+        .expect("mirrored comms feed item");
+    assert_eq!(feed_item.attachments.len(), 1);
+    assert_eq!(feed_item.attachments[0].id, ios_att_id);
+    assert_eq!(
+        feed_item.attachments[0].url,
+        format!("/api/v1/comms/attachments/{ios_att_id}")
+    );
+    assert!(feed_item.attachments[0].is_image);
+
+    // Fetch via GET /api/v1/comms/attachments/{id} -> 200 OK with exact decoded bytes & headers.
+    let get_jpeg = http
+        .get(format!("{base_url}/api/v1/comms/attachments/{ios_att_id}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get inline jpeg");
+    assert_eq!(get_jpeg.status().as_u16(), 200);
+    assert_eq!(
+        get_jpeg.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
+    assert_eq!(
+        get_jpeg
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        get_jpeg.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=3600"
+    );
+    let jpeg_disp = get_jpeg
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(jpeg_disp, "inline; filename=\"photo.jpg\"");
+    assert_eq!(
+        get_jpeg.bytes().await.expect("read jpeg bytes").as_ref(),
+        jpeg_bytes.as_slice()
+    );
+
+    // 2. Non-raster inline image (SVG) must never be served with inline disposition.
+    let svg_id = "660E8400-E29B-41D4-A716-446655440001";
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec();
+    let mut svg_msg = horsie_core::Message::new(
+        horsie_core::Role::User,
+        vec![horsie_core::ContentBlock::Image(
+            horsie_core::ImageAttachment {
+                id: svg_id.to_string(),
+                media_type: "image/svg+xml".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&svg_bytes),
+                filename: Some("vector.svg".to_string()),
+                source_path: None,
+            },
+        )],
+    );
+    svg_msg.origin = Some(horsie_core::MESSAGE_ORIGIN_HUMAN.to_string());
+    store
+        .append_message(&bot.session_id, &svg_msg)
+        .expect("append svg message");
+    store
+        .backfill_comms_feed_from_history()
+        .expect("backfill svg comms feed");
+
+    let get_svg = http
+        .get(format!("{base_url}/api/v1/comms/attachments/{svg_id}"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get inline svg");
+    assert_eq!(get_svg.status().as_u16(), 200);
+    assert_eq!(
+        get_svg
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let svg_disp = get_svg
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        svg_disp.starts_with("attachment;"),
+        "svg must never be served inline, got: {svg_disp}"
+    );
+    assert_eq!(
+        get_svg.bytes().await.expect("read svg bytes").as_ref(),
+        svg_bytes.as_slice()
+    );
+
+    // 3. Inline image in a message NOT mirrored into comms_feed_items returns 404.
+    let unmirrored_id = "770E8400-E29B-41D4-A716-446655440002";
+    let unmirrored_msg = horsie_core::Message::new(
+        horsie_core::Role::User,
+        vec![horsie_core::ContentBlock::Image(
+            horsie_core::ImageAttachment {
+                id: unmirrored_id.to_string(),
+                media_type: "image/jpeg".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes),
+                filename: Some("secret.jpg".to_string()),
+                source_path: None,
+            },
+        )],
+    );
+    store
+        .append_message(&bot.session_id, &unmirrored_msg)
+        .expect("append unmirrored message");
+    let get_unmirrored = http
+        .get(format!(
+            "{base_url}/api/v1/comms/attachments/{unmirrored_id}"
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get unmirrored image");
+    assert_eq!(get_unmirrored.status().as_u16(), 404);
+
+    // 4. Unknown attachment ID returns 404.
+    let get_unknown = http
+        .get(format!(
+            "{base_url}/api/v1/comms/attachments/880E8400-E29B-41D4-A716-446655440099"
+        ))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .expect("get unknown image");
+    assert_eq!(get_unknown.status().as_u16(), 404);
+
+    // 5. Invalid / path-traversal IDs return 400 or 404.
+    for bad in ["..%2F..%2Fetc%2Fpasswd", "bad.id", "a%2Fb"] {
+        let resp = http
+            .get(format!("{base_url}/api/v1/comms/attachments/{bad}"))
+            .bearer_auth("test-token")
+            .send()
+            .await
+            .expect("get invalid id");
+        assert!(
+            resp.status().as_u16() == 400 || resp.status().as_u16() == 404,
+            "unexpected status for invalid id {bad}: {}",
+            resp.status()
+        );
+    }
+
+    // 6. POST /api/v1/comms/send must reject an inline-only attachment ID with 400.
+    let send_inline_resp = http
+        .post(format!("{base_url}/api/v1/comms/send"))
+        .bearer_auth("test-token")
+        .json(&SendCommsMessageRequest::new(
+            None,
+            None,
+            None,
+            None,
+            "@InlinePhotos check".to_string(),
+            Some(vec![ios_att_id.to_string()]),
+        ))
+        .send()
+        .await
+        .expect("send with inline-only attachment id");
+    assert_eq!(send_inline_resp.status().as_u16(), 400);
+
+    let _ = handle.shutdown().await;
+}
