@@ -29,8 +29,9 @@ use crate::pages::{
     parse_ti_page_uri, safe_page_asset_cache_filename, section_choice_progress,
 };
 use crate::user_inbox::{
-    UrgencyTone, UserInboxState, UserInboxStatusFilter, kind_label, link_button_label,
-    should_show_urgency_pill, status_label, urgency_label, urgency_tone,
+    UrgencyTone, UserInboxState, UserInboxStatusFilter, format_approval_args_preview,
+    format_remaining_countdown, is_timed_out_note, kind_label, link_button_label,
+    should_show_urgency_pill, status_label, truncate_preview, urgency_label, urgency_tone,
 };
 use horsie_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
 use horsie_api::pages::{
@@ -1561,6 +1562,8 @@ pub struct TiApp {
     user_inbox: UserInboxState,
     user_inbox_space_select: Entity<SelectState<Vec<SpaceOption>>>,
     user_inbox_note_input: Entity<InputState>,
+    user_inbox_question_input: Entity<InputState>,
+    user_inbox_countdown_ticker_running: bool,
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
     messages: Vec<Message>,
@@ -2053,6 +2056,8 @@ impl TiApp {
         let user_inbox_note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Add a short resolution note (optional)...")
         });
+        let user_inbox_question_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type a response..."));
         let mut initial_user_inbox = UserInboxState::default();
         if let Some(ref c) = initial_client {
             if let Ok(resp) = runtime.block_on(c.list_user_inbox(None, None)) {
@@ -3048,6 +3053,24 @@ impl TiApp {
                 _ => {}
             },
         );
+        let sub_user_inbox_question = cx.subscribe_in(
+            &user_inbox_question_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(item_id) = this.user_inbox.active_question_item_id.clone() {
+                        if this.user_inbox.synced_question_input_item_id.as_deref()
+                            == Some(item_id.as_str())
+                        {
+                            let val = input.read(cx).value().to_string();
+                            this.user_inbox.set_question_draft(&item_id, val);
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            },
+        );
         let sub_comms_composer = cx.subscribe_in(
             &comms_composer_input,
             window,
@@ -3540,6 +3563,8 @@ impl TiApp {
             user_inbox: initial_user_inbox,
             user_inbox_space_select,
             user_inbox_note_input,
+            user_inbox_question_input,
+            user_inbox_countdown_ticker_running: false,
             sessions,
             active_session,
             messages,
@@ -3752,6 +3777,7 @@ impl TiApp {
                 sub_comms_space,
                 sub_user_inbox_space,
                 sub_user_inbox_note,
+                sub_user_inbox_question,
                 sub_comms_composer,
                 sub_cc_cand,
                 sub_cc_def_model,
@@ -9744,6 +9770,7 @@ impl TiApp {
         self.usage_dropdown_open = false;
         self.active_view = ActiveView::UserInbox;
         self.refresh_user_inbox(cx);
+        self.start_user_inbox_countdown_ticker(cx);
         cx.notify();
     }
 
@@ -9761,12 +9788,196 @@ impl TiApp {
                 self.user_inbox.replace_items(resp.items, resp.open_count);
                 let items_snapshot = self.user_inbox.items.clone();
                 self.prefetch_user_inbox_avatars(&items_snapshot, cx);
+                self.start_user_inbox_countdown_ticker(cx);
             }
             Err(err) => {
                 self.user_inbox.loading = false;
                 self.user_inbox.error = Some(format!("Failed to load inbox: {err}"));
             }
         }
+        cx.notify();
+    }
+
+    fn start_user_inbox_countdown_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.user_inbox_countdown_ticker_running
+            || self.active_view != ActiveView::UserInbox
+            || !self.user_inbox.has_open_expiring_items()
+        {
+            return;
+        }
+        self.user_inbox_countdown_ticker_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let should_continue = app.active_view == ActiveView::UserInbox
+                            && app.user_inbox.has_open_expiring_items();
+                        if !should_continue {
+                            app.user_inbox_countdown_ticker_running = false;
+                        } else {
+                            cx.notify();
+                        }
+                        should_continue
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn activate_user_inbox_question_input(
+        &mut self,
+        item_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.user_inbox.question_draft(&item_id).to_string();
+        self.user_inbox.active_question_item_id = Some(item_id.clone());
+        self.user_inbox.synced_question_input_item_id = Some(item_id);
+        self.user_inbox_question_input.update(cx, |state, cx| {
+            state.set_value(draft, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn flush_pending_user_inbox_question_input_sync(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.user_inbox.active_question_item_id.clone();
+        if target == self.user_inbox.synced_question_input_item_id {
+            return;
+        }
+        let draft = target
+            .as_deref()
+            .map(|id| self.user_inbox.question_draft(id).to_string())
+            .unwrap_or_default();
+        self.user_inbox.synced_question_input_item_id = target;
+        self.user_inbox_question_input
+            .update(cx, |state, cx| state.set_value(draft, window, cx));
+    }
+
+    fn submit_user_inbox_approval(
+        &mut self,
+        item_id: String,
+        request_id: String,
+        decision: ApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if self.user_inbox.submitting_item_ids.contains(&item_id) {
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            self.user_inbox.error = Some("Not connected to server.".to_string());
+            cx.notify();
+            return;
+        };
+        self.user_inbox.submitting_item_ids.insert(item_id.clone());
+        self.user_inbox.error = None;
+        let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        self.runtime.spawn(async move {
+            let res = client
+                .submit_approval_decision(&request_id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|err| {
+                    tracing::warn!(request_id = %request_id, error = %err, "inbox submit_approval_decision failed");
+                    format!("Failed to submit approval decision: {err}")
+                });
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    app.user_inbox.submitting_item_ids.remove(&item_id);
+                    app.user_inbox.error = Some(msg);
+                    cx.notify();
+                }
+                Err(_) => {
+                    app.user_inbox.submitting_item_ids.remove(&item_id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn submit_user_inbox_question(
+        &mut self,
+        item_id: String,
+        request_id: String,
+        declined: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.user_inbox.submitting_item_ids.contains(&item_id) {
+            return;
+        }
+        let Some(client) = self.server_client.clone() else {
+            self.user_inbox.error = Some("Not connected to server.".to_string());
+            cx.notify();
+            return;
+        };
+        let (selected, freeform) = if declined {
+            (Vec::new(), None)
+        } else {
+            if self.user_inbox.active_question_item_id.as_deref() == Some(item_id.as_str())
+                && self.user_inbox.synced_question_input_item_id.as_deref()
+                    == Some(item_id.as_str())
+            {
+                let current_val = self.user_inbox_question_input.read(cx).value().to_string();
+                self.user_inbox.set_question_draft(&item_id, current_val);
+            }
+            self.user_inbox.take_question_submission(&item_id)
+        };
+        self.user_inbox.submitting_item_ids.insert(item_id.clone());
+        self.user_inbox.error = None;
+        let payload = SubmitQuestionAnswerRequest::new(selected, freeform, declined);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        self.runtime.spawn(async move {
+            let res = client
+                .submit_question_answer(&request_id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|err| {
+                    tracing::warn!(request_id = %request_id, error = %err, "inbox submit_question_answer failed");
+                    format!("Failed to submit question answer: {err}")
+                });
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => {
+                    app.user_inbox.clear_item_ephemeral_state(&item_id);
+                    app.user_inbox.synced_question_input_item_id = None;
+                    app.user_inbox.sync_active_question_item();
+                    cx.notify();
+                }
+                Ok(Err(msg)) => {
+                    app.user_inbox.submitting_item_ids.remove(&item_id);
+                    app.user_inbox.error = Some(msg);
+                    cx.notify();
+                }
+                Err(_) => {
+                    app.user_inbox.submitting_item_ids.remove(&item_id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -9851,11 +10062,30 @@ impl TiApp {
         cx.notify();
     }
 
-    fn handle_user_inbox_updated(&mut self, open_count: Option<u64>, cx: &mut Context<Self>) {
-        if let Some(count) = open_count {
-            self.user_inbox.set_open_count(count);
+    fn handle_user_inbox_updated(
+        &mut self,
+        event: Option<horsie_api::events::UserInboxUpdatedEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ev) = event {
+            if let Some(item) = ev.item {
+                let avatar_snapshot = vec![item.clone()];
+                self.user_inbox.upsert_item(item);
+                self.user_inbox.set_open_count(ev.open_count);
+                self.prefetch_user_inbox_avatars(&avatar_snapshot, cx);
+                self.start_user_inbox_countdown_ticker(cx);
+                cx.notify();
+                return;
+            }
+            self.user_inbox.set_open_count(ev.open_count);
+            if self.active_view == ActiveView::UserInbox {
+                self.refresh_user_inbox(cx);
+            } else {
+                cx.notify();
+            }
+            return;
         }
-        if self.active_view == ActiveView::UserInbox || open_count.is_none() {
+        if self.active_view == ActiveView::UserInbox {
             self.refresh_user_inbox(cx);
         } else {
             cx.notify();
@@ -9879,7 +10109,9 @@ impl TiApp {
         let is_loading = self.user_inbox.loading;
         let error_msg = self.user_inbox.error.clone();
         let active_note_item_id = self.user_inbox.active_note_item_id.clone();
+        let active_question_item_id = self.user_inbox.active_question_item_id.clone();
         let busy_item_id = self.user_inbox.busy_item_id.clone();
+        let now_utc = chrono::Utc::now();
 
         let header = div()
             .px_5()
@@ -10084,8 +10316,31 @@ impl TiApp {
                 .map(|item| {
                     let item_id = item.id.clone();
                     let is_busy = busy_item_id.as_deref() == Some(item_id.as_str());
+                    let is_submitting = self.user_inbox.submitting_item_ids.contains(&item_id);
                     let is_open = matches!(item.status, UserInboxStatus::Open);
                     let is_note_open = active_note_item_id.as_deref() == Some(item_id.as_str());
+                    let live_approval = if is_open {
+                        item.pending_approval.clone()
+                    } else {
+                        None
+                    };
+                    let live_question = if is_open {
+                        item.pending_question.clone()
+                    } else {
+                        None
+                    };
+                    let has_live_inline = live_approval.is_some() || live_question.is_some();
+                    let is_timed_out_history =
+                        !is_open && is_timed_out_note(item.resolution_note.as_deref());
+                    let expires_countdown = if is_open && live_approval.is_some() {
+                        item.expires_at
+                            .as_deref()
+                            .and_then(|ts| format_remaining_countdown(ts, now_utc))
+                    } else {
+                        None
+                    };
+                    let is_approval_expanded =
+                        self.user_inbox.expanded_approval_ids.contains(&item_id);
                     let (urg_bg, urg_fg, urg_border) = match urgency_tone(&item.urgency) {
                         UrgencyTone::Red => (
                             gpui::rgba(0xf8514922),
@@ -10174,6 +10429,13 @@ impl TiApp {
                     let id_note_save = item_id.clone();
                     let id_dismiss = item_id.clone();
                     let id_reopen = item_id.clone();
+                    let card_border_color: gpui::Hsla = if live_approval.is_some() {
+                        rgb(0xd29922).into()
+                    } else if live_question.is_some() {
+                        theme.primary
+                    } else {
+                        theme.border
+                    };
 
                     div()
                         .id(SharedString::from(format!("user-inbox-card-{item_id}")))
@@ -10181,7 +10443,7 @@ impl TiApp {
                         .rounded_lg()
                         .bg(theme.sidebar)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(card_border_color)
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -10230,7 +10492,22 @@ impl TiApp {
                                             )
                                         })
                                         .when(!is_open, |el| {
-                                            el.child(
+                                            el.when(is_timed_out_history, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(theme.secondary)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Timed out"),
+                                                )
+                                            })
+                                            .child(
                                                 div()
                                                     .px_2()
                                                     .py(px(1.0))
@@ -10252,7 +10529,7 @@ impl TiApp {
                                 .text_color(theme.foreground)
                                 .child(item.title.clone()),
                         )
-                        .when(!summary_md.trim().is_empty(), |el| {
+                        .when(!has_live_inline && !summary_md.trim().is_empty(), |el| {
                             el.child(
                                 div()
                                     .text_xs()
@@ -10264,19 +10541,570 @@ impl TiApp {
                                     )),
                             )
                         })
-                        .when_some(resolution_note, |el, note| {
+                        .when_some(live_approval, |el, req| {
+                            let full_args =
+                                format_approval_args_preview(&req.tool_name, &req.arguments);
+                            let (compact_preview, is_truncated) =
+                                truncate_preview(&full_args, 140);
+                            let source_badge = match req.source {
+                                horsie_api::common::PolicyDecisionSource::Rule => "Policy check",
+                                horsie_api::common::PolicyDecisionSource::Classifier => {
+                                    "Safety classifier"
+                                }
+                                horsie_api::common::PolicyDecisionSource::CircuitBreaker => {
+                                    "Circuit breaker"
+                                }
+                                horsie_api::common::PolicyDecisionSource::User => "Approval",
+                            };
+                            let countdown_is_expired =
+                                expires_countdown.as_deref() == Some("Timed out");
+                            let toggle_id = item_id.clone();
+                            let id_allow = item_id.clone();
+                            let req_allow = req.id.clone();
+                            let id_session = item_id.clone();
+                            let req_session = req.id.clone();
+                            let id_deny = item_id.clone();
+                            let req_deny = req.id.clone();
+                            let session_url = format!("horsie://session/{}", req.session_id);
+                            let reason_text = req.reason.clone();
+                            let show_reason = !reason_text.trim().is_empty();
+
                             el.child(
                                 div()
-                                    .px_3()
-                                    .py_2()
+                                    .p_3()
                                     .rounded_md()
-                                    .bg(theme.secondary)
+                                    .bg(theme.background)
                                     .border_1()
-                                    .border_color(theme.border)
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child(format!("Note: {note}")),
+                                    .border_color(gpui::rgba(0xd2992255))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .child(format!(
+                                                                "Tool: `{}`",
+                                                                req.tool_name
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0xd29922))
+                                                            .child(source_badge),
+                                                    ),
+                                            )
+                                            .when_some(expires_countdown, |el, label| {
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(if countdown_is_expired {
+                                                            gpui::rgba(0xf8514922)
+                                                        } else {
+                                                            gpui::rgba(0xd2992222)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if countdown_is_expired {
+                                                            gpui::rgba(0xf8514955)
+                                                        } else {
+                                                            gpui::rgba(0xd2992255)
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if countdown_is_expired {
+                                                            gpui::Hsla::from(rgb(0xf85149))
+                                                        } else {
+                                                            gpui::Hsla::from(rgb(0xd29922))
+                                                        })
+                                                        .child(label),
+                                                )
+                                            }),
+                                    )
+                                    .when(show_reason, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(reason_text),
+                                        )
+                                    })
+                                    .when(!full_args.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "user-inbox-approval-toggle-{toggle_id}"
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .hover(|s| s.text_color(theme.foreground))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.user_inbox
+                                                                    .toggle_approval_expanded(
+                                                                        &toggle_id,
+                                                                    );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(if is_approval_expanded {
+                                                                IconName::ChevronDown
+                                                            } else {
+                                                                IconName::ChevronRight
+                                                            })
+                                                            .xsmall()
+                                                            .text_color(theme.muted_foreground),
+                                                        )
+                                                        .child(if is_approval_expanded {
+                                                            "Hide details"
+                                                        } else {
+                                                            "Show details"
+                                                        }),
+                                                )
+                                                .when(!is_approval_expanded, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .truncate()
+                                                            .child(if is_truncated {
+                                                                compact_preview
+                                                            } else {
+                                                                full_args
+                                                                    .lines()
+                                                                    .next()
+                                                                    .unwrap_or("")
+                                                                    .to_string()
+                                                            }),
+                                                    )
+                                                })
+                                                .when(is_approval_expanded, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px_2p5()
+                                                            .py_2()
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_xs()
+                                                            .text_color(theme.foreground)
+                                                            .child(full_args),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .pt_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "user-inbox-approve-once-{item_id}"
+                                                        )))
+                                                        .primary()
+                                                        .small()
+                                                        .label(if is_submitting {
+                                                            "Submitting…"
+                                                        } else {
+                                                            "Allow"
+                                                        })
+                                                        .disabled(is_submitting)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.submit_user_inbox_approval(
+                                                                    id_allow.clone(),
+                                                                    req_allow.clone(),
+                                                                    ApprovalDecision::AllowOnce,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "user-inbox-approve-session-{item_id}"
+                                                        )))
+                                                        .outline()
+                                                        .small()
+                                                        .label("Allow for session")
+                                                        .disabled(is_submitting)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.submit_user_inbox_approval(
+                                                                    id_session.clone(),
+                                                                    req_session.clone(),
+                                                                    ApprovalDecision::AllowForSession,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "user-inbox-deny-{item_id}"
+                                                        )))
+                                                        .danger()
+                                                        .small()
+                                                        .label("Deny")
+                                                        .disabled(is_submitting)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.submit_user_inbox_approval(
+                                                                    id_deny.clone(),
+                                                                    req_deny.clone(),
+                                                                    ApprovalDecision::Deny(
+                                                                        "User denied tool execution"
+                                                                            .to_string(),
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-open-session-appr-{item_id}"
+                                                )))
+                                                .ghost()
+                                                .small()
+                                                .label("Open session")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.handle_ti_link_url(
+                                                            &session_url,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                    ),
                             )
+                        })
+                        .when_some(live_question, |el, q| {
+                            let allow_multiple = q.allow_multiple;
+                            let show_freeform = q.allow_freeform || q.options.is_empty();
+                            let is_active_freeform =
+                                active_question_item_id.as_deref() == Some(item_id.as_str());
+                            let selected_set = self
+                                .user_inbox
+                                .selected_question_options
+                                .get(&item_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let saved_draft = self.user_inbox.question_draft(&item_id).to_string();
+                            let has_answer =
+                                !selected_set.is_empty() || !saved_draft.trim().is_empty();
+                            let hint = if !q.options.is_empty() && allow_multiple {
+                                "Select one or more"
+                            } else if !q.options.is_empty() {
+                                "Select one"
+                            } else {
+                                "Type a response"
+                            };
+                            let id_submit = item_id.clone();
+                            let req_submit = q.id.clone();
+                            let id_decline = item_id.clone();
+                            let req_decline = q.id.clone();
+                            let id_activate = item_id.clone();
+                            let session_url = format!("horsie://session/{}", q.session_id);
+
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.45))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child("Question"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(hint),
+                                            ),
+                                    )
+                                    .when(!q.prompt.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(self.markdown_view(
+                                                    SharedString::from(format!(
+                                                        "user-inbox-q-prompt-{item_id}"
+                                                    )),
+                                                    SharedString::from(q.prompt.clone()),
+                                                    cx,
+                                                )),
+                                        )
+                                    })
+                                    .when(!q.options.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(q.options.iter().enumerate().map(
+                                                    |(idx, opt)| {
+                                                        let selected =
+                                                            selected_set.contains(&opt.id);
+                                                        let opt_id = opt.id.clone();
+                                                        let opt_label = opt.label.clone();
+                                                        let opt_desc = opt.description.clone();
+                                                        let click_item_id = item_id.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "user-inbox-qopt-{item_id}-{idx}-{}",
+                                                                opt.id
+                                                            )))
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .bg(if selected {
+                                                                theme.primary.opacity(0.15)
+                                                            } else {
+                                                                theme.secondary
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if selected {
+                                                                theme.primary
+                                                            } else {
+                                                                theme.border
+                                                            })
+                                                            .hover(|s| {
+                                                                s.border_color(theme.primary)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.user_inbox
+                                                                        .click_question_option(
+                                                                            &click_item_id,
+                                                                            &opt_id,
+                                                                            allow_multiple,
+                                                                        );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(theme.foreground)
+                                                                    .child(opt_label),
+                                                            )
+                                                            .when_some(opt_desc, |d, desc| {
+                                                                d.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(desc),
+                                                                )
+                                                            })
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .when(show_freeform, |el| {
+                                        if is_active_freeform {
+                                            el.child(
+                                                Input::new(&self.user_inbox_question_input).small(),
+                                            )
+                                        } else {
+                                            let preview = if saved_draft.trim().is_empty() {
+                                                "Type a custom response...".to_string()
+                                            } else {
+                                                saved_draft
+                                            };
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "user-inbox-q-input-activate-{id_activate}"
+                                                    )))
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded_md()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.primary))
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.activate_user_inbox_question_input(
+                                                                id_activate.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(preview),
+                                            )
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .pt_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "user-inbox-q-submit-{item_id}"
+                                                        )))
+                                                        .primary()
+                                                        .small()
+                                                        .label(if is_submitting {
+                                                            "Submitting…"
+                                                        } else {
+                                                            "Submit"
+                                                        })
+                                                        .disabled(is_submitting || !has_answer)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.submit_user_inbox_question(
+                                                                    id_submit.clone(),
+                                                                    req_submit.clone(),
+                                                                    false,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "user-inbox-q-decline-{item_id}"
+                                                        )))
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Decline")
+                                                        .disabled(is_submitting)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.submit_user_inbox_question(
+                                                                    id_decline.clone(),
+                                                                    req_decline.clone(),
+                                                                    true,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "user-inbox-open-session-q-{item_id}"
+                                                )))
+                                                .ghost()
+                                                .small()
+                                                .label("Open session")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.handle_ti_link_url(
+                                                            &session_url,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when_some(resolution_note, |el, note| {
+                            if is_timed_out_history {
+                                el
+                            } else {
+                                el.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(format!("Note: {note}")),
+                                )
+                            }
                         })
                         .when(is_open && is_note_open, |el| {
                             el.child(
@@ -10326,115 +11154,118 @@ impl TiApp {
                                     ),
                             )
                         })
-                        .child(
-                            div()
-                                .pt_1()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(div().flex().items_center().gap_2().when_some(
-                                    link_opt,
-                                    |el, url| {
-                                        let label = link_button_label(&url);
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "user-inbox-link-{item_id}"
-                                            )))
-                                            .outline()
-                                            .small()
-                                            .label(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.handle_ti_link_url(&url, window, cx);
-                                            })),
-                                        )
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .when(is_open, |el| {
+                        .when(!has_live_inline, |el| {
+                            el.child(
+                                div()
+                                    .pt_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(div().flex().items_center().gap_2().when_some(
+                                        link_opt,
+                                        |el, url| {
+                                            let label = link_button_label(&url);
                                             el.child(
                                                 Button::new(SharedString::from(format!(
-                                                    "user-inbox-dismiss-{id_dismiss}"
-                                                )))
-                                                .ghost()
-                                                .small()
-                                                .label("Dismiss")
-                                                .disabled(is_busy)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let note = this
-                                                        .user_inbox
-                                                        .take_note_draft(&id_dismiss);
-                                                    this.resolve_user_inbox_item(
-                                                        id_dismiss.clone(),
-                                                        "dismissed",
-                                                        note,
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-add-note-{id_note_toggle}"
-                                                )))
-                                                .ghost()
-                                                .small()
-                                                .icon(gpui_kit::assets::IconName::Pencil)
-                                                .tooltip("Add note & Done")
-                                                .disabled(is_busy)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.open_user_inbox_note_editor(
-                                                            id_note_toggle.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-done-{id_done}"
-                                                )))
-                                                .primary()
-                                                .small()
-                                                .label("Done")
-                                                .disabled(is_busy)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let note =
-                                                        this.user_inbox.take_note_draft(&id_done);
-                                                    this.resolve_user_inbox_item(
-                                                        id_done.clone(),
-                                                        "done",
-                                                        note,
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
-                                        })
-                                        .when(!is_open, |el| {
-                                            el.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-reopen-{id_reopen}"
+                                                    "user-inbox-link-{item_id}"
                                                 )))
                                                 .outline()
                                                 .small()
-                                                .label("Reopen")
-                                                .disabled(is_busy)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.reopen_user_inbox_item(
-                                                        id_reopen.clone(),
-                                                        cx,
-                                                    );
+                                                .label(label)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.handle_ti_link_url(&url, window, cx);
                                                 })),
                                             )
-                                        }),
-                                ),
-                        )
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(is_open, |el| {
+                                                el.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "user-inbox-dismiss-{id_dismiss}"
+                                                    )))
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Dismiss")
+                                                    .disabled(is_busy)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let note = this
+                                                            .user_inbox
+                                                            .take_note_draft(&id_dismiss);
+                                                        this.resolve_user_inbox_item(
+                                                            id_dismiss.clone(),
+                                                            "dismissed",
+                                                            note,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "user-inbox-add-note-{id_note_toggle}"
+                                                    )))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(gpui_kit::assets::IconName::Pencil)
+                                                    .tooltip("Add note & Done")
+                                                    .disabled(is_busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_user_inbox_note_editor(
+                                                                id_note_toggle.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "user-inbox-done-{id_done}"
+                                                    )))
+                                                    .primary()
+                                                    .small()
+                                                    .label("Done")
+                                                    .disabled(is_busy)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let note = this
+                                                            .user_inbox
+                                                            .take_note_draft(&id_done);
+                                                        this.resolve_user_inbox_item(
+                                                            id_done.clone(),
+                                                            "done",
+                                                            note,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                            })
+                                            .when(!is_open, |el| {
+                                                el.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "user-inbox-reopen-{id_reopen}"
+                                                    )))
+                                                    .outline()
+                                                    .small()
+                                                    .label("Reopen")
+                                                    .disabled(is_busy)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.reopen_user_inbox_item(
+                                                            id_reopen.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect();
@@ -15032,7 +15863,7 @@ impl TiApp {
                         self.handle_comms_feed_item_created(e.item, cx);
                     }
                     ServerEvent::UserInboxUpdated(e) => {
-                        self.handle_user_inbox_updated(Some(e.open_count), cx);
+                        self.handle_user_inbox_updated(Some(e), cx);
                     }
                     ServerEvent::IssueUpdated(e) => {
                         let issue = from_api_issue(e.issue);
@@ -30302,6 +31133,9 @@ impl Render for TiApp {
         }
         if self.active_page_viewer.is_some() {
             self.flush_pending_page_input_sync(window, cx);
+        }
+        if self.active_view == ActiveView::UserInbox {
+            self.flush_pending_user_inbox_question_input_sync(window, cx);
         }
         let theme = cx.theme().clone();
         div()
