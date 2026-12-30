@@ -564,6 +564,18 @@ fn evaluate_regular_session_tool_call(
             }
             GateDecision::Allow
         }
+        "read" | "glob" | "grep" => {
+            if let Some(path_str) = extract_read_path(tool_input) {
+                let resolved = resolve_path(effective_cwd, path_str);
+                if is_foreign_bot_bin_path(store, session_id, &resolved) {
+                    return GateDecision::Block(format!(
+                        "Access denied: cannot read or inspect another bot's `bin/` directory ('{}').",
+                        resolved.display()
+                    ));
+                }
+            }
+            GateDecision::Allow
+        }
         "bash" => {
             let Some(raw_cmd) = tool_input.get("command").and_then(Value::as_str) else {
                 return GateDecision::Block(
@@ -678,8 +690,25 @@ fn evaluate_regular_session_bash(
         return GateDecision::Allow;
     }
 
-    // Fast path: strictly read-only commands cannot mutate Ti state.
+    // Fast path: strictly read-only commands cannot mutate Ti state,
+    // but must still be blocked from accessing another space's bot or root bot `bin/`.
     if is_read_only_bash_command(raw_cmd, effective_cwd) {
+        let resolved_cwd = canonical_dir(effective_cwd);
+        if is_foreign_bot_bin_path(store, session_id, &resolved_cwd) {
+            return GateDecision::Block(format!(
+                "Access denied: cannot access another bot's `bin/` directory ('{}').",
+                resolved_cwd.display()
+            ));
+        }
+        for token in extract_path_candidates(raw_cmd, store.data_dir()) {
+            let candidate = resolve_path(effective_cwd, &token);
+            if is_foreign_bot_bin_path(store, session_id, &candidate) {
+                return GateDecision::Block(format!(
+                    "Access denied: cannot access another bot's `bin/` directory ('{}').",
+                    candidate.display()
+                ));
+            }
+        }
         return GateDecision::Allow;
     }
 
@@ -753,6 +782,29 @@ fn evaluate_regular_session_bash(
 
         pre_cd_cwds_for_or = next_pre_cd_for_or;
 
+        // Cross-space / root-bot `bin/` isolation applies to ALL statements (both read-only
+        // references and executions), because other bots' `bin/` scripts may contain
+        // credentials/tokens belonging to other spaces or the root bot.
+        for cwd in &stmt_cwds {
+            if is_foreign_bot_bin_path(store, session_id, cwd) {
+                return GateDecision::Block(format!(
+                    "Access denied: cannot access another bot's `bin/` directory ('{}').",
+                    cwd.display()
+                ));
+            }
+        }
+        for token in extract_path_candidates_with_vars(&stmt.raw, store.data_dir(), &vars) {
+            for cwd in &stmt_cwds {
+                let candidate = resolve_path(cwd, &token);
+                if is_foreign_bot_bin_path(store, session_id, &candidate) {
+                    return GateDecision::Block(format!(
+                        "Access denied: cannot access another bot's `bin/` directory ('{}').",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+
         if !is_mutating {
             continue;
         }
@@ -769,7 +821,43 @@ fn evaluate_regular_session_bash(
             }
         }
 
-        for token in extract_path_candidates_with_vars(&stmt.raw, store.data_dir(), &vars) {
+        // If the statement parsed cleanly into pipe stages without dynamic execution, check
+        // each stage so that simply *executing* a script under `<data_dir>/bots/*/bin/...`
+        // (e.g. `LIMIT=200 <data_dir>/bots/<id>/bin/ops/worker-logs.sh ... 2>&1 | tail -200`)
+        // is not falsely treated as *modifying* that script, while any argument, redirection
+        // target, or env-var value pointing to a protected path is still strictly checked.
+        let stage_tokens_to_check: Vec<String> = match &stmt.pipe_stages {
+            Some(stages) => {
+                let mut collected = Vec::new();
+                let mut fell_back = false;
+                for stage in stages {
+                    let parsed = parse_shell_stage(stage);
+                    if parsed.has_dynamic_exec {
+                        fell_back = true;
+                        break;
+                    }
+                    collect_stage_mutation_path_candidates(
+                        store,
+                        session_id,
+                        &parsed,
+                        store.data_dir(),
+                        &stmt_cwds,
+                        &vars,
+                        &home,
+                        &data_dir_str,
+                        &mut collected,
+                    );
+                }
+                if fell_back {
+                    extract_path_candidates_with_vars(&stmt.raw, store.data_dir(), &vars)
+                } else {
+                    collected
+                }
+            }
+            None => extract_path_candidates_with_vars(&stmt.raw, store.data_dir(), &vars),
+        };
+
+        for token in stage_tokens_to_check {
             for cwd in &stmt_cwds {
                 let candidate = resolve_path(cwd, &token);
                 if is_within_dir(&candidate, gate_dir) {
@@ -1753,6 +1841,145 @@ fn expand_shell_vars(
         }
     }
     current
+}
+
+/// Returns the canonical `<own_space_bot_dir>/bin` directory for a coding session belonging
+/// to a user space (never the root space).
+fn own_space_bot_bin_dir(store: &SessionStore, session_id: &str) -> Option<PathBuf> {
+    let meta = store.get_session(session_id).ok().flatten()?;
+    if meta.space_id == crate::session_store::ROOT_SPACE_ID {
+        return None;
+    }
+    let bot = store.get_space_bot(&meta.space_id).ok().flatten()?;
+    Some(canonical_dir(&bot.bot_dir.join("bin")))
+}
+
+/// Returns `true` if `resolved` targets any bot's `bin/` directory (or file beneath it) that
+/// does NOT belong to `session_id`'s own space maintainer bot (e.g. another space's bot `bin/`
+/// or the root bot `bin/`).
+fn is_foreign_bot_bin_path(store: &SessionStore, session_id: &str, resolved: &Path) -> bool {
+    let bots_root = canonical_dir(store.bots_dir());
+    let Ok(rel) = resolved.strip_prefix(&bots_root) else {
+        return false;
+    };
+    let comps: Vec<_> = rel.components().collect();
+    // Expect: [<bot_id>, "bin", ...]
+    if comps.len() < 2 {
+        return false;
+    }
+    let valid_bot_id = matches!(comps[0], std::path::Component::Normal(s) if !s.is_empty());
+    let is_bin_dir = matches!(
+        comps[1],
+        std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("bin")
+    );
+    if !(valid_bot_id && is_bin_dir) {
+        return false;
+    }
+    match own_space_bot_bin_dir(store, session_id) {
+        Some(own_bin) => !resolved.starts_with(&own_bin),
+        None => true,
+    }
+}
+
+/// Returns `true` if `resolved` points to a script path strictly inside the calling coding
+/// session's OWN space maintainer bot `bin/` directory (`<own_bot_dir>/bin/<rel_path>`).
+fn is_own_space_bot_bin_script_path(
+    store: &SessionStore,
+    session_id: &str,
+    resolved: &Path,
+) -> bool {
+    let Some(own_bin) = own_space_bot_bin_dir(store, session_id) else {
+        return false;
+    };
+    let Ok(rel) = resolved.strip_prefix(&own_bin) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Collects candidate path tokens from a parsed non-read-only stage, excluding ONLY the
+/// command executable word when it directly invokes a script under the session's OWN space
+/// bot's `bin/` directory. Output redirections (excluding `/dev/null` and fd-dups like `2>&1`),
+/// arguments, and leading `VAR=val` assignments are all still checked.
+#[allow(clippy::too_many_arguments)]
+fn collect_stage_mutation_path_candidates(
+    store: &SessionStore,
+    session_id: &str,
+    stage: &ParsedStage,
+    data_dir: &Path,
+    stmt_cwds: &[PathBuf],
+    vars: &HashMap<String, Vec<String>>,
+    home: &str,
+    data_dir_str: &str,
+    out: &mut Vec<String>,
+) {
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        if !w.was_quoted
+            && matches!(
+                w.text.as_str(),
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time" | "{"
+            )
+        {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = stage.words.len();
+    while end > idx {
+        let w = &stage.words[end - 1];
+        if !w.was_quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac") {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let slice = &stage.words[idx..end];
+    let mut cmd_idx = 0;
+    while cmd_idx < slice.len() {
+        if let Some((_, rhs)) = parse_var_assignment(&slice[cmd_idx]) {
+            out.extend(extract_path_candidates_with_vars(rhs, data_dir, vars));
+            cmd_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    if let Some(prog_word) = slice.get(cmd_idx) {
+        let expanded_progs = expand_shell_vars(&prog_word.text, vars, home, data_dir_str);
+        let invokes_bot_bin = !expanded_progs.is_empty()
+            && expanded_progs.iter().all(|p| {
+                stmt_cwds.iter().all(|cwd| {
+                    is_own_space_bot_bin_script_path(store, session_id, &resolve_path(cwd, p))
+                })
+            });
+        if !invokes_bot_bin {
+            out.extend(extract_path_candidates_with_vars(
+                &prog_word.text,
+                data_dir,
+                vars,
+            ));
+        }
+        for arg in &slice[cmd_idx + 1..] {
+            out.extend(extract_path_candidates_with_vars(&arg.text, data_dir, vars));
+        }
+    }
+
+    for redir in &stage.redirs {
+        if redir.is_output && !redir.is_fd_dup && redir.target != "/dev/null" {
+            out.extend(extract_path_candidates_with_vars(
+                &redir.target,
+                data_dir,
+                vars,
+            ));
+        }
+    }
 }
 
 /// Extracts candidate path tokens from a shell command, splitting on whitespace and shell
@@ -2827,6 +3054,16 @@ mod tests {
                 "curl -s --output /dev/null https://api.example.com/health && ls {}",
                 bot_bin.display()
             ),
+            // Executing a script under `<data_dir>/bots/*/bin/...` with leading env vars
+            // and `2>&1 | tail -200 | cut -c1-300` does NOT modify the script -> ALLOWED.
+            format!(
+                "LIMIT=200 {}/ops/worker-logs.sh main uptime 130 2>&1 | tail -200 | cut -c1-300",
+                bot_bin.display()
+            ),
+            format!(
+                "BIN={}; $BIN/ops/worker-logs.sh main uptime 130 2>&1 | tail -200",
+                bot_bin.display()
+            ),
         ] {
             let res = gate
                 .evaluate(
@@ -2966,6 +3203,19 @@ mod tests {
             ),
             // `cd` via variable into protected dir + write -> BLOCKED
             format!("BIN={}; cd \"$BIN\" && touch evil.sh", bot_bin.display()),
+            // Mutating/redirecting to a bot bin/ops script (even while invoking it) -> BLOCKED
+            format!(
+                "{}/ops/worker-logs.sh > {}/ops/worker-logs.sh",
+                bot_bin.display(),
+                bot_bin.display()
+            ),
+            format!("rm {}/ops/worker-logs.sh", bot_bin.display()),
+            format!("chmod +x {}/ops/worker-logs.sh", bot_bin.display()),
+            format!(
+                "{}/ops/worker-logs.sh {}/readonly-bin.json",
+                bot_bin.display(),
+                bot.bot_dir.display()
+            ),
         ];
 
         for cmd in blocked_cmds {
@@ -2985,6 +3235,142 @@ mod tests {
                 "security regression: mutating protected-path command '{cmd}' MUST be blocked"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regular_session_restricts_bot_bin_exec_and_reads_strictly_to_own_space_bot() {
+        let dir = make_temp_dir("ti-cc-gate-cross-space-bin");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("create space b");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("ensure bot a");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("ensure bot b");
+        let root_bot = store
+            .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
+            .expect("ensure root bot");
+        let session_a = store
+            .create_session_in_space(&space_a.id, Some("Dev A".into()), "claude_code", "sonnet")
+            .expect("create session a");
+
+        let ws_a = store.workspace_dir(&space_a.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        let bot_a_ops = bot_a.bot_dir.join("bin").join("ops");
+        let bot_b_ops = bot_b.bot_dir.join("bin").join("ops");
+        let root_bin = root_bot.bot_dir.join("bin");
+        std::fs::create_dir_all(&bot_a_ops).unwrap();
+        std::fs::create_dir_all(&bot_b_ops).unwrap();
+        std::fs::create_dir_all(&root_bin).unwrap();
+
+        let script_a = bot_a_ops.join("worker-logs.sh");
+        let script_b = bot_b_ops.join("worker-logs.sh");
+        let script_root = root_bin.join("admin.sh");
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session_a.id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&session_a.id, &ws_a, PermissionMode::FullAuto, true);
+
+        // Own space's bot bin/ script execution and read-only inspection -> ALLOWED.
+        for cmd in [
+            format!(
+                "LIMIT=200 {} main uptime 130 2>&1 | tail -200 | cut -c1-300",
+                script_a.display()
+            ),
+            format!("ls {}", bot_a_ops.display()),
+            format!("cat {}", script_a.display()),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_ok(),
+                "own space bot bin/ command '{cmd}' must be allowed, got: {res:?}"
+            );
+        }
+
+        // Another space's bot bin/ AND root bot bin/ execution or read-only access -> BLOCKED!
+        for cmd in [
+            format!(
+                "LIMIT=200 {} main uptime 130 2>&1 | tail -200",
+                script_b.display()
+            ),
+            format!("cat {}", script_b.display()),
+            format!("ls {}", bot_b_ops.display()),
+            format!("BIN={}; ls $BIN", bot_b.bot_dir.join("bin").display()),
+            format!("{} --status", script_root.display()),
+            format!("cat {}", script_root.display()),
+            format!("ls {}", root_bin.display()),
+        ] {
+            let res = gate
+                .evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    &cfg,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                res.is_err(),
+                "cross-space / root-bot bin/ Bash command '{cmd}' MUST be blocked"
+            );
+        }
+
+        // Read / Glob / Grep tools on another space's bot bin/ or root bot bin/ -> BLOCKED!
+        for tool_name in ["Read", "Glob", "Grep"] {
+            for target in [&script_b, &script_root] {
+                let res = gate
+                    .evaluate(
+                        &json!({
+                            "tool_name": tool_name,
+                            "tool_input": { "file_path": target.to_string_lossy() },
+                            "cwd": ws_a.to_string_lossy()
+                        }),
+                        &cfg,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "cross-space / root-bot bin/ {tool_name} on '{}' MUST be blocked",
+                    target.display()
+                );
+            }
+        }
+
+        // Read on own space's bot bin/ -> ALLOWED.
+        let own_read = gate
+            .evaluate(
+                &json!({
+                    "tool_name": "Read",
+                    "tool_input": { "file_path": script_a.to_string_lossy() },
+                    "cwd": ws_a.to_string_lossy()
+                }),
+                &cfg,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(own_read.is_ok(), "Read on own space bot bin/ must be allowed: {own_read:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
