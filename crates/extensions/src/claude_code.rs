@@ -3,11 +3,7 @@ use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
     run_cli_capture,
 };
-use crate::mcp::{
-    DiscoveredMcpServer, McpManager, discover_mcp_servers_from_store,
-    mcp_transport_has_secret_handles,
-};
-use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, McpProxyConfig, prepare_bridge_context};
+use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::{EphemeralPluginDir, materialize_ephemeral_plugins_for_session};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
@@ -82,7 +78,6 @@ pub struct ClaudeCodeRuntime {
     store: Arc<SessionStore>,
     /// Confirms always-ask bridged calls ([`horsie_core::Tool::confirmation_required`]).
     agent: Arc<Agent>,
-    mcp_manager: Arc<McpManager>,
     extensions: Arc<ExtensionHost>,
     question_broker: Arc<QuestionBroker>,
     approval_broker: Arc<ApprovalBroker>,
@@ -101,14 +96,12 @@ impl ClaudeCodeRuntime {
     pub fn new(
         store: Arc<SessionStore>,
         agent: Arc<Agent>,
-        mcp_manager: Arc<McpManager>,
         config_resolver: ExternalAgentConfigResolver,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(2048);
         Arc::new_cyclic(|me| Self {
             store,
             agent: agent.clone(),
-            mcp_manager,
             extensions: agent.extensions.clone(),
             question_broker: agent.question_broker.clone(),
             approval_broker: agent.approval_broker.clone(),
@@ -316,37 +309,9 @@ impl ClaudeCodeRuntime {
             config.clone(),
             prior_history.to_vec(),
         );
-        let proxy_config = self
-            .mcp_manager
-            .resolve_session_scope(session_id)
-            .and_then(|(scope_id, plugins_dir)| {
-                let servers: Vec<DiscoveredMcpServer> =
-                    discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, false)
-                        .into_iter()
-                        .filter(|s| {
-                            s.enabled
-                                && s.name != "horsie"
-                                && mcp_transport_has_secret_handles(&s.transport)
-                        })
-                        .collect();
-                if servers.is_empty() {
-                    None
-                } else {
-                    Some(McpProxyConfig {
-                        scope_id,
-                        mcp_manager: self.mcp_manager.clone(),
-                        servers,
-                    })
-                }
-            });
-        let bridge = LocalMcpBridge::start_with_options(
-            prepared.bridge_tools,
-            tool_ctx,
-            Some(policy),
-            Some(gate),
-            proxy_config,
-        )
-        .await?;
+        let bridge =
+            LocalMcpBridge::start_with_gate(prepared.bridge_tools, tool_ctx, Some(policy), Some(gate))
+                .await?;
         let gate_plugin_dir =
             ClaudeCodeGatePluginDir::create_at(gate_dir_path, &bridge.gate_url(), bridge.gate_token())?;
         let mcp_bridge = Some(bridge);
@@ -434,7 +399,7 @@ impl ClaudeCodeRuntime {
             }
         }
         if let Some(ref bridge) = mcp_bridge
-            && (!bridge.tool_names().is_empty() || !bridge.proxied_server_names().is_empty())
+            && !bridge.tool_names().is_empty()
         {
             cmd.arg("--mcp-config").arg(bridge.config_path());
             if let Some(allowed) = bridge_allowed_tools(bridge.tool_names()) {
@@ -2214,7 +2179,6 @@ mod tests {
         let runtime = ClaudeCodeRuntime::new(
             store.clone(),
             Agent::new(extensions),
-            McpManager::new(store.clone()),
             resolver,
         );
         (store, runtime, session.id)
@@ -3424,12 +3388,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ask-1","
         });
 
         let agent = Agent::new(extensions);
-        let runtime = ClaudeCodeRuntime::new(
-            store.clone(),
-            agent.clone(),
-            McpManager::new(store.clone()),
-            resolver,
-        );
+        let runtime = ClaudeCodeRuntime::new(store.clone(), agent.clone(), resolver);
 
         // --- 1. Attended Ask mode (`--permission-mode manual` + `--allowedTools mcp__ti__*`) ---
         let mut agent_events = agent.subscribe();
@@ -3674,12 +3633,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-gate-1",
             extra_args: Vec::new(),
             background_task_timeout_secs: None,
         });
-        let runtime = ClaudeCodeRuntime::new(
-            store.clone(),
-            agent,
-            McpManager::new(store.clone()),
-            resolver,
-        );
+        let runtime = ClaudeCodeRuntime::new(store.clone(), agent, resolver);
 
         // --- 1. Maintainer bot in Full Auto (both attended and unattended) ---
         for unattended in [false, true] {
@@ -3886,12 +3840,7 @@ for _ in sys.stdin:
         });
 
         let agent = Agent::new(extensions);
-        let runtime = ClaudeCodeRuntime::new(
-            store.clone(),
-            agent.clone(),
-            McpManager::new(store.clone()),
-            resolver,
-        );
+        let runtime = ClaudeCodeRuntime::new(store.clone(), agent.clone(), resolver);
         let mut wakeups = wakeup_channel(&runtime);
         let mut agent_events = agent.subscribe();
         let mut rt_events = runtime.event_sender().subscribe();
