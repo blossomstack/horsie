@@ -267,7 +267,8 @@ DATA_DIR="$(normalize_path "$DATA_DIR")"
 assert_safe_test_data_dir "$DATA_DIR"
 
 if [ -z "$BINARY" ]; then
-    BINARY="$REPO_ROOT/target/$PROFILE/horsie"
+    TARGET_DIR="$(normalize_path "${CARGO_TARGET_DIR:-$REPO_ROOT/target}")"
+    BINARY="$TARGET_DIR/$PROFILE/horsie"
 else
     BINARY="$(normalize_path "$BINARY")"
 fi
