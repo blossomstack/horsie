@@ -1617,7 +1617,7 @@ impl Tool for TiBotsTool {
                     "readonly_bin_scripts": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "For update: explicit allowlist of read-only script basenames (no '/' or '..') permitted to execute from this bot's own `<bot_dir>/bin/` directory. Written to `<bot_dir>/readonly-bin.json`. Requires explicit user confirmation."
+                        "description": "For update: explicit allowlist of read-only script paths (clean relative paths under `<bot_dir>/bin/`, e.g. `ghs` or `ops/worker-logs.sh`) permitted to execute from this bot's own `<bot_dir>/bin/` directory. Written to `<bot_dir>/readonly-bin.json`. Requires explicit user confirmation."
                     }
                 },
                 "required": ["action"]
@@ -4286,8 +4286,8 @@ for raw in sys.stdin:
         );
         assert!(bots_tool.confirmation_required(&name_call).is_none());
 
-        // Invalid script names (with '/' or '..') are rejected.
-        for bad in ["../evil.sh", "sub/ghs", "..", "."] {
+        // Invalid script paths (traversal, absolute, empty segments, backslash) are rejected.
+        for bad in ["../evil.sh", "/abs/ghs", "ops//ghs", "ops/", "ops\\ghs", "..", "."] {
             let bad_res = bots_tool
                 .execute(
                     &ti_call(
