@@ -410,6 +410,10 @@ impl Drop for LocalMcpBridge {
     }
 }
 
+/// Default per-server MCP bridge timeout (10 minutes, in ms) so confirmation-gated
+/// Horsie MCP calls do not abort after Claude Code's 300s idle timeout.
+const DEFAULT_MCP_BRIDGE_TIMEOUT_MS: u64 = 600_000;
+
 fn write_temp_mcp_config(url: &str, bearer_token: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("horsie-mcp-bridge-{}.json", new_id()));
     let config = json!({
@@ -417,6 +421,7 @@ fn write_temp_mcp_config(url: &str, bearer_token: &str) -> Result<PathBuf> {
             "horsie": {
                 "type": "http",
                 "url": url,
+                "timeout": DEFAULT_MCP_BRIDGE_TIMEOUT_MS,
                 "headers": {
                     "Authorization": format!("Bearer {bearer_token}")
                 }
@@ -1424,6 +1429,10 @@ mod tests {
         let cfg_json: Value = serde_json::from_str(&cfg_text).expect("valid json");
         assert_eq!(cfg_json["mcpServers"]["horsie"]["type"], "http");
         assert_eq!(cfg_json["mcpServers"]["horsie"]["url"], bridge.url());
+        assert_eq!(
+            cfg_json["mcpServers"]["horsie"]["timeout"],
+            DEFAULT_MCP_BRIDGE_TIMEOUT_MS
+        );
 
         let client = reqwest::Client::new();
 

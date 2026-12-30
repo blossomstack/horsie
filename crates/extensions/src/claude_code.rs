@@ -57,13 +57,24 @@ pub type ParkedCliHandler = Arc<dyn Fn(&str, ParkedCliEvent) + Send + Sync>;
 const WOKEN_GRACE: Duration = Duration::from_secs(60);
 /// How long the CLI may sit idle without echoing a message Ti wrote before the turn ends anyway.
 const UNECHOED_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
-/// Default MCP tool timeout (10 minutes) matching the interactive approval window so
-/// confirmation-gated Horsie MCP calls do not time out after Claude Code's 60s default.
+/// Default MCP tool and idle timeout (10 minutes) matching the interactive approval window so
+/// confirmation-gated Horsie MCP calls do not time out after Claude Code's 60s tool timeout or
+/// 300s idle timeout defaults.
 const DEFAULT_MCP_TOOL_TIMEOUT_MS: &str = "600000";
 
-fn apply_mcp_tool_timeout_env(cmd: &mut Command, existing: Option<&std::ffi::OsStr>) {
-    if existing.is_none() {
+fn apply_mcp_tool_timeout_env(
+    cmd: &mut Command,
+    existing_timeout: Option<&std::ffi::OsStr>,
+    existing_idle_timeout: Option<&std::ffi::OsStr>,
+) {
+    if existing_timeout.is_none() {
         cmd.env("MCP_TOOL_TIMEOUT", DEFAULT_MCP_TOOL_TIMEOUT_MS);
+    }
+    if existing_idle_timeout.is_none() {
+        cmd.env(
+            "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
+            DEFAULT_MCP_TOOL_TIMEOUT_MS,
+        );
     }
 }
 
@@ -350,7 +361,11 @@ impl ClaudeCodeRuntime {
         // alone doesn't mean idle while background tasks or queued input remain. Undocumented;
         // first seen in Claude Code 2.1.325 (older CLIs ignore it, see `IdleTracker`).
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
-        apply_mcp_tool_timeout_env(&mut cmd, std::env::var_os("MCP_TOOL_TIMEOUT").as_deref());
+        apply_mcp_tool_timeout_env(
+            &mut cmd,
+            std::env::var_os("MCP_TOOL_TIMEOUT").as_deref(),
+            std::env::var_os("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT").as_deref(),
+        );
 
         cmd.arg("-p")
             .arg("--output-format")
@@ -3935,25 +3950,69 @@ for _ in sys.stdin:
 
     #[test]
     fn mcp_tool_timeout_defaults_to_ten_minutes_and_respects_override() {
-        let mut default_cmd = Command::new("claude");
-        apply_mcp_tool_timeout_env(&mut default_cmd, None);
-        let default_val = default_cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| *k == std::ffi::OsStr::new("MCP_TOOL_TIMEOUT"))
-            .and_then(|(_, v)| v)
-            .and_then(|v| v.to_str());
-        assert_eq!(default_val, Some("600000"));
+        let env_val = |cmd: &Command, key: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .and_then(|(_, v)| v)
+                .and_then(|v| v.to_str())
+                .map(str::to_owned)
+        };
 
-        let mut override_cmd = Command::new("claude");
-        apply_mcp_tool_timeout_env(&mut override_cmd, Some(std::ffi::OsStr::new("12345")));
-        let override_entry = override_cmd
-            .as_std()
-            .get_envs()
-            .find(|(k, _)| *k == std::ffi::OsStr::new("MCP_TOOL_TIMEOUT"));
+        let mut default_cmd = Command::new("claude");
+        apply_mcp_tool_timeout_env(&mut default_cmd, None, None);
+        assert_eq!(
+            env_val(&default_cmd, "MCP_TOOL_TIMEOUT").as_deref(),
+            Some("600000")
+        );
+        assert_eq!(
+            env_val(&default_cmd, "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT").as_deref(),
+            Some("600000")
+        );
+
+        let mut override_timeout_cmd = Command::new("claude");
+        apply_mcp_tool_timeout_env(
+            &mut override_timeout_cmd,
+            Some(std::ffi::OsStr::new("12345")),
+            None,
+        );
         assert!(
-            override_entry.is_none(),
+            env_val(&override_timeout_cmd, "MCP_TOOL_TIMEOUT").is_none(),
             "existing MCP_TOOL_TIMEOUT env var must not be overwritten"
+        );
+        assert_eq!(
+            env_val(&override_timeout_cmd, "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT").as_deref(),
+            Some("600000")
+        );
+
+        let mut override_idle_cmd = Command::new("claude");
+        apply_mcp_tool_timeout_env(
+            &mut override_idle_cmd,
+            None,
+            Some(std::ffi::OsStr::new("67890")),
+        );
+        assert_eq!(
+            env_val(&override_idle_cmd, "MCP_TOOL_TIMEOUT").as_deref(),
+            Some("600000")
+        );
+        assert!(
+            env_val(&override_idle_cmd, "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT").is_none(),
+            "existing CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT env var must not be overwritten"
+        );
+
+        let mut override_both_cmd = Command::new("claude");
+        apply_mcp_tool_timeout_env(
+            &mut override_both_cmd,
+            Some(std::ffi::OsStr::new("12345")),
+            Some(std::ffi::OsStr::new("67890")),
+        );
+        assert!(
+            env_val(&override_both_cmd, "MCP_TOOL_TIMEOUT").is_none(),
+            "existing MCP_TOOL_TIMEOUT env var must not be overwritten"
+        );
+        assert!(
+            env_val(&override_both_cmd, "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT").is_none(),
+            "existing CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT env var must not be overwritten"
         );
     }
 }
