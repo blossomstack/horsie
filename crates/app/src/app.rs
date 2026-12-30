@@ -55,6 +55,7 @@ use crate::server_bridge::{
     to_api_issue_status, to_api_permission_mode, to_api_thinking_level, to_api_title_model_config,
     to_api_working_hours,
 };
+use crate::onboarding::OnboardingState;
 use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
 use crate::settings_ui::{
     SETTINGS_SIDEBAR_WIDTH, StatusBadgeTone, settings_content_scroll, settings_divider,
@@ -1496,11 +1497,11 @@ struct IssueAutocompleteState {
 }
 
 pub struct TiApp {
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     window_title: String,
-    runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     /// The server's provider configs (keys masked), refreshed on `SettingsUpdated`.
-    provider_configs: Vec<ProviderConfig>,
+    pub(crate) provider_configs: Vec<ProviderConfig>,
     /// The server's live providers and models, for context-window lookups.
     provider_catalog: Vec<ProviderInfo>,
     /// The server's theme as last seen, so only a change made elsewhere re-themes the app.
@@ -1527,17 +1528,23 @@ pub struct TiApp {
     permission_mode: PermissionMode,
     classifier: ClassifierConfig,
     title_model: TitleModelConfig,
-    default_target: Option<AgentTarget>,
+    pub(crate) default_target: Option<AgentTarget>,
     external_agents: ExternalAgentsConfig,
-    external_agent_probes: HashMap<String, horsie_core::RuntimeProbeInfo>,
+    pub(crate) external_agent_probes: HashMap<String, horsie_core::RuntimeProbeInfo>,
     external_agents_probing: bool,
     cc_advanced_expanded: bool,
     pi_advanced_expanded: bool,
     agy_advanced_expanded: bool,
-    agy_auth_signed_in: Option<bool>,
-    agy_auth_busy: bool,
-    agy_auth_error: Option<String>,
-    agy_sign_in_attempt: Option<horsie_api::settings::StartAgySignInResponse>,
+    pub(crate) agy_auth_signed_in: Option<bool>,
+    pub(crate) agy_auth_busy: bool,
+    pub(crate) agy_auth_error: Option<String>,
+    pub(crate) agy_sign_in_attempt: Option<horsie_api::settings::StartAgySignInResponse>,
+    pub(crate) onboarding: OnboardingState,
+    pub(crate) onboarding_cc_code_input: Entity<InputState>,
+    pub(crate) onboarding_api_key_input: Entity<InputState>,
+    pub(crate) onboarding_base_url_input: Entity<InputState>,
+    pub(crate) onboarding_project_input: Entity<InputState>,
+    pub(crate) onboarding_model_input: Entity<InputState>,
     archive_retention_days: u32,
     max_subagents_per_session: usize,
 
@@ -1609,7 +1616,7 @@ pub struct TiApp {
     space_plugins_dir: PathBuf,
 
     // Built-in Horsie root bot (the root space's maintainer)
-    ti_bot: BotMeta,
+    pub(crate) ti_bot: BotMeta,
     bot_avatar_cache: BotAvatarCache,
 
     // Issues + Kanban board (scoped to a space)
@@ -1721,7 +1728,7 @@ pub struct TiApp {
     agy_candidate_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     agy_default_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     agy_default_thinking_select: Entity<SelectState<Vec<OptionalThinkingOption>>>,
-    agy_sign_in_code_input: Entity<InputState>,
+    pub(crate) agy_sign_in_code_input: Entity<InputState>,
     ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     session_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     bot_ext_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -1760,7 +1767,7 @@ pub struct TiApp {
 
     // Server Connection (Local Auto-Managed or Remote ti-server over HTTP/SSE)
     server_config: ServerConnectionConfig,
-    server_client: Option<TiClient>,
+    pub(crate) server_client: Option<TiClient>,
     local_server_handle: Arc<std::sync::Mutex<Option<ServerHandle>>>,
     local_server_starter: crate::LocalServerStarter,
     server_connection_state: ConnectionState,
@@ -2404,6 +2411,27 @@ impl TiApp {
         let agy_sign_in_code_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Paste authorization code or full callback URL...")
+        });
+        let onboarding_cc_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste authorization code from Claude Code...")
+        });
+        let onboarding_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key (sk-..., optional for local endpoints)")
+                .masked(true)
+        });
+        let onboarding_base_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Base URL (e.g. http://localhost:11434/v1)")
+        });
+        let onboarding_project_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("GCP Project ID")
+        });
+        let onboarding_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Default model ID (optional)")
         });
         let ext_model_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
@@ -3484,6 +3512,12 @@ impl TiApp {
             agy_auth_busy: false,
             agy_auth_error: None,
             agy_sign_in_attempt: None,
+            onboarding: OnboardingState::default(),
+            onboarding_cc_code_input,
+            onboarding_api_key_input,
+            onboarding_base_url_input,
+            onboarding_project_input,
+            onboarding_model_input,
             archive_retention_days: initial_archive_retention_days,
             max_subagents_per_session: initial_max_subagents_per_session,
             spaces,
@@ -3733,6 +3767,7 @@ impl TiApp {
         app.maybe_start_openai_discovery(window, cx);
         app.maybe_start_custom_openai_discovery(window, cx);
         app.probe_external_agents(window, cx);
+        app.maybe_trigger_onboarding_on_startup(window, cx);
         app.refresh_active_bot_schedules();
         app.refresh_active_bot_inbox();
         app.load_active_session_draft(window, cx);
@@ -4514,7 +4549,7 @@ impl TiApp {
     }
 
     /// Saves the global default target; `None` removes it.
-    fn set_global_default_target(
+    pub(crate) fn set_global_default_target(
         &mut self,
         target: Option<AgentTarget>,
         window: &mut Window,
@@ -9150,7 +9185,7 @@ impl TiApp {
         .detach();
     }
 
-    fn bot_avatar_path(&self, bot: &BotMeta) -> Option<PathBuf> {
+    pub(crate) fn bot_avatar_path(&self, bot: &BotMeta) -> Option<PathBuf> {
         self.bot_avatar_cache
             .resolve_path(&bot.id, bot.avatar_version.as_deref())
     }
@@ -9676,7 +9711,7 @@ impl TiApp {
         self.send_comms_composer_message(window, cx);
     }
 
-    fn open_ti_space_chat(
+    pub(crate) fn open_ti_space_chat(
         &mut self,
         ti_space_id: String,
         window: &mut Window,
@@ -13021,7 +13056,7 @@ impl TiApp {
         models
     }
 
-    fn probe_external_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn probe_external_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.external_agents_probing {
             return;
         }
@@ -13092,7 +13127,7 @@ impl TiApp {
         .detach();
     }
 
-    fn refresh_agy_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_agy_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.server_client.clone() else {
             return;
         };
@@ -13113,7 +13148,7 @@ impl TiApp {
         .detach();
     }
 
-    fn start_agy_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_agy_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agy_auth_busy {
             return;
         }
@@ -13154,7 +13189,7 @@ impl TiApp {
         .detach();
     }
 
-    fn submit_agy_sign_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_agy_sign_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agy_auth_busy {
             return;
         }
@@ -13199,6 +13234,12 @@ impl TiApp {
                             app.agy_sign_in_code_input.update(cx, |inp, cx| {
                                 inp.set_value(String::new(), window, cx);
                             });
+                            if status.signed_in && app.onboarding.open {
+                                app.onboarding.selected_runtime =
+                                    Some(crate::onboarding::OnboardingRuntimeChoice::Agy {
+                                        model: app.onboarding.agy_model.clone(),
+                                    });
+                            }
                             app.probe_external_agents(window, cx);
                         }
                         Err(err) => {
@@ -13213,7 +13254,7 @@ impl TiApp {
         .detach();
     }
 
-    fn cancel_agy_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_agy_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(attempt) = self.agy_sign_in_attempt.take() else {
             return;
         };
@@ -13318,12 +13359,14 @@ impl TiApp {
         self.external_agents.agy.extra_args =
             Self::parse_extra_args(&self.agy_extra_args_input.read(cx).value());
 
+        let existing_local = AppSettings::load(&self.data_dir);
         let settings = AppSettings {
             theme: self.theme_mode.clone(),
             global_hotkey: self.global_hotkey,
             desktop_notifications_enabled: self
                 .desktop_notifications_enabled
                 .load(std::sync::atomic::Ordering::Relaxed),
+            onboarding_completed: existing_local.onboarding_completed,
             server: self.server_config.clone(),
         };
         match settings.save(&self.data_dir) {
@@ -20509,6 +20552,29 @@ impl TiApp {
                 &theme,
             ))
             .child(self.render_desktop_notifications_card(&theme, cx))
+            .child(settings_section_card(
+                "Setup Wizard",
+                None,
+                None,
+                settings_row(
+                    "Initial Setup Wizard",
+                    Some(
+                        "Re-run the setup wizard to detect or sign in to external CLIs, \
+                         configure a provider, or switch to Demo Mode."
+                            .into(),
+                    ),
+                    Button::new("settings-run-setup-wizard-btn")
+                        .outline()
+                        .small()
+                        .label("Run Setup Wizard")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_setup_wizard(window, cx);
+                        }))
+                        .into_any_element(),
+                    &theme,
+                ),
+                &theme,
+            ))
             .child(settings_section_card(
                 "Session Archive & Subagents",
                 None,
@@ -29935,6 +30001,11 @@ impl Render for TiApp {
                     && !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt
                 {
+                    if this.onboarding.open {
+                        this.close_setup_wizard(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.is_issue_autocomplete_open() {
                         this.close_issue_autocomplete(true, cx);
                         cx.stop_propagation();
@@ -30178,6 +30249,9 @@ impl Render for TiApp {
             })
             .when(self.active_page_viewer.is_some(), |el| {
                 el.child(self.render_page_viewer_overlay(window, cx))
+            })
+            .when(self.onboarding.open, |el| {
+                el.child(self.render_onboarding_overlay(window, cx))
             })
 
     }

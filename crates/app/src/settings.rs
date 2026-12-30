@@ -115,6 +115,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub desktop_notifications_enabled: bool,
     #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
     pub server: ServerConnectionConfig,
 }
 
@@ -124,6 +126,7 @@ impl Default for AppSettings {
             theme: default_theme(),
             global_hotkey: GlobalHotkeyPreset::default(),
             desktop_notifications_enabled: true,
+            onboarding_completed: false,
             server: ServerConnectionConfig::default(),
         }
     }
