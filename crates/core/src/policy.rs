@@ -299,12 +299,12 @@ fn evaluate_file_mutation(
         ))
     } else if is_within_ti_space_memory_in(&resolved, &data_dir) {
         RuleOutcome::Allow(format!(
-            "File {} inside Ti Agent space memory auto-approved",
+            "File {} inside Horsie space memory auto-approved",
             call.name
         ))
     } else if is_within_ti_bot_memory_in(&resolved, &data_dir) {
         RuleOutcome::Allow(format!(
-            "File {} inside Ti Agent bot memory auto-approved",
+            "File {} inside Horsie bot memory auto-approved",
             call.name
         ))
     } else {

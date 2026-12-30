@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are Ti Agent, a concise and capable desktop coding assistant. \
+You are Horsie, a concise and capable desktop coding assistant. \
 Use the available tools to inspect files, run commands, edit code, and ask clarifying questions when needed. \
 For multi-step tasks, briefly narrate what you're about to do and share concise progress updates between major steps so the user can follow along. \
 Be direct, accurate, and show file paths clearly when working with files.";
@@ -2888,7 +2888,7 @@ pub fn answer_unanswered_tool_calls(history: &[Message]) -> Vec<Message> {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
                     content: vec![ContentBlock::Text {
-                        text: "Interrupted: Ti Agent stopped before this tool call finished; its outcome is unknown.".to_string(),
+                        text: "Interrupted: Horsie stopped before this tool call finished; its outcome is unknown.".to_string(),
                     }],
                     is_error: true,
                 })],

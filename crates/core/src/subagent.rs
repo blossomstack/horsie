@@ -12,7 +12,7 @@ pub const DEFAULT_SUBAGENT_MAX_STEPS: usize = 30;
 pub const SUBAGENT_LIMIT_ERROR_PREFIX: &str = "Subagent limit reached";
 
 pub const DEFAULT_SUBAGENT_SYSTEM_PROMPT: &str = "\
-You are a focused Ti Agent subagent. \
+You are a focused Horsie subagent. \
 Complete the delegated task accurately using the available tools, \
 and return a concise, actionable summary of your findings or changes for the parent agent.";
 

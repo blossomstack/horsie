@@ -82,10 +82,6 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
         }
         lines.push(entry);
     }
-    lines.push(
-        "Use `bot_inbox` (`ack` with `message_id` or `all: true`) once handled, or `update_settings` to tune your notification preferences."
-            .to_string(),
-    );
     lines.join("\n\n")
 }
 
@@ -1038,9 +1034,9 @@ pub fn enqueue_app_started_events(
             continue;
         }
 
-        let title = format!("Ti Agent started ({version_display})");
+        let title = format!("Horsie started ({version_display})");
         let body = format!(
-            "Ti Agent {version_display} started at {started_at_human} (PID {}). Review any in-progress work, open issues, or pending sessions in space '{}' and resume as needed.",
+            "Horsie {version_display} started at {started_at_human} (PID {}). Review any in-progress work, open issues, or pending sessions in space '{}' and resume as needed.",
             meta.pid, space.name
         );
 

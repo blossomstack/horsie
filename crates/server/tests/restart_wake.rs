@@ -250,7 +250,7 @@ async fn failed_wake_up_turn_is_delivered_again() {
             "system",
             "app_started",
             InboxSeverity::Urgent,
-            "Ti Agent started",
+            "Horsie started",
             "Resume pending work.",
             "{}",
         )

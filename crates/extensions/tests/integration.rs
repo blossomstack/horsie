@@ -743,7 +743,7 @@ async fn test_subagent_delegation_and_max_count_per_session() {
             let is_subagent = request
                 .system_prompt
                 .as_deref()
-                .map(|p| p.contains("focused Ti Agent subagent"))
+                .map(|p| p.contains("focused Horsie subagent"))
                 .unwrap_or(false);
 
             let last_msg = request.messages.last().unwrap();
@@ -3420,7 +3420,7 @@ async fn test_async_subagent_spawn_status_cancel_and_parent_cancellation() {
             let is_subagent = request
                 .system_prompt
                 .as_deref()
-                .map(|p| p.contains("focused Ti Agent subagent"))
+                .map(|p| p.contains("focused Horsie subagent"))
                 .unwrap_or(false);
 
             let last_msg = request.messages.last().unwrap();

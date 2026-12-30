@@ -6320,7 +6320,7 @@ impl SessionStore {
     pub fn delete_bot(&self, bot_id: &str) -> Result<()> {
         if bot_id == BUILTIN_TI_BOT_ID {
             return Err(AgentError::Storage(
-                "Cannot delete the built-in Ti Agent bot".to_string(),
+                "Cannot delete the built-in Horsie bot".to_string(),
             ));
         }
         let bot = self.get_bot(bot_id)?;

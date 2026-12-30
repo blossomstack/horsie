@@ -7,7 +7,7 @@ use serde_json::json;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Local zero-config demo provider so Ti Agent can be tested immediately without API keys.
+/// Local zero-config demo provider so Horsie can be tested immediately without API keys.
 /// Exercises streaming thoughts, grouped tool calls, `ask_user` questions, attachments, and interrupts.
 pub struct DemoProvider;
 
@@ -36,7 +36,7 @@ impl ModelProvider for DemoProvider {
     fn models(&self) -> Vec<ModelInfo> {
         vec![ModelInfo {
             id: "ti-demo-v1".to_string(),
-            name: "Ti Agent Demo v1".to_string(),
+            name: "Horsie Demo v1".to_string(),
             provider_id: "demo".to_string(),
             context_window: Some(32_000),
             capabilities: ModelCapabilities::default(),
@@ -234,7 +234,7 @@ impl ModelProvider for DemoProvider {
             }
 
             // Default helpful response
-            let mut reply = String::from("Hi! I'm **Ti Agent** running on the local `demo` provider.\n\n");
+            let mut reply = String::from("Hi! I'm **Horsie** running on the local `demo` provider.\n\n");
             if !attachment_summary.is_empty() {
                 reply.push_str(&format!(
                     "I received your attachments: {}.\n\n",

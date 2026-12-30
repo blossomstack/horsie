@@ -97,7 +97,7 @@ impl Tool for TiMemoryTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_MEMORY_TOOL_NAME.to_string(),
-            description: "Read and manage persistent hierarchical markdown memory stored in Ti Agent's database (`list`, `read`, `write`, `edit`, `delete`). \
+            description: "Read and manage persistent hierarchical markdown memory stored in Horsie's database (`list`, `read`, `write`, `edit`, `delete`). \
                 Coding sessions have read/write access to `scope: \"space\"` (default). \
                 Space Maintainer bots have read/write access to `scope: \"bot\"` (default) and read-only access to `scope: \"space\"`. \
                 Paths are relative forward-slash paths such as `index.md` or `projects/architecture.md`."

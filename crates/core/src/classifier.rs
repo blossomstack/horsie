@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const CLASSIFIER_SYSTEM_PROMPT: &str = r#"You are a strict security & safety classifier for a desktop coding assistant (Ti Agent).
+const CLASSIFIER_SYSTEM_PROMPT: &str = r#"You are a strict security & safety classifier for a desktop coding assistant (Horsie).
 Your ONLY job is to evaluate whether a proposed tool call is safe to auto-approve given the user's stated intent and workspace boundary.
 
 Respond with ONLY a single JSON object (no prose, no extra text):

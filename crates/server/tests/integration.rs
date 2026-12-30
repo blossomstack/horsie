@@ -1247,7 +1247,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
     assert_eq!(active_inbox[0].event_type, "app_started");
     assert_eq!(active_inbox[0].severity, horsie_core::InboxSeverity::Urgent);
     assert!(
-        active_inbox[0].title.starts_with("Ti Agent started (v"),
+        active_inbox[0].title.starts_with("Horsie started (v"),
         "unexpected title: {}",
         active_inbox[0].title
     );

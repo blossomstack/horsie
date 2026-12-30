@@ -336,7 +336,7 @@ impl AgentRuntime for PiAgentRuntime {
             id: RUNTIME_PI.to_string(),
             name: "Pi Agent".to_string(),
             description:
-                "External Pi CLI runtime with bidirectional RPC streaming, session resume, extension UI dialog bridging, mid-loop steering, and Local Ti Agent MCP Tool Bridge."
+                "External Pi CLI runtime with bidirectional RPC streaming, session resume, extension UI dialog bridging, mid-loop steering, and Local Horsie MCP Tool Bridge."
                     .to_string(),
             capabilities: RuntimeCapabilities {
                 supports_streaming: true,
@@ -1449,7 +1449,7 @@ fn write_temp_pi_mcp_extension(bridge: &LocalMcpBridge) -> Result<TempFileGuard>
          \t\turl: {url_json},\n\
          \t\theaders: {{ Authorization: {auth_header_json} }},\n\
          \t\texposure: \"direct\",\n\
-         \t\tdescription: \"Ti Agent workspace and bot tools\",\n\
+         \t\tdescription: \"Horsie workspace and bot tools\",\n\
          \t}});\n\
          }}\n"
     );

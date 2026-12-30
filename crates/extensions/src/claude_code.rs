@@ -547,7 +547,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             id: RUNTIME_CLAUDE_CODE.to_string(),
             name: "Claude Code".to_string(),
             description:
-                "External Claude Code CLI runtime with streaming NDJSON, session resume, AskUserQuestion bridging, and Local Ti Agent MCP Tool Bridge."
+                "External Claude Code CLI runtime with streaming NDJSON, session resume, AskUserQuestion bridging, and Local Horsie MCP Tool Bridge."
                     .to_string(),
             capabilities: RuntimeCapabilities {
                 supports_streaming: true,

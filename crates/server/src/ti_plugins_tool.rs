@@ -125,7 +125,7 @@ impl Tool for TiPluginsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_PLUGINS_TOOL_NAME.to_string(),
-            description: "Read and manage custom skills (`skills/<name>/SKILL.md`), subagents (`agents/<name>.md`), and lifecycle hooks (`hooks/hooks.json`) stored in Ti Agent's database (`list`, `read`, `write`, `edit`, `delete`). \
+            description: "Read and manage custom skills (`skills/<name>/SKILL.md`), subagents (`agents/<name>.md`), and lifecycle hooks (`hooks/hooks.json`) stored in Horsie's database (`list`, `read`, `write`, `edit`, `delete`). \
                 Strictly isolated per profile: coding sessions access `scope: \"space\"` (default) and bots access `scope: \"bot\"` (default). \
                 Installed/direct plugin files can be inspected via `list`/`read` with `kind: \"installed\"` or `kind: \"direct\"`, while writes are restricted to `kind: \"custom\"`. \
                 Writing, editing, or deleting `hooks/...` or `hooks.json` always requires explicit user confirmation."
