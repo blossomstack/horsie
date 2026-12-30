@@ -341,6 +341,8 @@ pub struct ServerState {
     server_control_executor: std::sync::RwLock<Arc<dyn ServerControlExecutor>>,
     /// Injectable light-model auto-router for untagged Comms messages.
     comms_auto_router: std::sync::RwLock<Arc<dyn crate::comms_router::CommsAutoRouter>>,
+    /// Approval request IDs already mirrored into Comms so duplicates emit at most once.
+    mirrored_approval_ids: Arc<Mutex<HashSet<String>>>,
     pub shutdown: CancellationToken,
 }
 
@@ -652,6 +654,7 @@ impl ServerState {
                     settings.clone(),
                 ),
             )),
+            mirrored_approval_ids: Arc::new(Mutex::new(HashSet::new())),
             shutdown,
         });
 
@@ -2555,6 +2558,72 @@ impl ServerState {
         self.emit_comms_feed_item_created(&record);
     }
 
+    /// Mirrors a pending tool approval (`AgentEvent::ApprovalRequested`) into Comms Group Chat
+    /// strictly for maintainer bot sessions and the built-in Horsie root bot (never regular
+    /// coding sessions). Deduplicates by `request.id`.
+    fn record_approval_comms_feed_item(&self, request: &horsie_core::ApprovalRequest) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let is_root_bot = request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
+            || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
+        if !horsie_extensions::is_maintainer_bot_session_id(&request.session_id) && !is_root_bot {
+            return;
+        }
+        let space_id = match self.store.get_session(&request.session_id) {
+            Ok(Some(sess)) => {
+                if sess.archived_at.is_some() {
+                    return;
+                }
+                sess.space_id
+            }
+            _ if is_root_bot => horsie_core::ROOT_SPACE_ID.to_string(),
+            _ => return,
+        };
+        if let Ok(mut seen) = self.mirrored_approval_ids.lock()
+            && !seen.insert(request.id.clone())
+        {
+            return;
+        }
+        let (space_name, sender_icon) =
+            crate::horsie_message_user_tool::resolve_space_comms_sender(&self.store, &space_id);
+        let record = horsie_extensions::CommsFeedItemRecord {
+            id: horsie_core::new_id(),
+            source_kind: APPROVAL_SOURCE_KIND.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            sender_type: "bot".to_string(),
+            sender_name: space_name.clone(),
+            sender_icon,
+            sender_space_id: Some(space_id),
+            sender_space_name: Some(space_name),
+            recipient_alias: "@You".to_string(),
+            recipient_space_id: None,
+            recipient_space_name: None,
+            recipient_session_id: Some(request.session_id.clone()),
+            recipient_session_title: None,
+            subject: Some("Approval needed".to_string()),
+            body: format_approval_comms_body(request),
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: Vec::new(),
+            routed_by: None,
+        };
+        if let Err(err) = self.store.insert_comms_feed_item(&record) {
+            if let Ok(mut seen) = self.mirrored_approval_ids.lock() {
+                seen.remove(&request.id);
+            }
+            tracing::warn!(
+                session_id = %request.session_id,
+                approval_id = %request.id,
+                error = %err,
+                "failed to persist approval comms feed item"
+            );
+            return;
+        }
+        self.emit_comms_feed_item_created(&record);
+    }
+
     /// Mirrors a user's `ask_user` answer (or decline) into Comms Group Chat strictly for
     /// maintainer bot sessions and the built-in Horsie root bot (never regular coding sessions).
     pub(crate) fn record_question_answer_comms_feed_item(
@@ -2668,6 +2737,9 @@ impl ServerState {
                                 let _ = event_tx.send(api_ev);
                                 if let AgentEvent::QuestionAsked { ref request } = ev {
                                     state.record_question_comms_feed_item(request);
+                                }
+                                if let AgentEvent::ApprovalRequested { ref request } = ev {
+                                    state.record_approval_comms_feed_item(request);
                                 }
                                 if let Some(kind) = waiting_for_input_kind(&ev) {
                                     let msg = state.record_session_waiting_for_input(sid, kind);
@@ -3621,7 +3693,26 @@ fn agent_event_session_id(ev: &AgentEvent) -> &str {
 }
 
 pub const QUESTION_SOURCE_KIND: &str = "question";
+pub const APPROVAL_SOURCE_KIND: &str = "approval";
 const MAX_COMMS_QUESTION_OPTIONS: usize = 6;
+
+fn format_approval_comms_body(request: &horsie_core::ApprovalRequest) -> String {
+    let brief = format_approval_brief(&request.tool_name, &request.arguments);
+    let mut header = format!("**{}**", request.tool_name);
+    if brief != request.tool_name && !brief.trim().is_empty() {
+        header.push_str(&format!(": `{brief}`"));
+    }
+    let mut parts = vec![header];
+    let reason = request.reason.trim();
+    if !reason.is_empty() {
+        parts.push(reason.to_string());
+    }
+    parts.push(format!(
+        "[Review & approve in session](horsie://session/{})",
+        request.session_id
+    ));
+    parts.join("\n\n")
+}
 
 fn format_question_comms_body(
     prompt: &str,
