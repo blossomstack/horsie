@@ -424,10 +424,19 @@ async fn load_comms_attachment_from_disk(
 
 fn strip_data_uri_base64_prefix(input: &str) -> &str {
     let trimmed = input.trim();
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+    {
         if let Some(comma_idx) = trimmed.find(',') {
-            let header = &trimmed[..comma_idx];
-            if header.len() >= 7 && header[header.len() - 7..].eq_ignore_ascii_case(";base64") {
+            let header_bytes = &trimmed.as_bytes()[..comma_idx];
+            if header_bytes
+                .len()
+                .checked_sub(7)
+                .and_then(|start| header_bytes.get(start..))
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b";base64"))
+            {
                 return trimmed[comma_idx + 1..].trim();
             }
         }
@@ -1623,6 +1632,12 @@ mod tests {
         // Unpadded base64
         let unpadded = b64.trim_end_matches('=');
         assert_eq!(decode_inline_base64(unpadded).unwrap(), payload);
+
+        // Multi-byte UTF-8 inputs must never panic on byte-boundary slicing
+        assert_eq!(strip_data_uri_base64_prefix("ééé"), "ééé");
+        assert_eq!(strip_data_uri_base64_prefix("data:éééé,AAAA"), "data:éééé,AAAA");
+        assert!(decode_inline_base64("ééé").is_err());
+        assert!(decode_inline_base64("data:éééé,AAAA").is_err());
 
         // Exceeds limit -> 413 PAYLOAD_TOO_LARGE
         let err = decode_inline_base64_with_limit(&b64, payload.len() - 1)
