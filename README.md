@@ -15,12 +15,24 @@ Horsie is free and [MIT-licensed](LICENSE). Your sessions, memory, workspaces, a
 
 No API key required — `DemoProvider` (`demo` / `ti-demo-v1`, **"Demo (Local Offline)"**) is registered automatically on startup.
 
+**Option A — Download the macOS app (Apple Silicon):**
+
+Download `Horsie-<tag>-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, remove the quarantine flag, and open `Horsie.app`:
+
+```bash
+tar -xzf Horsie-<tag>-darwin-arm64.tar.gz
+xattr -dr com.apple.quarantine Horsie.app
+open Horsie.app
+```
+
+**Option B — Run from source:**
+
 ```bash
 git clone https://github.com/blossomstack/horsie.git && cd horsie
 cargo +1.100.0 run --release -p horsie-app --bin horsie
 ```
 
-Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`).
+Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`). See [docs/install.md](docs/install.md) for full verification, Gatekeeper GUI steps, updating, and uninstall instructions.
 
 ## Highlights
 
@@ -37,13 +49,13 @@ Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie
 
 Download the latest release archive (`Horsie-<tag>-darwin-arm64.tar.gz`) from [GitHub Releases](https://github.com/blossomstack/horsie/releases), extract `Horsie.app`, and move it to `/Applications`.
 
-Because release builds are currently ad-hoc signed (not notarized), remove the Gatekeeper quarantine attribute before launching `Horsie.app` for the first time:
+Because release builds are currently ad-hoc signed (not notarized), remove the Gatekeeper quarantine attribute before launching `Horsie.app` for the first time (or use **System Settings → Privacy & Security → Open Anyway**):
 
 ```bash
-xattr -dr com.apple.quarantine Horsie.app
+xattr -dr com.apple.quarantine /Applications/Horsie.app
 ```
 
-Verify downloads against `SHA256SUMS.txt` attached to each release.
+Verify downloads against `SHA256SUMS.txt` attached to each release. See [docs/install.md](docs/install.md) for step-by-step instructions.
 
 ### Headless Server (`horsie-server`)
 
@@ -51,6 +63,13 @@ Prebuilt server archives are published on [GitHub Releases](https://github.com/b
 
 - `horsie-server-<tag>-darwin-arm64.tar.gz` (macOS Apple Silicon)
 - `horsie-server-<tag>-linux-x86_64.tar.gz` (Linux x86_64)
+
+Each archive extracts to `horsie-server-<tag>-<target>/horsie-server`:
+
+```bash
+tar -xzf horsie-server-<tag>-<target>.tar.gz
+./horsie-server-<tag>-<target>/horsie-server --version
+```
 
 ## Build from Source
 
@@ -82,7 +101,7 @@ To package a macOS `.app` bundle locally:
 
 Launch `horsie` directly. By default, Horsie starts on the offline `demo` provider so you can explore streaming thoughts, grouped tool calls, interactive questions, interrupts, and attachments without an API key.
 
-To connect a real model, set environment variables (see [Supported Providers & Runtimes](#supported-providers--runtimes)) or configure provider keys in Settings.
+To connect a real model, set environment variables (see [Supported Providers & Runtimes](#supported-providers--runtimes) and [docs/providers.md](docs/providers.md)) or configure provider keys in Settings.
 
 ### Headless Server
 
@@ -107,9 +126,11 @@ If migrating from a legacy `~/.ti` directory, a non-destructive copy command is 
 
 ## Supported Providers & Runtimes
 
+See [docs/providers.md](docs/providers.md) for setup details, local servers (Ollama, oMLX, llama.cpp), API key storage, and troubleshooting.
+
 ### Built-in Model Providers (`horsie-providers`)
 
-- **OpenAI & OpenAI-compatible** (`OpenAiCompatibleProvider`): OpenAI, Ollama, oMLX, OpenRouter, and other compatible endpoints via `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+- **OpenAI & OpenAI-compatible** (`OpenAiCompatibleProvider`): OpenAI, Ollama, oMLX, llama.cpp, OpenRouter, and other compatible endpoints via `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
 - **Anthropic** (`AnthropicProvider`): Claude Messages API (with extended thinking) via `ANTHROPIC_API_KEY` and optional `ANTHROPIC_BASE_URL`.
 - **Google Vertex AI** (`VertexProvider`): Authenticated via Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` or `GOOGLE_OAUTH_ACCESS_TOKEN`), with project/location from `GOOGLE_CLOUD_PROJECT` / `VERTEX_PROJECT_ID` / `GCLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` / `VERTEX_LOCATION`.
 - **Demo** (`DemoProvider`): Built-in offline local provider for testing without credentials.
@@ -117,8 +138,8 @@ If migrating from a legacy `~/.ti` directory, a non-destructive copy command is 
 ### External Agent Runtimes (`horsie-extensions`)
 
 - **Claude Code CLI** (`claude_code`): Runs the local Claude Code CLI with MCP bridge tools and `PreToolUse` permission gating.
-- **Antigravity / ACP** (`agy`, `acp`): Integrates with ACP-compatible agent runtimes and MCP tool bridging.
-- **Pi Agent CLI** (`pi_agent`): Runs the local Pi agent CLI runtime.
+- **Antigravity / ACP** (`agy`): Integrates with ACP-compatible agent runtimes and MCP tool bridging.
+- **Pi Agent CLI** (`pi`): Runs the local Pi agent CLI runtime.
 
 ## Architecture
 
@@ -145,7 +166,7 @@ CI runs both commands on `macos-latest` for every pull request and push to `main
 
 Horsie is open source under the [MIT License](LICENSE), and **we do not accept external pull requests** (similar to SQLite and Litestream). Bug reports, feature requests, and design discussions via [GitHub Issues](https://github.com/blossomstack/horsie/issues) are very welcome, and forks under the MIT License are of course welcome.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full policy and local build notes, and [SECURITY.md](SECURITY.md) for private security vulnerability reporting.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full policy and local build notes, [SUPPORT.md](SUPPORT.md) for help channels, and [SECURITY.md](SECURITY.md) for private security vulnerability reporting.
 
 ## Security
 
