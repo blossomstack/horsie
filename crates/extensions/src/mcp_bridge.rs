@@ -169,28 +169,26 @@ pub struct BridgePolicy {
     /// The turn the bridged calls belong to. A Claude Code CLI can outlive its turn (parked
     /// with background tasks) and serve later ones, so the runtime updates this through
     /// [`LocalMcpBridge::set_turn`]: each call is judged with its own turn's `unattended` flag,
-    /// permission mode and cancel token.
+    /// permission mode, cancel token, and denial counters.
     turn: Arc<std::sync::RwLock<BridgeTurn>>,
     history: Vec<Message>,
     confirmations_only: bool,
-    // Held across a decision so calls are judged one at a time, as in a native turn.
-    // Paired with the `BridgeTurn::id` it belongs to so `set_turn` resets denials on the next call.
-    denials: tokio::sync::Mutex<(u64, PolicyDenials)>,
 }
 
 struct BridgeTurn {
-    id: u64,
     config: AgentRunConfig,
     /// `None`: the bridge's own `ToolContext` cancel token (the spawning turn's).
     cancel: Option<CancellationToken>,
+    /// Per-turn policy denial counters (interior-mutable, never locked across `.await`).
+    denials: Arc<PolicyDenials>,
 }
 
 impl BridgePolicy {
     fn turn(config: AgentRunConfig) -> Arc<std::sync::RwLock<BridgeTurn>> {
         Arc::new(std::sync::RwLock::new(BridgeTurn {
-            id: 0,
             config,
             cancel: None,
+            denials: Arc::new(PolicyDenials::default()),
         }))
     }
 
@@ -200,7 +198,6 @@ impl BridgePolicy {
             turn: Self::turn(config),
             history,
             confirmations_only: false,
-            denials: tokio::sync::Mutex::new((0, PolicyDenials::default())),
         }
     }
 
@@ -212,7 +209,6 @@ impl BridgePolicy {
             turn: Self::turn(config),
             history: Vec::new(),
             confirmations_only: true,
-            denials: tokio::sync::Mutex::new((0, PolicyDenials::default())),
         }
     }
 
@@ -237,22 +233,15 @@ impl BridgePolicy {
         if self.confirmations_only && tool.confirmation_required(call).is_none() {
             return None;
         }
-        let (turn_id, config, cancel) = {
+        // Snapshot the turn state and drop the read lock immediately — NEVER hold any lock
+        // across `.await` so confirmation-gated calls cannot starve read-only / non-gated tools.
+        let (config, denials) = {
             let turn = self.turn.read().expect("bridge turn lock poisoned");
-            (
-                turn.id,
-                turn.config.clone(),
-                turn.cancel.clone().unwrap_or(cancel),
-            )
+            (turn.config.clone(), turn.denials.clone())
         };
-        let mut denials_guard = self.denials.lock().await;
-        if denials_guard.0 != turn_id {
-            *denials_guard = (turn_id, PolicyDenials::default());
-        }
-        let denials = &mut denials_guard.1;
         let verdict = if self.confirmations_only {
             self.agent
-                .confirm_external_tool_call(&config, call, tool, denials, cancel)
+                .confirm_external_tool_call(&config, call, tool, &denials, cancel)
                 .await
         } else {
             self.agent
@@ -261,7 +250,7 @@ impl BridgePolicy {
                     &self.history,
                     call,
                     tool,
-                    denials,
+                    &denials,
                     cancel,
                 )
                 .await
@@ -418,9 +407,9 @@ impl LocalMcpBridge {
     pub fn set_turn(&self, config: &AgentRunConfig, cancel: &CancellationToken) {
         if let Some(turn) = &self.policy_turn {
             let mut turn = turn.write().expect("bridge turn lock poisoned");
-            turn.id = turn.id.wrapping_add(1);
             turn.config = config.clone();
             turn.cancel = Some(cancel.clone());
+            turn.denials = Arc::new(PolicyDenials::default());
         }
     }
 
@@ -644,7 +633,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
 
     let route = path.split('?').next().unwrap_or(&path);
     if route == "/hook/pre-tool-use" {
-        handle_pre_tool_use_hook(&method, &headers, &body, &state, &mut write_half).await;
+        handle_pre_tool_use_hook(
+            &method,
+            &headers,
+            &body,
+            &state,
+            &mut reader,
+            &mut write_half,
+        )
+        .await;
         return;
     }
 
@@ -741,7 +738,24 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
                 }
             };
 
-            match dispatch_jsonrpc(&req_val, &state).await {
+            let parent_cancel = match state.policy {
+                Some(ref policy) => policy.current_turn(&state.tool_ctx.cancel).1,
+                None => state.tool_ctx.cancel.clone(),
+            };
+            let req_cancel = parent_cancel.child_token();
+            let dispatch_fut = dispatch_jsonrpc(&req_val, &state, req_cancel.clone());
+            tokio::pin!(dispatch_fut);
+            let response = tokio::select! {
+                resp = &mut dispatch_fut => resp,
+                _ = wait_for_peer_disconnect(&mut reader) => {
+                    // Client timed out or closed its TCP connection: cancel immediately so any
+                    // pending approval/question or tool wait releases without leaking state.
+                    req_cancel.cancel();
+                    return;
+                }
+            };
+
+            match response {
                 Some(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                     let _ = write_http_response(
@@ -778,11 +792,12 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
     }
 }
 
-async fn handle_pre_tool_use_hook<W: AsyncWriteExt + Unpin>(
+async fn handle_pre_tool_use_hook<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     method: &str,
     headers: &BTreeMap<String, String>,
     body: &[u8],
     state: &BridgeState,
+    reader: &mut R,
     write_half: &mut W,
 ) {
     let Some(ref gate) = state.gate else {
@@ -851,8 +866,18 @@ async fn handle_pre_tool_use_hook<W: AsyncWriteExt + Unpin>(
         return;
     };
 
-    let (turn_config, cancel) = policy.current_turn(&state.tool_ctx.cancel);
-    match gate.evaluate(&payload, &turn_config, cancel).await {
+    let (turn_config, turn_cancel) = policy.current_turn(&state.tool_ctx.cancel);
+    let req_cancel = turn_cancel.child_token();
+    let eval_fut = gate.evaluate(&payload, &turn_config, req_cancel.clone());
+    tokio::pin!(eval_fut);
+    let eval_result = tokio::select! {
+        res = &mut eval_fut => res,
+        _ = wait_for_peer_disconnect(reader) => {
+            req_cancel.cancel();
+            return;
+        }
+    };
+    match eval_result {
         Ok(()) => {
             let _ = write_http_response(
                 write_half,
@@ -1165,7 +1190,11 @@ async fn dispatch_proxy_jsonrpc(
     }
 }
 
-async fn dispatch_jsonrpc(req: &Value, state: &BridgeState) -> Option<Value> {
+async fn dispatch_jsonrpc(
+    req: &Value,
+    state: &BridgeState,
+    req_cancel: CancellationToken,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -1267,7 +1296,7 @@ async fn dispatch_jsonrpc(req: &Value, state: &BridgeState) -> Option<Value> {
             let refusal = match state.policy {
                 Some(ref policy) => {
                     policy
-                        .authorize(&mut call, tool.as_ref(), state.tool_ctx.cancel.clone())
+                        .authorize(&mut call, tool.as_ref(), req_cancel.clone())
                         .await
                 }
                 None => None,
@@ -1283,7 +1312,9 @@ async fn dispatch_jsonrpc(req: &Value, state: &BridgeState) -> Option<Value> {
                 }));
             }
 
-            match tool.execute(&call, &state.tool_ctx).await {
+            let mut call_ctx = state.tool_ctx.clone();
+            call_ctx.cancel = req_cancel;
+            match tool.execute(&call, &call_ctx).await {
                 Ok(res) => {
                     let mut content = Vec::new();
                     for block in res.content {
@@ -1431,6 +1462,17 @@ async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option
         let _ = reader.read_line(&mut crlf).await.ok()?;
     }
     Some(out)
+}
+
+/// Resolves as soon as the HTTP peer closes or resets the TCP connection.
+async fn wait_for_peer_disconnect<R: AsyncReadExt + Unpin>(reader: &mut R) {
+    let mut buf = [0u8; 64];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 async fn write_http_response<W: AsyncWriteExt + Unpin>(
@@ -3199,5 +3241,252 @@ mod tests {
         bridge_fail.shutdown().await;
         bridge.shutdown().await;
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_confirmation_calls_do_not_starve_readonly_tool_and_clean_up_on_timeout() {
+        let session_id = "sess-confirm-starvation";
+        let secrets_runs = Arc::new(AtomicUsize::new(0));
+        let bots_runs = Arc::new(AtomicUsize::new(0));
+        let status_runs = Arc::new(AtomicUsize::new(0));
+
+        let secrets_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "horsie_secrets",
+            risk: ToolRisk::Mutating,
+            rule: None,
+            confirm: Some("secret policy mutation requires explicit user confirmation"),
+            runs: secrets_runs.clone(),
+        });
+        let bots_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "horsie_bots",
+            risk: ToolRisk::Mutating,
+            rule: None,
+            confirm: Some("updating readonly_bin_scripts requires explicit user confirmation"),
+            runs: bots_runs.clone(),
+        });
+        let status_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "horsie_server_status",
+            risk: ToolRisk::ReadOnly,
+            rule: None,
+            confirm: None,
+            runs: status_runs.clone(),
+        });
+
+        // Full BridgePolicy::new (confirmations_only = false), matching Claude Code / Pi / Agy.
+        let (agent, policy) = make_policy(session_id, PermissionMode::FullAuto, false);
+        let mut events = agent.subscribe();
+        let bridge = Arc::new(
+            LocalMcpBridge::start(
+                vec![secrets_tool, bots_tool, status_tool],
+                make_tool_ctx(session_id),
+                Some(policy),
+            )
+            .await
+            .expect("bridge starts"),
+        );
+
+        // Fire 4 parallel confirmation-gated MCP calls (2x horsie_secrets + 2x horsie_bots)
+        // with short HTTP timeouts simulating MCP client timeouts.
+        let timeout_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(350))
+            .build()
+            .expect("client");
+        let mut handles = Vec::new();
+        for (idx, (tool_name, args)) in [
+            ("horsie_secrets", json!({ "action": "upsert_policy", "alias": "k1" })),
+            ("horsie_secrets", json!({ "action": "upsert_policy", "alias": "k2" })),
+            ("horsie_bots", json!({ "action": "update", "readonly_bin_scripts": ["a"] })),
+            ("horsie_bots", json!({ "action": "update", "readonly_bin_scripts": ["b"] })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client = timeout_client.clone();
+            let url = bridge.url();
+            let token = bridge.bearer_token().to_string();
+            handles.push(tokio::spawn(async move {
+                client
+                    .post(url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": idx + 1,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": args }
+                    }))
+                    .send()
+                    .await
+            }));
+        }
+
+        // Wait until the first confirmation call is actively parked in ApprovalBroker.
+        let first_req = next_approval(&mut events).await;
+        assert!(
+            first_req.tool_name == "horsie_secrets" || first_req.tool_name == "horsie_bots"
+        );
+
+        // While all 4 confirmation-gated calls are waiting, a read-only call on the SAME
+        // bridge MUST succeed immediately without blocking behind ApprovalBroker.
+        let status_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            call_tool(&bridge, "horsie_server_status", json!({})),
+        )
+        .await
+        .expect("read-only horsie_server_status starved behind confirmation calls");
+        assert_eq!(status_resp["result"]["isError"], false);
+        assert_eq!(status_runs.load(Ordering::SeqCst), 1);
+
+        // Wait for all 4 confirmation-gated clients to time out and drop their TCP sockets.
+        for h in handles {
+            let res = h.await.expect("join");
+            assert!(res.is_err(), "expected confirmation-gated HTTP call to time out");
+        }
+
+        // Pending approvals must be cleaned up promptly once the HTTP clients disconnect.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while agent.approval_broker.pending_for_session(session_id).is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("stale pending approval leaked after all 4 confirmation clients timed out");
+
+        assert_eq!(secrets_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(bots_runs.load(Ordering::SeqCst), 0);
+
+        // Post-timeout: read-only calls still succeed immediately...
+        let status_after = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            call_tool(&bridge, "horsie_server_status", json!({})),
+        )
+        .await
+        .expect("read-only call wedged after confirmation timeouts");
+        assert_eq!(status_after["result"]["isError"], false);
+        assert_eq!(status_runs.load(Ordering::SeqCst), 2);
+
+        // Drain any events emitted while the 4 timed-out calls were unwinding before starting
+        // the fresh confirmation-gated call.
+        while events.try_recv().is_ok() {}
+
+        // ...and a fresh confirmation-gated call prompts cleanly and executes when approved.
+        let b = bridge.clone();
+        let fresh_call = tokio::spawn(async move {
+            call_tool(
+                &b,
+                "horsie_secrets",
+                json!({ "action": "upsert_policy", "alias": "k_after" }),
+            )
+            .await
+        });
+        let fresh_req = next_approval(&mut events).await;
+        assert_eq!(fresh_req.tool_name, "horsie_secrets");
+        assert_eq!(fresh_req.arguments["alias"], "k_after");
+        assert!(
+            agent
+                .approval_broker
+                .submit(&fresh_req.id, ApprovalDecision::AllowOnce)
+        );
+        let fresh_resp = fresh_call.await.expect("join fresh call");
+        assert_eq!(fresh_resp["result"]["isError"], false);
+        assert_eq!(secrets_runs.load(Ordering::SeqCst), 1);
+        assert!(agent.approval_broker.pending_for_session(session_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn parallel_confirmation_calls_serialize_cleanly_when_resolved_sequentially() {
+        let session_id = "sess-confirm-serial";
+        let secrets_runs = Arc::new(AtomicUsize::new(0));
+        let bots_runs = Arc::new(AtomicUsize::new(0));
+        let status_runs = Arc::new(AtomicUsize::new(0));
+
+        let secrets_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "horsie_secrets",
+            risk: ToolRisk::Mutating,
+            rule: None,
+            confirm: Some("secret policy mutation requires explicit user confirmation"),
+            runs: secrets_runs.clone(),
+        });
+        let bots_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "horsie_bots",
+            risk: ToolRisk::Mutating,
+            rule: None,
+            confirm: Some("updating readonly_bin_scripts requires explicit user confirmation"),
+            runs: bots_runs.clone(),
+        });
+        let status_tool: Arc<dyn Tool> = Arc::new(GatedTool {
+            name: "horsie_server_status",
+            risk: ToolRisk::ReadOnly,
+            rule: None,
+            confirm: None,
+            runs: status_runs.clone(),
+        });
+
+        let (agent, policy) = make_policy(session_id, PermissionMode::FullAuto, false);
+        let mut events = agent.subscribe();
+        let bridge = Arc::new(
+            LocalMcpBridge::start(
+                vec![secrets_tool, bots_tool, status_tool],
+                make_tool_ctx(session_id),
+                Some(policy),
+            )
+            .await
+            .expect("bridge starts"),
+        );
+
+        let mut handles = Vec::new();
+        for (tool_name, args) in [
+            ("horsie_secrets", json!({ "action": "upsert_policy", "alias": "s1" })),
+            ("horsie_secrets", json!({ "action": "upsert_policy", "alias": "s2" })),
+            ("horsie_bots", json!({ "action": "update", "readonly_bin_scripts": ["x"] })),
+            ("horsie_bots", json!({ "action": "update", "readonly_bin_scripts": ["y"] })),
+        ] {
+            let b = bridge.clone();
+            handles.push(tokio::spawn(async move {
+                call_tool(&b, tool_name, args).await
+            }));
+        }
+
+        // Resolve all 4 prompts one by one (3 approved, 1 denied) while confirming that a
+        // read-only call succeeds immediately in between.
+        for i in 0..4 {
+            let req = next_approval(&mut events).await;
+            if i == 0 {
+                let status_resp = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    call_tool(&bridge, "horsie_server_status", json!({})),
+                )
+                .await
+                .expect("read-only call blocked while confirmation prompt was active");
+                assert_eq!(status_resp["result"]["isError"], false);
+            }
+            let decision = if i == 2 {
+                ApprovalDecision::Deny("not now".to_string())
+            } else {
+                ApprovalDecision::AllowOnce
+            };
+            assert!(agent.approval_broker.submit(&req.id, decision));
+        }
+
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(5), h)
+                .await
+                .expect("call timed out")
+                .expect("join");
+            if resp["result"]["isError"] == false {
+                ok_count += 1;
+            } else {
+                err_count += 1;
+            }
+        }
+        assert_eq!(ok_count, 3);
+        assert_eq!(err_count, 1);
+        assert_eq!(
+            secrets_runs.load(Ordering::SeqCst) + bots_runs.load(Ordering::SeqCst),
+            3
+        );
+        assert_eq!(status_runs.load(Ordering::SeqCst), 1);
+        assert!(agent.approval_broker.pending_for_session(session_id).is_none());
     }
 }
