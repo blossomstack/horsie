@@ -254,6 +254,12 @@ const COMMS_FEED_ITEMS_SCHEMA: &str = "
 /// Key in `server_settings` holding the serialized `ServerSettings` JSON object.
 pub const SERVER_SETTINGS_KEY: &str = "app_settings";
 
+/// Key in `server_settings` holding the shared fleet maintainer base instructions Markdown.
+pub const FLEET_MAINTAINER_INSTRUCTIONS_KEY: &str = "fleet_maintainer_instructions_md";
+
+/// Maximum size in bytes for the shared fleet maintainer base instructions Markdown (64 KiB).
+pub const MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES: usize = 64 * 1024;
+
 const SERVER_SETTINGS_SCHEMA_MIGRATION: &str = "server_settings_schema";
 const SERVER_SETTINGS_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS server_settings (
@@ -897,6 +903,29 @@ impl SessionStore {
         .map_err(|e| AgentError::Storage(format!("set server setting '{key}': {e}")))?;
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("commit set server setting '{key}': {e}")))
+    }
+
+    /// Reads the shared fleet maintainer base instructions Markdown from `server_settings`.
+    /// Returns an empty string when unset.
+    pub fn get_fleet_maintainer_instructions(&self) -> Result<String> {
+        match self.get_server_setting(FLEET_MAINTAINER_INSTRUCTIONS_KEY)? {
+            Some(raw) => Ok(serde_json::from_str::<String>(&raw).unwrap_or(raw)),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// Persists the shared fleet maintainer base instructions Markdown to `server_settings`
+    /// using an immediate write transaction. Rejects payloads larger than
+    /// [`MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES`].
+    pub fn set_fleet_maintainer_instructions(&self, md: &str) -> Result<()> {
+        if md.len() > MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES {
+            return Err(AgentError::Other(format!(
+                "fleet_maintainer_instructions_md exceeds maximum size of {MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES} bytes (got {} bytes)",
+                md.len()
+            )));
+        }
+        let value_json = serde_json::to_string(md)?;
+        self.set_server_setting(FLEET_MAINTAINER_INSTRUCTIONS_KEY, &value_json)
     }
 }
 
@@ -11571,6 +11600,39 @@ mod tests {
             Some(r#"{"theme":"dark","archive_retention_days":14}"#)
         );
         assert!(!dir.join("settings.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_maintainer_instructions_crud_reopen_and_size_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "horsie-fleet-inst-{}",
+            horsie_core::new_id()
+        ));
+        let store = SessionStore::open(&dir).unwrap();
+        assert_eq!(store.get_fleet_maintainer_instructions().unwrap(), "");
+
+        let rule_md = "# Fleet Rules\n- Be autonomous.\n- Protect secrets.";
+        store.set_fleet_maintainer_instructions(rule_md).unwrap();
+        assert_eq!(store.get_fleet_maintainer_instructions().unwrap(), rule_md);
+
+        // Overwrite with empty string clears it.
+        store.set_fleet_maintainer_instructions("").unwrap();
+        assert_eq!(store.get_fleet_maintainer_instructions().unwrap(), "");
+
+        // Persist across DB reopen.
+        let updated = "Always use structured pages for decision briefs.";
+        store.set_fleet_maintainer_instructions(updated).unwrap();
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        assert_eq!(reopened.get_fleet_maintainer_instructions().unwrap(), updated);
+
+        // Reject payload exceeding 64 KiB cap without clobbering saved value.
+        let too_large = "x".repeat(MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES + 1);
+        assert!(reopened.set_fleet_maintainer_instructions(&too_large).is_err());
+        assert_eq!(reopened.get_fleet_maintainer_instructions().unwrap(), updated);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

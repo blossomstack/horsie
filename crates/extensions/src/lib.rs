@@ -120,8 +120,10 @@ pub use secrets::{
 };
 pub use session_store::{
     AgentProfile, BOT_MEMORY_INDEX_FILENAME, BUILTIN_HORSIE_BOT_ID, BUILTIN_HORSIE_SESSION_ID,
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, FIRST_SPACE_NAME, IssueLabelError, LEGACY_TI_BOT_ID,
-    LEGACY_TI_SESSION_ID, MemoryFileMeta, NotificationDeviceRecord, PLUGIN_KIND_CUSTOM,
+    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, FIRST_SPACE_NAME, FLEET_MAINTAINER_INSTRUCTIONS_KEY,
+    IssueLabelError, LEGACY_TI_BOT_ID,
+    LEGACY_TI_SESSION_ID, MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, MemoryFileMeta,
+    NotificationDeviceRecord, PLUGIN_KIND_CUSTOM,
     PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, PluginFileMeta, PluginFileRecord, ROOT_SPACE_ID,
     ROOT_SPACE_NAME, RunningSessionsProbe, SERVER_SETTINGS_KEY, SPACE_MEMORY_INDEX_FILENAME,
     SessionStore, SessionStoreExtension, collect_plugin_text_files, ensure_custom_plugins_dir,

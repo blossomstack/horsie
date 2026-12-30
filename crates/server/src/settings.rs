@@ -74,6 +74,9 @@ pub struct ServerSettings {
     pub anthropic: AnthropicConfig,
     #[serde(default)]
     pub notifications: crate::notifications::NotificationsConfig,
+    /// Shared base instructions Markdown injected into every Space Maintainer bot.
+    #[serde(default)]
+    pub fleet_maintainer_instructions_md: String,
 }
 
 impl Default for ServerSettings {
@@ -94,13 +97,14 @@ impl Default for ServerSettings {
             custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
             notifications: crate::notifications::NotificationsConfig::default(),
+            fleet_maintainer_instructions_md: String::new(),
         }
     }
 }
 
 impl ServerSettings {
     pub fn load(store: &SessionStore) -> Self {
-        match store.get_server_setting(SERVER_SETTINGS_KEY) {
+        let mut settings = match store.get_server_setting(SERVER_SETTINGS_KEY) {
             Ok(Some(raw)) => match serde_json::from_str::<Self>(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -119,10 +123,19 @@ impl ServerSettings {
                 );
                 Self::default()
             }
+        };
+        if let Ok(fleet_md) = store.get_fleet_maintainer_instructions() {
+            if !fleet_md.is_empty() || settings.fleet_maintainer_instructions_md.is_empty() {
+                settings.fleet_maintainer_instructions_md = fleet_md;
+            }
         }
+        settings
     }
 
     pub fn save(&self, store: &SessionStore) -> std::io::Result<()> {
+        store
+            .set_fleet_maintainer_instructions(&self.fleet_maintainer_instructions_md)
+            .map_err(std::io::Error::other)?;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         store
             .set_server_setting(SERVER_SETTINGS_KEY, &json)

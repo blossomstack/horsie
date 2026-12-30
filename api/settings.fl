@@ -113,6 +113,9 @@ struct Settings {
     max_subagents_per_session: u64,
     #[skip_if_none]
     notifications: Option<NotificationsConfig>,
+    /// Shared base instructions Markdown injected into every Space Maintainer bot.
+    #[skip_if_none]
+    fleet_maintainer_instructions_md: Option<String>,
 }
 
 struct UpdateSettingsRequest {
@@ -141,6 +144,9 @@ struct UpdateSettingsRequest {
     max_subagents_per_session: Option<u64>,
     #[skip_if_none]
     notifications: Option<NotificationsConfig>,
+    /// Replaces the shared base instructions Markdown injected into every Space Maintainer bot.
+    #[skip_if_none]
+    fleet_maintainer_instructions_md: Option<String>,
 }
 
 struct ModelInfo {

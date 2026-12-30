@@ -303,6 +303,18 @@ impl Hook for SessionContextHook {
                 ));
             }
 
+            if is_maintainer && bot.space_id != ROOT_SPACE_ID {
+                if let Ok(fleet_md) = self.store.get_fleet_maintainer_instructions() {
+                    let trimmed = fleet_md.trim();
+                    if !trimmed.is_empty() {
+                        prompt.push_str(&format!(
+                            "\n\n<fleet_maintainer_instructions>\n{}\n</fleet_maintainer_instructions>",
+                            trimmed
+                        ));
+                    }
+                }
+            }
+
             if !agent_md.trim().is_empty() {
                 prompt.push_str(&format!(
                     "\n\n<bot_agent_instructions>\n{}\n</bot_agent_instructions>",
@@ -487,6 +499,133 @@ mod tests {
         assert_eq!(docs[0].1, "Isolated global instructions");
         assert_eq!(docs[1].0, work_dir.join("AGENTS.md"));
         assert_eq!(docs[1].1, "Workspace instructions");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fleet_maintainer_instructions_injected_only_for_space_maintainers() {
+        let base = std::env::temp_dir().join(format!("horsie-fleet-ctx-{}", new_id()));
+        let store = SessionStore::open(&base).unwrap();
+        let host = horsie_core::ExtensionHost::new(
+            horsie_core::ToolRegistry::new(),
+            horsie_core::ProviderRegistry::new(),
+        );
+        host.register_extension(Arc::new(SessionContextExtension::new(store.clone())))
+            .unwrap();
+
+        let existing_space = store.create_space("Existing").unwrap();
+        let existing_maintainer = store
+            .ensure_space_bot(&existing_space.id, horsie_core::ThinkingLevel::Medium)
+            .unwrap();
+        let root_bot = store
+            .ensure_space_bot(ROOT_SPACE_ID, horsie_core::ThinkingLevel::Medium)
+            .unwrap();
+        let coding_session = store
+            .create_session_in_space(&existing_space.id, None, "demo", "demo")
+            .unwrap();
+
+        // Write space-specific agent.md so we can assert block ordering.
+        store
+            .write_bot_agent_md(&existing_maintainer, "Space-specific rule.")
+            .unwrap();
+
+        let render_prompt = |session_id: &str| {
+            let host = &host;
+            let sid = session_id.to_string();
+            async move {
+                let mut req = ModelRequest {
+                    model: "demo".to_string(),
+                    system_prompt: None,
+                    messages: Vec::new(),
+                    tools: Vec::new(),
+                    max_tokens: None,
+                    temperature: None,
+                    thinking_level: Some(horsie_core::ThinkingLevel::Off),
+                    provider_options: Default::default(),
+                };
+                for hook in host.hooks() {
+                    hook.before_model_request(&sid, &mut req).await.unwrap();
+                }
+                req.system_prompt.unwrap_or_default()
+            }
+        };
+
+        // 1. Empty or whitespace-only instructions are never injected.
+        store.set_fleet_maintainer_instructions("   \n\t ").unwrap();
+        let empty_prompt = render_prompt(&existing_maintainer.session_id).await;
+        assert!(!empty_prompt.contains("<fleet_maintainer_instructions>"));
+        assert!(empty_prompt.contains("<bot_agent_instructions>"));
+
+        // 2. Non-empty fleet instructions are injected right before <bot_agent_instructions>.
+        let fleet_rules = "Be autonomous by default.\nNever leak secrets.";
+        store.set_fleet_maintainer_instructions(fleet_rules).unwrap();
+
+        let existing_prompt = render_prompt(&existing_maintainer.session_id).await;
+        let expected_block = format!(
+            "<fleet_maintainer_instructions>\n{fleet_rules}\n</fleet_maintainer_instructions>"
+        );
+        let fleet_pos = existing_prompt
+            .find(&expected_block)
+            .expect("existing maintainer should contain fleet block");
+        let agent_pos = existing_prompt
+            .find("<bot_agent_instructions>")
+            .expect("existing maintainer should contain bot_agent_instructions");
+        assert!(
+            fleet_pos < agent_pos,
+            "fleet block must appear before bot_agent_instructions"
+        );
+
+        // 3. Newly created space maintainers inherit fleet instructions automatically.
+        let new_space = store.create_space("NewSpace").unwrap();
+        let new_maintainer = store
+            .ensure_space_bot(&new_space.id, horsie_core::ThinkingLevel::Medium)
+            .unwrap();
+        let new_prompt = render_prompt(&new_maintainer.session_id).await;
+        assert!(new_prompt.contains(&expected_block));
+
+        // 4. Built-in root bot does NOT receive fleet maintainer instructions.
+        let root_prompt = render_prompt(&root_bot.session_id).await;
+        assert!(!root_prompt.contains("<fleet_maintainer_instructions>"));
+
+        // 5. Regular coding sessions do NOT receive fleet maintainer instructions.
+        let coding_prompt = render_prompt(&coding_session.id).await;
+        assert!(!coding_prompt.contains("<fleet_maintainer_instructions>"));
+
+        // 6. prepare_bridge_context (used by claude_code, pi, agy) carries the same block.
+        let bridge_maintainer =
+            crate::mcp_bridge::prepare_bridge_context(&host, &existing_maintainer.session_id, None, None)
+                .await
+                .unwrap();
+        assert!(
+            bridge_maintainer
+                .system_prompt
+                .as_deref()
+                .unwrap_or("")
+                .contains(&expected_block)
+        );
+        let bridge_coding =
+            crate::mcp_bridge::prepare_bridge_context(&host, &coding_session.id, None, None)
+                .await
+                .unwrap();
+        assert!(
+            !bridge_coding
+                .system_prompt
+                .as_deref()
+                .unwrap_or("")
+                .contains("<fleet_maintainer_instructions>")
+        );
+        let bridge_root =
+            crate::mcp_bridge::prepare_bridge_context(&host, &root_bot.session_id, None, None)
+                .await
+                .unwrap();
+        assert!(
+            !bridge_root
+                .system_prompt
+                .as_deref()
+                .unwrap_or("")
+                .contains("<fleet_maintainer_instructions>")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -118,6 +118,7 @@ async fn tool_change_is_visible_over_http_and_survives_a_later_patch() {
         None,
         None,
         None,
+        None,
     );
     let patched: Settings = reqwest::Client::new()
         .patch(format!("{}/api/v1/settings", handle.base_url()))
@@ -246,6 +247,7 @@ async fn fresh_db_defaults_and_round_trip_across_restart_without_settings_json()
         Some(12),
         None,
         None,
+        None,
     );
     let updated: Settings = reqwest::Client::new()
         .patch(format!("{}/api/v1/settings", handle.base_url()))
@@ -311,6 +313,7 @@ async fn migrates_legacy_settings_json_once_and_does_not_overwrite_db_on_restart
         Some(45),
         None,
         None,
+        None,
     );
     let patched: Settings = reqwest::Client::new()
         .patch(format!("{}/api/v1/settings", handle.base_url()))
@@ -339,4 +342,150 @@ async fn migrates_legacy_settings_json_once_and_does_not_overwrite_db_on_restart
     );
 
     restarted.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn fleet_maintainer_instructions_http_put_tool_gate_and_size_cap() {
+    let data = TempDir::new("horsie-fleet-settings");
+    let handle = start(&data).await;
+    let state = handle.state.clone();
+    let client = reqwest::Client::new();
+
+    // 1. Default is empty string via GET /api/v1/settings and horsie_settings get.
+    let initial = get_settings(&handle).await;
+    assert_eq!(
+        initial.fleet_maintainer_instructions_md.as_deref(),
+        Some("")
+    );
+
+    // 2. Non-root bot / coding session is blocked from horsie_settings by ti.admin_tool_gate.
+    let space = state.store.create_space("Alpha").expect("create space");
+    let maintainer = state
+        .store
+        .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
+        .expect("ensure space bot");
+    let mut gate_call = horsie_core::ToolCall {
+        id: "gate-test".to_string(),
+        name: "horsie_settings".to_string(),
+        arguments: json!({ "action": "get" }),
+        provider_meta: Default::default(),
+    };
+    let mut blocked = false;
+    for hook in state.agent.extensions.hooks() {
+        let outcome = hook
+            .before_tool_call(&maintainer.session_id, &mut gate_call)
+            .await
+            .expect("before_tool_call");
+        if matches!(outcome, horsie_core::HookAction::Block(_)) {
+            blocked = true;
+            break;
+        }
+    }
+    assert!(blocked, "space maintainer must be blocked from horsie_settings");
+
+    // 3. PUT /api/v1/settings updates fleet instructions and persists to SQLite.
+    let fleet_md = "Always keep secrets out of logs.";
+    let put_req = UpdateSettingsRequest::new(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(fleet_md.to_string()),
+    );
+    let put_resp = client
+        .put(format!("{}/api/v1/settings", handle.base_url()))
+        .bearer_auth(TOKEN)
+        .json(&put_req)
+        .send()
+        .await
+        .expect("PUT /settings");
+    assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
+    let updated: Settings = put_resp.json().await.expect("decode Settings");
+    assert_eq!(
+        updated.fleet_maintainer_instructions_md.as_deref(),
+        Some(fleet_md)
+    );
+    assert_eq!(
+        state
+            .store
+            .get_fleet_maintainer_instructions()
+            .expect("read store"),
+        fleet_md
+    );
+
+    // 4. Rejects oversized payload (> 64 KiB) with 400 Bad Request.
+    let too_big = "a".repeat(horsie_extensions::MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES + 1);
+    let bad_req = UpdateSettingsRequest::new(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(too_big),
+    );
+    let bad_resp = client
+        .put(format!("{}/api/v1/settings", handle.base_url()))
+        .bearer_auth(TOKEN)
+        .json(&bad_req)
+        .send()
+        .await
+        .expect("PUT /settings too big");
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5. horsie_settings update from root bot updates fleet instructions and is visible via GET.
+    let tool_md = "Updated via horsie_settings tool.";
+    call_tool(
+        &state,
+        "horsie_settings",
+        json!({ "action": "update", "fleet_maintainer_instructions_md": tool_md }),
+    )
+    .await;
+    let after_tool = get_settings(&handle).await;
+    assert_eq!(
+        after_tool.fleet_maintainer_instructions_md.as_deref(),
+        Some(tool_md)
+    );
+    assert_eq!(
+        state
+            .store
+            .get_fleet_maintainer_instructions()
+            .expect("read store after tool"),
+        tool_md
+    );
+
+    // 6. Existing Space Maintainer receives the updated block via prepare_bridge_context.
+    let bridge = horsie_extensions::prepare_bridge_context(
+        &state.agent.extensions,
+        &maintainer.session_id,
+        None,
+        None,
+    )
+    .await
+    .expect("prepare_bridge_context");
+    assert!(
+        bridge
+            .system_prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains(&format!(
+                "<fleet_maintainer_instructions>\n{tool_md}\n</fleet_maintainer_instructions>"
+            ))
+    );
+
+    handle.shutdown().await.expect("shutdown");
 }

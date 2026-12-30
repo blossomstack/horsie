@@ -448,6 +448,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
             Some(14),
             Some(6),
             None,
+            None,
         ))
         .send()
         .await
@@ -1406,7 +1407,7 @@ async fn new_session_without_space_default_uses_the_global_default_target() {
         .patch(format!("{}/api/v1/settings", handle.base_url()))
         .bearer_auth(&token)
         .json(&settings::UpdateSettingsRequest::new(
-            None, None, None, None, None, None, Some(true), None, None, None, None, None,
+            None, None, None, None, None, None, Some(true), None, None, None, None, None, None,
         ))
         .send()
         .await
