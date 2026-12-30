@@ -63,6 +63,8 @@ pub struct UserInboxState {
     pub question_drafts: HashMap<String, String>,
     /// Active question item ID currently bound to the shared free-text `InputState`.
     pub active_question_item_id: Option<String>,
+    /// Question item ID whose saved draft is currently loaded into `user_inbox_question_input`.
+    pub synced_question_input_item_id: Option<String>,
     /// Item IDs with an in-flight inline approval or question submission.
     pub submitting_item_ids: HashSet<String>,
 }
@@ -126,6 +128,9 @@ impl UserInboxState {
         }
         if self.active_question_item_id.as_deref() == Some(item_id) {
             self.active_question_item_id = None;
+        }
+        if self.synced_question_input_item_id.as_deref() == Some(item_id) {
+            self.synced_question_input_item_id = None;
         }
     }
 
@@ -732,5 +737,48 @@ mod tests {
         assert!(!state.question_drafts.contains_key("q1"));
         assert!(!state.submitting_item_ids.contains("q1"));
         assert_eq!(state.active_question_item_id, None);
+    }
+
+    #[test]
+    fn active_question_shifts_and_preserves_next_draft_on_dismiss() {
+        let mut state = UserInboxState::default();
+        let make_q = |id: &str, created_at: &str| {
+            let mut item = sample_item(
+                id,
+                "sp-a",
+                UserInboxUrgency::High,
+                UserInboxKind::Decision,
+                UserInboxStatus::Open,
+                created_at,
+            );
+            item.pending_question = Some(horsie_api::sessions::QuestionRequest::new(
+                format!("req-{id}"),
+                "sess-1".to_string(),
+                format!("tc-{id}"),
+                format!("Prompt {id}"),
+                vec![],
+                false,
+                true,
+            ));
+            item
+        };
+
+        let mut q1 = make_q("q1", "2026-12-30T19:00:00Z");
+        let q2 = make_q("q2", "2026-12-30T19:01:00Z");
+        state.replace_items(vec![q1.clone(), q2], 2);
+        assert_eq!(state.active_question_item_id.as_deref(), Some("q1"));
+
+        state.synced_question_input_item_id = Some("q1".to_string());
+        state.set_question_draft("q1", "draft for q1".to_string());
+        state.set_question_draft("q2", "draft for q2".to_string());
+
+        q1.status = UserInboxStatus::Dismissed;
+        q1.pending_question = None;
+        state.upsert_item(q1);
+
+        assert_eq!(state.active_question_item_id.as_deref(), Some("q2"));
+        assert_eq!(state.synced_question_input_item_id, None);
+        assert_eq!(state.question_draft("q1"), "");
+        assert_eq!(state.question_draft("q2"), "draft for q2");
     }
 }

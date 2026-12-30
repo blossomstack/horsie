@@ -3059,9 +3059,13 @@ impl TiApp {
             |this, input, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     if let Some(item_id) = this.user_inbox.active_question_item_id.clone() {
-                        let val = input.read(cx).value().to_string();
-                        this.user_inbox.set_question_draft(&item_id, val);
-                        cx.notify();
+                        if this.user_inbox.synced_question_input_item_id.as_deref()
+                            == Some(item_id.as_str())
+                        {
+                            let val = input.read(cx).value().to_string();
+                            this.user_inbox.set_question_draft(&item_id, val);
+                            cx.notify();
+                        }
                     }
                 }
                 _ => {}
@@ -9834,12 +9838,31 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) {
         let draft = self.user_inbox.question_draft(&item_id).to_string();
-        self.user_inbox.active_question_item_id = Some(item_id);
+        self.user_inbox.active_question_item_id = Some(item_id.clone());
+        self.user_inbox.synced_question_input_item_id = Some(item_id);
         self.user_inbox_question_input.update(cx, |state, cx| {
             state.set_value(draft, window, cx);
             state.focus(window, cx);
         });
         cx.notify();
+    }
+
+    fn flush_pending_user_inbox_question_input_sync(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.user_inbox.active_question_item_id.clone();
+        if target == self.user_inbox.synced_question_input_item_id {
+            return;
+        }
+        let draft = target
+            .as_deref()
+            .map(|id| self.user_inbox.question_draft(id).to_string())
+            .unwrap_or_default();
+        self.user_inbox.synced_question_input_item_id = target;
+        self.user_inbox_question_input
+            .update(cx, |state, cx| state.set_value(draft, window, cx));
     }
 
     fn submit_user_inbox_approval(
@@ -9874,10 +9897,15 @@ impl TiApp {
         });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
-            let _ = this.update(cx, |app, cx| {
-                if let Ok(Err(msg)) = res {
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
                     app.user_inbox.submitting_item_ids.remove(&item_id);
                     app.user_inbox.error = Some(msg);
+                    cx.notify();
+                }
+                Err(_) => {
+                    app.user_inbox.submitting_item_ids.remove(&item_id);
                     cx.notify();
                 }
             });
@@ -9891,7 +9919,7 @@ impl TiApp {
         item_id: String,
         request_id: String,
         declined: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.user_inbox.submitting_item_ids.contains(&item_id) {
@@ -9905,7 +9933,10 @@ impl TiApp {
         let (selected, freeform) = if declined {
             (Vec::new(), None)
         } else {
-            if self.user_inbox.active_question_item_id.as_deref() == Some(item_id.as_str()) {
+            if self.user_inbox.active_question_item_id.as_deref() == Some(item_id.as_str())
+                && self.user_inbox.synced_question_input_item_id.as_deref()
+                    == Some(item_id.as_str())
+            {
                 let current_val = self.user_inbox_question_input.read(cx).value().to_string();
                 self.user_inbox.set_question_draft(&item_id, current_val);
             }
@@ -9913,10 +9944,6 @@ impl TiApp {
         };
         self.user_inbox.submitting_item_ids.insert(item_id.clone());
         self.user_inbox.error = None;
-        if self.user_inbox.active_question_item_id.as_deref() == Some(item_id.as_str()) {
-            self.user_inbox_question_input
-                .update(cx, |state, cx| state.set_value("", window, cx));
-        }
         let payload = SubmitQuestionAnswerRequest::new(selected, freeform, declined);
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         self.runtime.spawn(async move {
@@ -9935,6 +9962,7 @@ impl TiApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(())) => {
                     app.user_inbox.clear_item_ephemeral_state(&item_id);
+                    app.user_inbox.synced_question_input_item_id = None;
                     app.user_inbox.sync_active_question_item();
                     cx.notify();
                 }
@@ -31105,6 +31133,9 @@ impl Render for TiApp {
         }
         if self.active_page_viewer.is_some() {
             self.flush_pending_page_input_sync(window, cx);
+        }
+        if self.active_view == ActiveView::UserInbox {
+            self.flush_pending_user_inbox_question_input_sync(window, cx);
         }
         let theme = cx.theme().clone();
         div()
