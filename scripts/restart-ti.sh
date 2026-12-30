@@ -223,7 +223,8 @@ DATA_DIR="$(normalize_path "$DATA_DIR")"
 DEFAULT_DATA_DIR="$(normalize_path "$HOME/.horsie")"
 
 if [ -z "$BINARY" ]; then
-    BINARY="$REPO_ROOT/target/$PROFILE/horsie"
+    TARGET_DIR="$(normalize_path "${CARGO_TARGET_DIR:-$REPO_ROOT/target}")"
+    BINARY="$TARGET_DIR/$PROFILE/horsie"
 else
     BINARY="$(normalize_path "$BINARY")"
 fi

@@ -16,8 +16,10 @@ This guide describes the end-to-end workflow for developing, visually verifying,
 Always gate changes with the full Rust test suite first:
 
 ```bash
-cargo test --workspace
+cargo +1.100.0 test --locked --workspace
 ```
+
+When developing across multiple `git worktree` checkouts, keep a separate `CARGO_TARGET_DIR` per worktree instead of sharing one directory across concurrent builds (otherwise Cargo can overwrite and reuse stale workspace-crate rlibs from another checkout). You can use `scripts/cargo-wt.sh +1.100.0 test --locked --workspace`, which defaults to `<worktree>/target` and guards against pointing `CARGO_TARGET_DIR` into another worktree's `target/`.
 
 ### 2. Build & Launch an Isolated Test Instance
 
