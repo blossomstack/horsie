@@ -488,31 +488,373 @@ fn is_safe_simple_command(cmd: &str, working_dir: &Path) -> bool {
     }
 }
 
+/// Filename of the per-bot explicit read-only `bin/` script allowlist manifest
+/// stored at `<bot_dir>/readonly-bin.json`.
+pub const BOT_READONLY_BIN_MANIFEST_FILENAME: &str = "readonly-bin.json";
+
+/// Returns `true` if `name` is a safe, single-component script basename suitable for
+/// a bot's `readonly-bin.json` manifest (no path separators, no `.` / `..`, no NUL).
+pub fn is_valid_readonly_bin_script_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Returns the path to a bot's read-only `bin/` allowlist manifest (`<bot_dir>/readonly-bin.json`).
+pub fn bot_readonly_bin_manifest_path(bot_dir: &Path) -> PathBuf {
+    bot_dir.join(BOT_READONLY_BIN_MANIFEST_FILENAME)
+}
+
+/// Loads the explicit allowlist of read-only script basenames from `<bot_dir>/readonly-bin.json`.
+///
+/// Supports either a JSON array of strings (`["ghs", "cycle-check.sh"]`) or an object with a
+/// `"scripts"` array (`{ "scripts": ["ghs", "cycle-check.sh"] }`). Fails closed (returns empty)
+/// if the manifest is missing, malformed, a symlink, or outside `bot_dir`.
+pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<String> {
+    let Ok(canon_bot_dir) = std::fs::canonicalize(bot_dir) else {
+        return Vec::new();
+    };
+    let manifest_path = bot_readonly_bin_manifest_path(bot_dir);
+    let Ok(sym_meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return Vec::new();
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(canon_manifest) = std::fs::canonicalize(&manifest_path) else {
+        return Vec::new();
+    };
+    if canon_manifest.parent() != Some(canon_bot_dir.as_path()) {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(&canon_manifest) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+
+    let arr = match &val {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(map) => match map.get("scripts").and_then(|v| v.as_array()) {
+            Some(items) => items,
+            None => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if is_valid_readonly_bin_script_name(s) && !out.iter().any(|existing| existing == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Validates and writes `<bot_dir>/readonly-bin.json` with `{ "scripts": [...] }`.
+pub fn write_bot_readonly_bin_manifest(
+    bot_dir: &Path,
+    scripts: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut deduped = Vec::new();
+    for name in scripts {
+        if !is_valid_readonly_bin_script_name(name) {
+            return Err(format!(
+                "Invalid readonly bin script name '{name}': must be a plain basename with no '/' or '..'."
+            ));
+        }
+        if !deduped.iter().any(|existing| existing == name) {
+            deduped.push(name.clone());
+        }
+    }
+
+    std::fs::create_dir_all(bot_dir)
+        .map_err(|e| format!("Failed to ensure bot directory exists: {e}"))?;
+    let manifest_path = bot_readonly_bin_manifest_path(bot_dir);
+    if let Ok(sym_meta) = std::fs::symlink_metadata(&manifest_path) {
+        if sym_meta.file_type().is_symlink() {
+            return Err("Refusing to write readonly-bin manifest through a symlink.".to_string());
+        }
+    }
+
+    let payload = serde_json::json!({ "scripts": deduped });
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize readonly-bin manifest: {e}"))?;
+    std::fs::write(&manifest_path, serialized)
+        .map_err(|e| format!("Failed to write readonly-bin manifest: {e}"))?;
+    Ok(deduped)
+}
+
+/// Returns `true` if `resolved_path` targets `<bot_dir>/bin` (or any path beneath it) or
+/// `<bot_dir>/readonly-bin.json`. Maintainers must never be allowed to mutate these paths.
+pub fn is_bot_readonly_bin_protected_path(resolved_path: &Path, bot_dir: &Path) -> bool {
+    let base = canonicalize_best_effort(bot_dir);
+    let Ok(rel) = resolved_path.strip_prefix(&base) else {
+        return false;
+    };
+    let Some(first) = rel.components().next() else {
+        return false;
+    };
+    match first {
+        Component::Normal(s) => {
+            let name = s.to_string_lossy();
+            name.eq_ignore_ascii_case("bin")
+                || name.eq_ignore_ascii_case(BOT_READONLY_BIN_MANIFEST_FILENAME)
+        }
+        _ => false,
+    }
+}
+
+/// Quote-aware splitter for single-pipe (`|`) read-only pipelines.
+///
+/// Splits `cmd` on unquoted single `|`, while strictly rejecting `||`, `|&`, `&`, `&&`, `;`,
+/// `>`, `>>`, `<`, `$(...)`, backticks, unescaped `$` outside single quotes, subshells `(...)`,
+/// newlines, unterminated quotes, trailing escapes, and empty stages.
+pub fn split_read_only_pipeline(cmd: &str) -> Option<Vec<String>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut stages = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                current.push(ch);
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    current.push(c);
+                    if c == '\'' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                current.push(ch);
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            current.push(c);
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let next = chars.next()?;
+                            if matches!(next, '\n' | '\r') {
+                                return None;
+                            }
+                            current.push('\\');
+                            current.push(next);
+                        }
+                        '$' | '`' | '\n' | '\r' => return None,
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                let next = chars.next()?;
+                if matches!(next, '\n' | '\r') {
+                    return None;
+                }
+                current.push('\\');
+                current.push(next);
+            }
+            '|' => {
+                if matches!(chars.peek(), Some('|' | '&')) {
+                    return None;
+                }
+                let stage = current.trim();
+                if stage.is_empty() {
+                    return None;
+                }
+                stages.push(stage.to_string());
+                current.clear();
+            }
+            '&' | ';' | '>' | '<' | '`' | '$' | '(' | ')' | '\n' | '\r' => {
+                return None;
+            }
+            other => current.push(other),
+        }
+    }
+
+    let stage = current.trim();
+    if stage.is_empty() {
+        return None;
+    }
+    stages.push(stage.to_string());
+    Some(stages)
+}
+
+/// Quote-aware splitter for `&&`-chained read-only commands (leaving single `|` intact for
+/// [`split_read_only_pipeline`], while rejecting standalone `&`, `&&&`, `||`, `|&`, `;`,
+/// redirection, subshells, backticks, unescaped `$`, newlines, and empty segments).
+fn split_read_only_and_chains(cmd: &str) -> Option<Vec<String>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                current.push(ch);
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    current.push(c);
+                    if c == '\'' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                current.push(ch);
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            current.push(c);
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let next = chars.next()?;
+                            if matches!(next, '\n' | '\r') {
+                                return None;
+                            }
+                            current.push('\\');
+                            current.push(next);
+                        }
+                        '$' | '`' | '\n' | '\r' => return None,
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                let next = chars.next()?;
+                if matches!(next, '\n' | '\r') {
+                    return None;
+                }
+                current.push('\\');
+                current.push(next);
+            }
+            '&' => {
+                if chars.next() != Some('&') || matches!(chars.peek(), Some('&')) {
+                    return None;
+                }
+                let seg = current.trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg.to_string());
+                current.clear();
+            }
+            ';' | '>' | '<' | '`' | '$' | '(' | ')' | '\n' | '\r' => {
+                return None;
+            }
+            other => current.push(other),
+        }
+    }
+
+    let seg = current.trim();
+    if seg.is_empty() {
+        return None;
+    }
+    segments.push(seg.to_string());
+    Some(segments)
+}
+
+/// Splits a read-only shell command across `&&` chains and single-pipe `|` stages.
+fn split_read_only_command_stages(raw_cmd: &str) -> Option<Vec<String>> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let and_segments = split_read_only_and_chains(trimmed)?;
+    let mut all_stages = Vec::new();
+    for seg in and_segments {
+        let stages = split_read_only_pipeline(&seg)?;
+        all_stages.extend(stages);
+    }
+    Some(all_stages)
+}
+
 /// Returns `true` if `raw_cmd` is a strictly read-only shell command suitable for
-/// read-only agents (such as Space Maintainer Bots). Rejects pipes, redirection, subshells,
-/// mutating flags, and build/test runners that execute arbitrary code or write artifacts.
+/// read-only agents (such as Space Maintainer Bots). Allows single-pipe (`|`) pipelines and
+/// `&&` chains where every stage independently passes read-only validation; rejects `||`,
+/// `|&`, `&`, `;`, redirection, subshells, `$` expansion, mutating flags, and build/test runners.
 pub fn is_read_only_bash_command(raw_cmd: &str, working_dir: &Path) -> bool {
+    is_read_only_bash_command_inner(raw_cmd, working_dir, None)
+}
+
+/// Like [`is_read_only_bash_command`], additionally allowing explicitly manifest-listed
+/// read-only executables from `bot_dir/bin/` (validated via `bot_dir/readonly-bin.json`,
+/// canonicalized, non-symlink, regular executable file strictly inside `bot_dir/bin/`).
+pub fn is_read_only_bash_command_for_bot(
+    raw_cmd: &str,
+    working_dir: &Path,
+    bot_dir: &Path,
+) -> bool {
+    is_read_only_bash_command_inner(raw_cmd, working_dir, Some(bot_dir))
+}
+
+fn is_read_only_bash_command_inner(
+    raw_cmd: &str,
+    working_dir: &Path,
+    bot_dir: Option<&Path>,
+) -> bool {
     let trimmed = raw_cmd.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if has_unsafe_shell_metacharacters(trimmed) {
+    let Some(stages) = split_read_only_command_stages(trimmed) else {
+        return false;
+    };
+    if stages.is_empty() {
         return false;
     }
-    let subcommands: Vec<&str> = trimmed
-        .split("&&")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if subcommands.is_empty() {
-        return false;
-    }
-    subcommands
+    stages
         .iter()
-        .all(|sub| is_strictly_read_only_simple_command(sub, working_dir))
+        .all(|stage| is_strictly_read_only_simple_command(stage, working_dir, bot_dir))
 }
 
-fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
+fn is_strictly_read_only_simple_command(
+    cmd: &str,
+    working_dir: &Path,
+    bot_dir: Option<&Path>,
+) -> bool {
     let Some(tokens) = split_shell_tokens(cmd) else {
         return false;
     };
@@ -544,7 +886,9 @@ fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
 
     match prog {
         "ls" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df" | "du" | "ps" | "wc"
-        | "file" | "stat" | "tree" | "head" | "tail" | "cat" | "echo" => true,
+        | "file" | "stat" | "tree" | "head" | "tail" | "cat" | "echo" | "cut" | "tr" => true,
+        "sort" => is_read_only_sort_command(&args),
+        "uniq" => is_read_only_uniq_command(&args),
         "rg" | "grep" | "jq" => !has_file_input_flag(&args),
         "date" => !args.iter().any(|a| *a == "-s" || a.starts_with("--set")),
         "find" => !args.iter().any(|a| {
@@ -563,8 +907,183 @@ fn is_strictly_read_only_simple_command(cmd: &str, working_dir: &Path) -> bool {
         "rustc" | "node" | "python3" | "python" | "go" => {
             matches!(args.first().copied(), Some("--version" | "-V" | "version"))
         }
-        _ => false,
+        other => bot_dir
+            .is_some_and(|dir| is_allowlisted_bot_bin_script(other, working_dir, dir)),
     }
+}
+
+/// Strict read-only check for `sort`: blocks output-file flags (`-o`, `--output`),
+/// external command execution (`--compress-program`), file-list input (`--files0-from`),
+/// `--random-source`, and temp-dir overrides (`-T`, `--temporary-directory`).
+fn is_read_only_sort_command(args: &[&str]) -> bool {
+    let mut end_of_options = false;
+    for &arg in args {
+        if end_of_options {
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split_once('=').map(|(k, _)| k).unwrap_or(long);
+            if matches!(
+                name,
+                "output"
+                    | "compress-program"
+                    | "files0-from"
+                    | "random-source"
+                    | "temporary-directory"
+            ) {
+                return false;
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            if arg[1..].contains('o') || arg[1..].contains('T') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Strict read-only check for `uniq`: `uniq [OPTIONS] [INPUT [OUTPUT]]` writes to `OUTPUT`
+/// when given two positional arguments, so allow at most 1 positional argument.
+fn is_read_only_uniq_command(args: &[&str]) -> bool {
+    let mut i = 0;
+    let mut end_of_options = false;
+    let mut positional_count = 0usize;
+
+    while i < args.len() {
+        let arg = args[i];
+        if end_of_options || !arg.starts_with('-') || arg == "-" {
+            positional_count += 1;
+            if positional_count > 1 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (long, None),
+            };
+            match name {
+                "skip-fields" | "skip-chars" | "check-chars" | "group" | "all-repeated" => {
+                    if attached.is_none() && matches!(name, "skip-fields" | "skip-chars" | "check-chars") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        // Short flags: -f, -s, -w take a numeric argument (either attached or next token).
+        let short = &arg[1..];
+        let chars: Vec<char> = short.chars().collect();
+        let mut consumes_next = false;
+        for (idx, &ch) in chars.iter().enumerate() {
+            if matches!(ch, 'f' | 's' | 'w') {
+                if idx + 1 == chars.len() {
+                    consumes_next = true;
+                }
+                break;
+            }
+        }
+        i += if consumes_next { 2 } else { 1 };
+    }
+
+    true
+}
+
+/// Verifies that `prog` is an explicitly allowlisted, non-symlink, regular executable file
+/// strictly inside `bot_dir/bin/` (with no `..` traversal and no `$PATH` lookup).
+fn is_allowlisted_bot_bin_script(prog: &str, working_dir: &Path, bot_dir: &Path) -> bool {
+    // Must be an explicit path (containing '/'), never a bare $PATH lookup.
+    if !prog.contains('/') {
+        return false;
+    }
+
+    let expanded = if let Some(rest) = prog.strip_prefix("~/") {
+        let Some(h) = home_dir() else {
+            return false;
+        };
+        h.join(rest)
+    } else {
+        PathBuf::from(prog)
+    };
+
+    // Reject any explicit `..` traversal in the executable path.
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        working_dir.join(expanded)
+    };
+
+    // Verify canonical bot_dir and canonical bot_dir/bin/ (blocks symlinked bin/ escaping bot_dir).
+    let Ok(canon_bot_dir) = std::fs::canonicalize(bot_dir) else {
+        return false;
+    };
+    let Ok(canon_bin_dir) = std::fs::canonicalize(bot_dir.join("bin")) else {
+        return false;
+    };
+    if !canon_bin_dir.is_dir() || canon_bin_dir.parent() != Some(canon_bot_dir.as_path()) {
+        return false;
+    }
+
+    // Reject symlinks at the script path itself before canonicalization.
+    let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return false;
+    }
+
+    // Canonicalize the script and verify its parent is strictly canonical bot_dir/bin/.
+    let Ok(canon_script) = std::fs::canonicalize(&candidate) else {
+        return false;
+    };
+    if canon_script.parent() != Some(canon_bin_dir.as_path()) {
+        return false;
+    }
+
+    let Ok(meta) = std::fs::metadata(&canon_script) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+
+    let Some(script_name) = canon_script.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_valid_readonly_bin_script_name(script_name) {
+        return false;
+    }
+
+    let allowed = load_bot_readonly_bin_manifest(bot_dir);
+    allowed.iter().any(|entry| entry == script_name)
 }
 
 /// Returns `true` if `args` contains a file-reading pattern/filter flag (`-f`, `--file`,
@@ -581,18 +1100,20 @@ fn has_file_input_flag(args: &[&str]) -> bool {
     })
 }
 
-/// Extracts candidate path arguments from a read-only shell command using the quote-aware
-/// tokenizer, stripping attached `git -C<path>`, `--git-dir=<path>`, `--work-tree=<path>`,
-/// and generic `--flag=<val>` prefixes so space-isolation gates see every path target.
-/// Returns `None` if any subcommand fails strict tokenization.
+/// Extracts candidate path arguments from a read-only shell command (across all `&&` chains
+/// and single-pipe `|` stages) using the quote-aware tokenizer, stripping attached
+/// `git -C<path>`, `--git-dir=<path>`, `--work-tree=<path>`, and generic `--flag=<val>`
+/// prefixes so space-isolation gates see every path target in every stage.
+/// Returns `None` if any stage fails strict splitting or tokenization.
 pub fn extract_read_only_bash_path_args(raw_cmd: &str) -> Option<Vec<String>> {
     let trimmed = raw_cmd.trim();
     if trimmed.is_empty() {
         return Some(Vec::new());
     }
+    let stages = split_read_only_command_stages(trimmed)?;
     let mut out = Vec::new();
-    for sub in trimmed.split("&&").map(str::trim).filter(|s| !s.is_empty()) {
-        let tokens = split_shell_tokens(sub)?;
+    for stage in stages {
+        let tokens = split_shell_tokens(&stage)?;
         let Some(prog) = tokens.first().map(String::as_str) else {
             return None;
         };
@@ -1271,8 +1792,14 @@ pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
         return true;
     }
 
-    // System directories
-    if s.starts_with("/etc/") || s.starts_with("/system/") || s.starts_with("/usr/") {
+    // System directories (including macOS canonical `/private/etc/` symlink target)
+    if s.starts_with("/etc/")
+        || s == "/etc"
+        || s.starts_with("/private/etc/")
+        || s == "/private/etc"
+        || s.starts_with("/system/")
+        || s.starts_with("/usr/")
+    {
         return true;
     }
 
@@ -2182,5 +2709,272 @@ mod tests {
         // Rejects shell expansion / ANSI-C quoting outside single quotes.
         assert!(extract_read_only_bash_path_args("git -C $OTHER status").is_none());
         assert!(extract_read_only_bash_path_args("cat $'/etc/passwd'").is_none());
+
+        // Extracts path arguments across every stage of a read-only pipeline.
+        assert_eq!(
+            extract_read_only_bash_path_args("cat ../other_space/file | head -1").unwrap(),
+            vec!["../other_space/file"]
+        );
+        assert_eq!(
+            extract_read_only_bash_path_args("ls | grep foo ../other_space/secret.txt").unwrap(),
+            vec!["foo", "../other_space/secret.txt"]
+        );
+    }
+
+    #[test]
+    fn split_read_only_pipeline_handles_quotes_and_rejects_unsafe_operators() {
+        assert_eq!(
+            split_read_only_pipeline("curl -s https://example.com/apps.json | jq '.[] | .name'")
+                .unwrap(),
+            vec![
+                "curl -s https://example.com/apps.json",
+                "jq '.[] | .name'",
+            ]
+        );
+        assert_eq!(
+            split_read_only_pipeline(r#"grep "foo|bar" file.txt | sort | uniq -c"#).unwrap(),
+            vec![r#"grep "foo|bar" file.txt"#, "sort", "uniq -c"]
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "ls | ",
+            "| ls",
+            "ls | | wc -l",
+            "ls || rm -rf /",
+            "ls |& cat",
+            "ls && git status",
+            "ls & rm -rf /",
+            "ls ; id",
+            "ls | grep foo > /tmp/x",
+            "ls | grep foo >> /tmp/x",
+            "cat < /etc/passwd",
+            "echo $(id) | cat",
+            "echo `id` | cat",
+            "echo \"$HOME\" | cat",
+            "cat $VAR | head -1",
+            "(ls) | cat",
+            "ls\nrm -rf /",
+            "ls | grep 'unterminated",
+        ] {
+            assert!(
+                split_read_only_pipeline(rejected).is_none(),
+                "expected split_read_only_pipeline to reject: '{rejected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_pipelines_allow_safe_chains_and_reject_unsafe_stages() {
+        let ws = std::env::temp_dir();
+
+        for allowed in [
+            "curl -s https://example.com/apps.json | jq .",
+            "curl -s https://example.com/apps.json | jq '.[] | .name'",
+            "git -C /repo log --oneline | head -3",
+            "ls | wc -l",
+            "cat file.txt | sort | uniq",
+            "cat file.txt | sort -rn | uniq -c | head -10",
+            "cat file.txt | cut -d, -f1 | tr 'a-z' 'A-Z'",
+            "uniq -c file.txt",
+            "ls | wc -l && git status",
+        ] {
+            assert!(
+                is_read_only_bash_command(allowed, &ws),
+                "expected read-only pipeline to be allowed: '{allowed}'"
+            );
+        }
+
+        for blocked in [
+            "ls | tee /tmp/x",
+            "ls | sh",
+            "ls | bash",
+            "ls || rm -rf /",
+            "ls |& cat",
+            "ls | sort -o /tmp/out",
+            "ls | sort -uo /tmp/out",
+            "ls | sort --output=/tmp/out",
+            "ls | sort --output /tmp/out",
+            "ls | sort --compress-program=sh",
+            "ls | sort --files0-from=/etc/passwd",
+            "ls | sort -T /tmp",
+            "uniq input.txt /tmp/out.txt",
+            "cat file.txt | uniq - /tmp/out.txt",
+            "cat /etc/passwd | head -1",
+            "ls | grep foo > /tmp/x",
+            "ls | awk '{print $1}'",
+            "ls | sed 's/a/b/'",
+            "ls | ",
+            "| ls",
+            "ls | | wc -l",
+            "curl -s https://example.com/a | jq . > /tmp/out.json",
+        ] {
+            assert!(
+                !is_read_only_bash_command(blocked, &ws),
+                "expected unsafe pipeline to be blocked: '{blocked}'"
+            );
+        }
+    }
+
+    #[test]
+    fn per_bot_readonly_bin_manifest_enforces_strict_isolation_and_canonicalization() {
+        let base = std::env::temp_dir().join(format!(
+            "horsie-ro-bin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("ws");
+        let bot_a = base.join("bots").join("bot-a");
+        let bot_a_bin = bot_a.join("bin");
+        let bot_b = base.join("bots").join("bot-b");
+        let bot_b_bin = bot_b.join("bin");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&bot_a_bin).unwrap();
+        std::fs::create_dir_all(&bot_b_bin).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let make_script = |path: &Path, executable: bool| {
+            std::fs::write(path, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+
+        let ghs = bot_a_bin.join("ghs");
+        let cycle = bot_a_bin.join("cycle-check.sh");
+        let evil = bot_a_bin.join("evil.sh");
+        let non_exec = bot_a_bin.join("not-exec.sh");
+        let other_ghs = bot_b_bin.join("ghs");
+        let outside_script = outside.join("escape.sh");
+        make_script(&ghs, true);
+        make_script(&cycle, true);
+        make_script(&evil, true);
+        make_script(&non_exec, false);
+        make_script(&other_ghs, true);
+        make_script(&outside_script, true);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_script, bot_a_bin.join("sym-escape.sh")).unwrap();
+            std::os::unix::fs::symlink(&evil, bot_a_bin.join("sym-internal.sh")).unwrap();
+        }
+
+        // Write manifest using object format with an invalid entry that must be ignored.
+        std::fs::write(
+            bot_readonly_bin_manifest_path(&bot_a),
+            r#"{"scripts": ["ghs", "cycle-check.sh", "not-exec.sh", "sym-escape.sh", "sym-internal.sh", "../evil.sh", "sub/ghs"]}"#,
+        )
+        .unwrap();
+
+        let loaded = load_bot_readonly_bin_manifest(&bot_a);
+        assert!(loaded.contains(&"ghs".to_string()));
+        assert!(loaded.contains(&"cycle-check.sh".to_string()));
+        assert!(!loaded.iter().any(|s| s.contains('/') || s.contains("..")));
+
+        // Allowed: own allowlisted scripts (standalone and in read-only pipelines)
+        assert!(is_read_only_bash_command_for_bot(
+            &format!("{} pr list -R org/repo", ghs.display()),
+            &ws,
+            &bot_a
+        ));
+        assert!(is_read_only_bash_command_for_bot(
+            &format!("{} | head -20", cycle.display()),
+            &ws,
+            &bot_a
+        ));
+        assert!(is_read_only_bash_command_for_bot(
+            &format!("{} pr list -R org/repo | grep open | wc -l", ghs.display()),
+            &ws,
+            &bot_a
+        ));
+
+        // Plain is_read_only_bash_command (without bot_dir) must still reject bot bin scripts.
+        assert!(!is_read_only_bash_command(
+            &format!("{} pr list -R org/repo", ghs.display()),
+            &ws
+        ));
+
+        // Rejected: unlisted script, other bot's bin/, bare name, non-executable, symlinks,
+        // path traversal, $ expansion, secret paths, and unsafe pipes.
+        let mut rejected = vec![
+            format!("{} --help", evil.display()),
+            format!("{} pr list", other_ghs.display()),
+            "ghs pr list".to_string(),
+            format!("{}/../bin/ghs pr list", bot_a_bin.display()),
+            format!("{}/../bin/evil.sh", bot_a_bin.display()),
+            format!("{} $SECRET", ghs.display()),
+            format!("{} \"$(id)\"", ghs.display()),
+            format!("{} ~/.ssh/id_rsa", ghs.display()),
+            format!("{} /etc/passwd", ghs.display()),
+            format!("{} pr list | tee /tmp/out", ghs.display()),
+            format!("{} pr list > /tmp/out", ghs.display()),
+        ];
+        #[cfg(unix)]
+        {
+            rejected.push(format!("{}", non_exec.display()));
+            rejected.push(format!("{}", bot_a_bin.join("sym-escape.sh").display()));
+            rejected.push(format!("{}", bot_a_bin.join("sym-internal.sh").display()));
+        }
+
+        for cmd in rejected {
+            assert!(
+                !is_read_only_bash_command_for_bot(&cmd, &ws, &bot_a),
+                "expected bot bin command to be blocked: '{cmd}'"
+            );
+        }
+
+        // Array manifest format is also supported.
+        std::fs::write(bot_readonly_bin_manifest_path(&bot_a), r#"["ghs"]"#).unwrap();
+        assert!(is_read_only_bash_command_for_bot(
+            &format!("{} pr list", ghs.display()),
+            &ws,
+            &bot_a
+        ));
+        assert!(!is_read_only_bash_command_for_bot(
+            &format!("{}", cycle.display()),
+            &ws,
+            &bot_a
+        ));
+
+        // Write protection helper blocks bin/ and readonly-bin.json (case-insensitively),
+        // while allowing memory/ and agent.md.
+        assert!(is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &ghs.to_string_lossy()),
+            &bot_a
+        ));
+        assert!(is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &bot_a_bin.to_string_lossy()),
+            &bot_a
+        ));
+        assert!(is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &bot_a.join("BIN").join("evil.sh").to_string_lossy()),
+            &bot_a
+        ));
+        assert!(is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &bot_readonly_bin_manifest_path(&bot_a).to_string_lossy()),
+            &bot_a
+        ));
+        assert!(is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &bot_a.join("ReadOnly-Bin.JSON").to_string_lossy()),
+            &bot_a
+        ));
+        assert!(!is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &bot_a.join("memory/notes.md").to_string_lossy()),
+            &bot_a
+        ));
+        assert!(!is_bot_readonly_bin_protected_path(
+            &resolve_path(&ws, &bot_a.join("agent.md").to_string_lossy()),
+            &bot_a
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

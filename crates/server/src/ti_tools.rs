@@ -432,7 +432,15 @@ fn destructive_ti_action(call: &ToolCall) -> Option<String> {
         .unwrap_or("")
         .trim();
     let destructive = match call.name.as_str() {
-        "horsie_spaces" | "horsie_bots" | "horsie_sessions" => action == "delete",
+        "horsie_spaces" | "horsie_sessions" => action == "delete",
+        "horsie_bots" => {
+            action == "delete"
+                || (action == "update"
+                    && call
+                        .arguments
+                        .get("readonly_bin_scripts")
+                        .is_some_and(|v| !v.is_null()))
+        }
         "horsie_models" => action == "remove",
         "horsie_providers" => action == "update",
         "horsie_mcp_servers" => matches!(action, "upsert" | "remove" | "set_enabled"),
@@ -1601,6 +1609,11 @@ impl Tool for TiBotsTool {
                     "clear_avatar": {
                         "type": "boolean",
                         "description": "For update: clear the bot's custom avatar image and revert to its emoji icon. Cannot be combined with avatar_path."
+                    },
+                    "readonly_bin_scripts": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For update: explicit allowlist of read-only script basenames (no '/' or '..') permitted to execute from this bot's own `<bot_dir>/bin/` directory. Written to `<bot_dir>/readonly-bin.json`. Requires explicit user confirmation."
                     }
                 },
                 "required": ["action"]
@@ -1657,6 +1670,7 @@ impl Tool for TiBotsTool {
                                 "avatar_url": b.avatar_url(),
                                 "has_avatar": b.avatar_version.is_some(),
                                 "avatar_version": b.avatar_version,
+                                "readonly_bin_scripts": horsie_core::policy::load_bot_readonly_bin_manifest(&b.bot_dir),
                             }));
                         }
                     }
@@ -1982,12 +1996,55 @@ impl Tool for TiBotsTool {
                     None
                 };
 
+                let readonly_bin_scripts_update = match call.arguments.get("readonly_bin_scripts") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Array(arr)) => {
+                        let mut names = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Some(s) = item.as_str() else {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    "'readonly_bin_scripts' must be an array of strings."
+                                        .to_string(),
+                                ));
+                            };
+                            if !horsie_core::policy::is_valid_readonly_bin_script_name(s) {
+                                return Ok(ToolResult::error(
+                                    &call.id,
+                                    &call.name,
+                                    format!(
+                                        "Invalid readonly bin script name '{s}': must be a plain basename with no '/' or '..'."
+                                    ),
+                                ));
+                            }
+                            names.push(s.to_string());
+                        }
+                        Some(names)
+                    }
+                    Some(_) => {
+                        return Ok(ToolResult::error(
+                            &call.id,
+                            &call.name,
+                            "'readonly_bin_scripts' must be an array of strings.".to_string(),
+                        ));
+                    }
+                };
+
                 if let Err(e) = self.admin.store.update_bot(&bot) {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
                         format!("Failed to update bot: {e}"),
                     ));
+                }
+
+                if let Some(scripts) = readonly_bin_scripts_update {
+                    if let Err(e) =
+                        horsie_core::policy::write_bot_readonly_bin_manifest(&bot.bot_dir, &scripts)
+                    {
+                        return Ok(ToolResult::error(&call.id, &call.name, e));
+                    }
                 }
 
                 if let Some((mime, bytes, version)) = avatar_update {
@@ -2038,6 +2095,7 @@ impl Tool for TiBotsTool {
                             "paused": updated.paused,
                             "avatar_url": updated.avatar_url(),
                             "has_avatar": updated.avatar_version.is_some(),
+                            "readonly_bin_scripts": horsie_core::policy::load_bot_readonly_bin_manifest(&updated.bot_dir),
                             "avatar_version": updated.avatar_version,
                         }
                     }))
@@ -4135,6 +4193,74 @@ for raw in sys.stdin:
                 .get_bot_avatar(horsie_extensions::BUILTIN_HORSIE_BOT_ID)
                 .unwrap()
                 .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn horsie_bots_update_readonly_bin_scripts_and_confirmation_required() {
+        let (dir, admin, host) = make_test_ctx("bots_readonly_bin");
+        let space = admin.store.create_space("Dev").unwrap();
+        let bot = admin
+            .store
+            .ensure_space_bot(&space.id, ThinkingLevel::Off)
+            .unwrap();
+        let bots_tool = host.tools.get("horsie_bots").unwrap();
+        let tctx = dummy_tool_ctx(BUILTIN_TI_SESSION_ID);
+
+        // Updating readonly_bin_scripts requires explicit user confirmation.
+        let update_call = ti_call(
+            "horsie_bots",
+            json!({
+                "action": "update",
+                "bot_id": bot.id,
+                "readonly_bin_scripts": ["ghs", "cycle-check.sh"]
+            }),
+        );
+        assert!(bots_tool.confirmation_required(&update_call).is_some());
+
+        // Regular name update does not require confirmation.
+        let name_call = ti_call(
+            "horsie_bots",
+            json!({
+                "action": "update",
+                "bot_id": bot.id,
+                "name": "Dev Maintainer"
+            }),
+        );
+        assert!(bots_tool.confirmation_required(&name_call).is_none());
+
+        // Invalid script names (with '/' or '..') are rejected.
+        for bad in ["../evil.sh", "sub/ghs", "..", "."] {
+            let bad_res = bots_tool
+                .execute(
+                    &ti_call(
+                        "horsie_bots",
+                        json!({
+                            "action": "update",
+                            "bot_id": bot.id,
+                            "readonly_bin_scripts": [bad]
+                        }),
+                    ),
+                    &tctx,
+                )
+                .await
+                .unwrap();
+            assert!(bad_res.is_error, "expected invalid script '{bad}' to error");
+        }
+
+        // Valid update writes `<bot_dir>/readonly-bin.json` and is returned in update & list.
+        let ok_res = bots_tool.execute(&update_call, &tctx).await.unwrap();
+        assert!(!ok_res.is_error, "{}", ok_res.text_summary());
+        let parsed: Value = serde_json::from_str(&ok_res.text_summary()).unwrap();
+        assert_eq!(
+            parsed["bot"]["readonly_bin_scripts"],
+            json!(["ghs", "cycle-check.sh"])
+        );
+        assert_eq!(
+            horsie_core::policy::load_bot_readonly_bin_manifest(&bot.bot_dir),
+            vec!["ghs".to_string(), "cycle-check.sh".to_string()]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

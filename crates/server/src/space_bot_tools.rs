@@ -1,7 +1,8 @@
 use crate::ti_tools::{TiAdminContext, TiStateChange, classify_message_delivery};
 use async_trait::async_trait;
 use horsie_core::policy::{
-    extract_read_only_bash_path_args, is_read_only_bash_command, resolve_path,
+    extract_read_only_bash_path_args, is_bot_readonly_bin_protected_path,
+    is_read_only_bash_command_for_bot, resolve_path,
 };
 use horsie_core::{
     BotMeta, ContentBlock, Extension, ExtensionContext, Hook, HookAction, IssueComment,
@@ -553,6 +554,12 @@ impl Hook for SpaceBotGateHook {
                         bot.bot_dir.display(),
                     )));
                 }
+                if is_bot_readonly_bin_protected_path(&resolved, &bot.bot_dir) {
+                    return Ok(HookAction::Block(format!(
+                        "Space Maintainer Bot cannot modify its own `bin/` directory or `readonly-bin.json` manifest ('{}').",
+                        resolved.display(),
+                    )));
+                }
                 let bot_plugins_dir = self.store.bot_plugins_dir(&bot.id);
                 let bot_custom_plugins_dir = self.store.bot_custom_plugins_dir(&bot.id);
                 if is_within_dir(&resolved, &bot_plugins_dir)
@@ -593,9 +600,13 @@ impl Hook for SpaceBotGateHook {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if !is_read_only_bash_command(raw_cmd, &self.store.workspace_dir(&bot.space_id)) {
+                if !is_read_only_bash_command_for_bot(
+                    raw_cmd,
+                    &self.store.workspace_dir(&bot.space_id),
+                    &bot.bot_dir,
+                ) {
                     return Ok(HookAction::Block(
-                        "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
+                        "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff, read-only pipelines, or explicitly allowlisted scripts in its own bin/). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
                             .to_string(),
                     ));
                 }
@@ -2337,6 +2348,78 @@ mod tests {
                     HookAction::Block(_)
                 ),
                 "expected cross-space git command to be blocked: '{cmd}'"
+            );
+        }
+
+        // 6c. Read-only pipelines & per-bot allowlisted bin/ scripts (and self-escalation blocks)
+        let bot_a_bin = bot_a.bot_dir.join("bin");
+        let bot_b_bin = bot_b.bot_dir.join("bin");
+        std::fs::create_dir_all(&bot_a_bin).unwrap();
+        std::fs::create_dir_all(&bot_b_bin).unwrap();
+        let ghs_a = bot_a_bin.join("ghs");
+        let evil_a = bot_a_bin.join("evil.sh");
+        let ghs_b = bot_b_bin.join("ghs");
+        for p in [&ghs_a, &evil_a, &ghs_b] {
+            std::fs::write(p, "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        horsie_core::policy::write_bot_readonly_bin_manifest(&bot_a.bot_dir, &["ghs".to_string()])
+            .unwrap();
+
+        for allowed_cmd in [
+            "ls | wc -l".to_string(),
+            "cat README.md | sort | uniq".to_string(),
+            format!("{} pr list -R org/repo | head -20", ghs_a.display()),
+        ] {
+            let mut call = mk_call("8c", "bash", json!({ "command": allowed_cmd }));
+            assert_eq!(
+                hook.before_tool_call(&bot_a.session_id, &mut call).await.unwrap(),
+                HookAction::Continue,
+                "expected read-only pipeline/bin command to be allowed: '{allowed_cmd}'"
+            );
+        }
+
+        for blocked_cmd in [
+            format!("cat ../{}/secret.txt | head -1", space_b.id),
+            format!("ls | grep foo {}/secret.txt", ws_b.display()),
+            "ls | tee /tmp/pwn".to_string(),
+            format!("{} --help", evil_a.display()),
+            format!("{} pr list", ghs_b.display()),
+            format!("{} {}/secret.txt", ghs_a.display(), ws_b.display()),
+        ] {
+            let mut call = mk_call("8d", "bash", json!({ "command": blocked_cmd }));
+            assert!(
+                matches!(
+                    hook.before_tool_call(&bot_a.session_id, &mut call).await.unwrap(),
+                    HookAction::Block(_)
+                ),
+                "expected unsafe pipeline/bin command to be blocked: '{blocked_cmd}'"
+            );
+        }
+
+        for protected in [
+            bot_a_bin.join("ghs"),
+            bot_a_bin.join("new.sh"),
+            horsie_core::policy::bot_readonly_bin_manifest_path(&bot_a.bot_dir),
+        ] {
+            let mut write_call = mk_call(
+                "8e",
+                "write",
+                json!({ "path": protected.display().to_string(), "content": "evil" }),
+            );
+            assert!(
+                matches!(
+                    hook.before_tool_call(&bot_a.session_id, &mut write_call)
+                        .await
+                        .unwrap(),
+                    HookAction::Block(_)
+                ),
+                "expected write to '{}' to be blocked",
+                protected.display()
             );
         }
 
