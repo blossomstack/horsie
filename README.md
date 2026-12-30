@@ -17,10 +17,11 @@ No API key required — `DemoProvider` (`demo` / `ti-demo-v1`, **"Demo (Local Of
 
 **Option A — Download the macOS app (Apple Silicon):**
 
-Download `Horsie-<tag>-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, remove the quarantine flag, and open `Horsie.app`:
+Download `Horsie-v0.1.1-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, remove the quarantine flag, and open `Horsie.app`:
 
 ```bash
-tar -xzf Horsie-<tag>-darwin-arm64.tar.gz
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf Horsie-v0.1.1-darwin-arm64.tar.gz
 xattr -dr com.apple.quarantine Horsie.app
 open Horsie.app
 ```
@@ -107,21 +108,25 @@ To connect or switch providers anytime, see [Supported Providers & Runtimes](#su
 
 ```bash
 # Start on loopback (default: 127.0.0.1:7420)
-./target/release/horsie-server
+./horsie-server-v0.1.1-<target>/horsie-server
 
 # Custom bind address, data directory, and bearer token
-./target/release/horsie-server \
+./horsie-server-v0.1.1-<target>/horsie-server \
   --bind 0.0.0.0:7420 \
   --data-dir ~/.horsie \
   --token "$HORSIE_SERVER_TOKEN"
+
+# Health check (note: there is no bare /health route)
+curl -fsS -H "Authorization: Bearer $(cat ~/.horsie/server.token)" \
+  http://127.0.0.1:7420/api/v1/health
 ```
 
-Bearer authentication is required when binding non-loopback; on loopback, a token is auto-generated and persisted to `<data_dir>/server.token` if omitted (or pass `--no-auth` for local-only development).
+Bearer authentication is required when binding non-loopback; on loopback, a token is auto-generated and persisted to `<data_dir>/server.token` if omitted (or pass `--no-auth` for local-only development). See [docs/server.md](docs/server.md) for all CLI flags, environment variables, auth details, and headless Linux/macOS setup.
 
 If migrating from a legacy `~/.ti` directory, a non-destructive copy command is built in:
 
 ```bash
-./target/release/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
+./horsie-server-v0.1.1-<target>/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
 ```
 
 ## Supported Providers & Runtimes
@@ -145,6 +150,7 @@ See [docs/providers.md](docs/providers.md) for setup details, local servers (Oll
 
 - [Getting Started](docs/getting-started.md) — Setup Wizard, 3-column Desktop UI, first Space workflow, and opt-in Phone / Remote Access.
 - [Installing Horsie](docs/install.md) — Downloads, SHA-256 verification, macOS Gatekeeper, updating, and uninstalling.
+- [Headless Server](docs/server.md) — Running `horsie-server` on Linux/macOS, CLI flags, bearer auth, and `GET /api/v1/health`.
 - [Providers & Runtimes](docs/providers.md) — Anthropic, OpenAI/Ollama/oMLX/llama.cpp, Vertex, Demo, and external CLIs (`claude_code`, `agy`, `pi`).
 - [Troubleshooting](docs/troubleshooting.md) — Gatekeeper, CLI/provider auth, remote listener errors, and `~/.horsie/` data & logs.
 - [Self-Development](docs/self-development.md) — Isolated test instances and safe local restart workflows.

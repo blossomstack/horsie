@@ -1718,7 +1718,7 @@ mod tests {
         assert_eq!(parsed.kind, EventNotificationKind::BotInboxDigest);
         assert_eq!(parsed.title, "📬 Bot Inbox Digest: 1 new notification");
         assert!(parsed.body.contains("Ti Agent started"));
-        assert!(parsed.body.contains("Use `bot_inbox`"));
+        assert!(!parsed.body.contains("Use `bot_inbox`"));
         assert!(!parsed.body.starts_with('\n'));
 
         let urgent_plural = format_coalesced_wakeup(&[msg1, msg2], false);
