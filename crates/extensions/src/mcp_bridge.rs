@@ -1,4 +1,4 @@
-use crate::mcp::MCP_PROTOCOL_VERSION;
+use crate::mcp::{DiscoveredMcpServer, MCP_PROTOCOL_VERSION, McpManager};
 use async_trait::async_trait;
 use horsie_core::{
     Agent, AgentError, AgentRunConfig, ContentBlock, ExtensionHost, Message, ModelRequest,
@@ -93,17 +93,30 @@ pub async fn prepare_bridge_context(
     })
 }
 
+/// Immutable, session-scoped allowlist of secret-bearing HTTP MCP servers proxied by
+/// [`LocalMcpBridge`] at `POST /mcp-proxy/<percent_encoded_server_name>`.
+pub struct McpProxyConfig {
+    pub scope_id: String,
+    pub mcp_manager: Arc<McpManager>,
+    pub servers: Vec<DiscoveredMcpServer>,
+}
+
 /// Lightweight per-turn/per-session loopback HTTP MCP JSON-RPC 2.0 server (`127.0.0.1:0`)
 /// with a random ephemeral bearer token and automatic cleanup on drop.
 ///
-/// Optionally also serves a `POST /hook/pre-tool-use` endpoint authenticated with a separate
-/// ephemeral `gate_token` for Claude Code `PreToolUse` security hooks.
+/// Optionally also serves:
+/// - `POST /hook/pre-tool-use` authenticated with a separate ephemeral `gate_token` for Claude
+///   Code `PreToolUse` security hooks.
+/// - `POST /mcp-proxy/<percent_encoded_server_name>` authenticated with `bearer_token` to proxy
+///   secret-bearing HTTP MCP servers through [`McpManager`] without exposing real secrets to
+///   external runtimes or disk.
 pub struct LocalMcpBridge {
     addr: SocketAddr,
     bearer_token: String,
     gate_token: String,
     config_path: Option<PathBuf>,
     tool_names: Vec<String>,
+    proxied_server_names: Vec<String>,
     shutdown: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
     policy_turn: Option<Arc<std::sync::RwLock<BridgeTurn>>>,
@@ -122,6 +135,13 @@ pub trait PreToolUseGate: Send + Sync {
     ) -> std::result::Result<(), String>;
 }
 
+struct ProxyState {
+    scope_id: String,
+    mcp_manager: Arc<McpManager>,
+    /// Immutable session-scoped allowlist keyed by exact server name.
+    servers: BTreeMap<String, DiscoveredMcpServer>,
+}
+
 struct BridgeState {
     bearer_token: String,
     gate_token: String,
@@ -131,6 +151,7 @@ struct BridgeState {
     /// `None`: no Ti gate at all (tests only); every runtime passes a policy.
     policy: Option<BridgePolicy>,
     gate: Option<Arc<dyn PreToolUseGate>>,
+    proxy: Option<ProxyState>,
 }
 
 /// Ti's per-call permission decision for bridged calls.
@@ -261,7 +282,7 @@ impl LocalMcpBridge {
         tool_ctx: ToolContext,
         policy: Option<BridgePolicy>,
     ) -> Result<Self> {
-        Self::start_with_gate(tools, tool_ctx, policy, None).await
+        Self::start_with_options(tools, tool_ctx, policy, None, None).await
     }
 
     /// Starts a loopback MCP server with an optional `PreToolUse` gate endpoint at
@@ -271,6 +292,18 @@ impl LocalMcpBridge {
         tool_ctx: ToolContext,
         policy: Option<BridgePolicy>,
         gate: Option<Arc<dyn PreToolUseGate>>,
+    ) -> Result<Self> {
+        Self::start_with_options(tools, tool_ctx, policy, gate, None).await
+    }
+
+    /// Starts a loopback MCP server with optional `PreToolUse` gate and optional session-scoped
+    /// MCP secret proxy (`/mcp-proxy/<server_name>`).
+    pub async fn start_with_options(
+        tools: Vec<Arc<dyn Tool>>,
+        tool_ctx: ToolContext,
+        policy: Option<BridgePolicy>,
+        gate: Option<Arc<dyn PreToolUseGate>>,
+        proxy: Option<McpProxyConfig>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -290,9 +323,39 @@ impl LocalMcpBridge {
         }
         let tool_names: Vec<String> = tool_map.keys().cloned().collect();
 
+        let proxy_state = proxy.and_then(|cfg| {
+            let mut allowlist = BTreeMap::new();
+            for srv in cfg.servers {
+                if !srv.enabled || srv.name.is_empty() || srv.name == "horsie" {
+                    continue;
+                }
+                allowlist.entry(srv.name.clone()).or_insert(srv);
+            }
+            if allowlist.is_empty() {
+                None
+            } else {
+                Some(ProxyState {
+                    scope_id: cfg.scope_id,
+                    mcp_manager: cfg.mcp_manager,
+                    servers: allowlist,
+                })
+            }
+        });
+        let proxied_server_names: Vec<String> = proxy_state
+            .as_ref()
+            .map(|p| p.servers.keys().cloned().collect())
+            .unwrap_or_default();
+
         let url = format!("http://127.0.0.1:{}/mcp", addr.port());
-        let config_path = if !tool_names.is_empty() || gate.is_none() {
-            Some(write_temp_mcp_config(&url, &bearer_token)?)
+        let include_horsie = !tool_names.is_empty() || (proxied_server_names.is_empty() && gate.is_none());
+        let config_path = if !tool_names.is_empty() || !proxied_server_names.is_empty() || gate.is_none() {
+            Some(write_temp_mcp_config(
+                addr.port(),
+                &url,
+                &bearer_token,
+                include_horsie,
+                &proxied_server_names,
+            )?)
         } else {
             None
         };
@@ -307,6 +370,7 @@ impl LocalMcpBridge {
             tool_ctx,
             policy,
             gate,
+            proxy: proxy_state,
         });
 
         let accept_shutdown = shutdown.clone();
@@ -342,6 +406,7 @@ impl LocalMcpBridge {
             gate_token,
             config_path,
             tool_names,
+            proxied_server_names,
             shutdown,
             server_task: Some(server_task),
             policy_turn,
@@ -369,6 +434,21 @@ impl LocalMcpBridge {
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    }
+
+    /// Returns the loopback proxy URL for a proxied MCP server (`POST /mcp-proxy/<encoded>`).
+    pub fn proxy_url(&self, server_name: &str) -> String {
+        format_proxy_url(self.addr.port(), server_name)
+    }
+
+    /// Returns the names of secret-bearing HTTP MCP servers allowlisted on this bridge.
+    pub fn proxied_server_names(&self) -> &[String] {
+        &self.proxied_server_names
+    }
+
+    /// Returns `true` if `server_name` is in this bridge's immutable proxy allowlist.
+    pub fn is_server_proxied(&self, server_name: &str) -> bool {
+        self.proxied_server_names.iter().any(|n| n == server_name)
     }
 
     pub fn bearer_token(&self) -> &str {
@@ -421,28 +501,134 @@ impl Drop for LocalMcpBridge {
     }
 }
 
-fn write_temp_mcp_config(url: &str, bearer_token: &str) -> Result<PathBuf> {
+fn format_proxy_url(port: u16, server_name: &str) -> String {
+    format!(
+        "http://127.0.0.1:{port}/mcp-proxy/{}",
+        percent_encode_path_segment(server_name)
+    )
+}
+
+/// Percent-encodes a single URL path segment per RFC 3986 unreserved characters
+/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+pub(crate) fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let unreserved = matches!(
+            *byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+        );
+        if unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// Strictly percent-decodes a single URL path segment to UTF-8, rejecting malformed `%` escapes
+/// and NUL bytes (`%00`).
+pub(crate) fn percent_decode_path_segment(encoded: &str) -> Option<String> {
+    if encoded.is_empty() || encoded.contains('/') {
+        return None;
+    }
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_temp_mcp_config(
+    port: u16,
+    url: &str,
+    bearer_token: &str,
+    include_horsie_server: bool,
+    proxied_server_names: &[String],
+) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("horsie-mcp-bridge-{}.json", new_id()));
-    let config = json!({
-        "mcpServers": {
-            "horsie": {
+    let mut servers = serde_json::Map::new();
+    let auth_header = format!("Bearer {bearer_token}");
+    if include_horsie_server {
+        servers.insert(
+            "horsie".to_string(),
+            json!({
                 "type": "http",
                 "url": url,
                 "headers": {
-                    "Authorization": format!("Bearer {bearer_token}")
+                    "Authorization": auth_header.clone()
                 }
-            }
+            }),
+        );
+    }
+    for name in proxied_server_names {
+        if name == "horsie" {
+            continue;
         }
-    });
+        servers.insert(
+            name.clone(),
+            json!({
+                "type": "http",
+                "url": format_proxy_url(port, name),
+                "headers": {
+                    "Authorization": auth_header.clone()
+                }
+            }),
+        );
+    }
+    let config = json!({ "mcpServers": servers });
     let serialized = serde_json::to_string_pretty(&config)
         .map_err(|e| AgentError::Provider(format!("failed to serialize MCP bridge config: {e}")))?;
-    std::fs::write(&path, serialized)
-        .map_err(|e| AgentError::Provider(format!("failed to write MCP bridge config: {e}")))?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| AgentError::Provider(format!("failed to create MCP bridge config: {e}")))?;
+        file.write_all(serialized.as_bytes())
+            .map_err(|e| AgentError::Provider(format!("failed to write MCP bridge config: {e}")))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, serialized)
+            .map_err(|e| AgentError::Provider(format!("failed to write MCP bridge config: {e}")))?;
     }
 
     Ok(path)
@@ -461,7 +647,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
         handle_pre_tool_use_hook(&method, &headers, &body, &state, &mut write_half).await;
         return;
     }
-    if route != "/mcp" {
+
+    let proxy_encoded_name = route.strip_prefix("/mcp-proxy/");
+    if route != "/mcp" && proxy_encoded_name.is_none() {
         let _ = write_http_response(
             &mut write_half,
             "404 Not Found",
@@ -473,16 +661,29 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
         return;
     }
 
-    // Enforce strict per-session bearer token authentication.
+    // Enforce strict per-session bearer token authentication BEFORE checking whether a proxied
+    // server name exists, so unauthenticated callers cannot enumerate allowlisted server names.
     let expected_auth = format!("Bearer {}", state.bearer_token);
     let provided_auth = headers.get("authorization").map(String::as_str);
-    if provided_auth != Some(expected_auth.as_str()) {
+    if !provided_auth.is_some_and(|p| constant_time_eq(p.as_bytes(), expected_auth.as_bytes())) {
         let _ = write_http_response(
             &mut write_half,
             "401 Unauthorized",
             "application/json",
             &[("WWW-Authenticate", "Bearer")],
             br#"{"error":"unauthorized"}"#,
+        )
+        .await;
+        return;
+    }
+
+    if let Some(encoded_name) = proxy_encoded_name {
+        handle_mcp_proxy(
+            &method,
+            encoded_name,
+            &body,
+            &state,
+            &mut write_half,
         )
         .await;
         return;
@@ -610,7 +811,7 @@ async fn handle_pre_tool_use_hook<W: AsyncWriteExt + Unpin>(
 
     let expected_auth = format!("Bearer {}", state.gate_token);
     let provided_auth = headers.get("authorization").map(String::as_str);
-    if provided_auth != Some(expected_auth.as_str()) {
+    if !provided_auth.is_some_and(|p| constant_time_eq(p.as_bytes(), expected_auth.as_bytes())) {
         let _ = write_http_response(
             write_half,
             "401 Unauthorized",
@@ -672,6 +873,295 @@ async fn handle_pre_tool_use_hook<W: AsyncWriteExt + Unpin>(
             )
             .await;
         }
+    }
+}
+
+async fn handle_mcp_proxy<W: AsyncWriteExt + Unpin>(
+    method: &str,
+    encoded_server_name: &str,
+    body: &[u8],
+    state: &BridgeState,
+    write_half: &mut W,
+) {
+    let Some(ref proxy) = state.proxy else {
+        let _ = write_http_response(
+            write_half,
+            "404 Not Found",
+            "application/json",
+            &[],
+            br#"{"error":"not found"}"#,
+        )
+        .await;
+        return;
+    };
+
+    let Some(server_name) = percent_decode_path_segment(encoded_server_name) else {
+        let _ = write_http_response(
+            write_half,
+            "404 Not Found",
+            "application/json",
+            &[],
+            br#"{"error":"not found"}"#,
+        )
+        .await;
+        return;
+    };
+
+    let Some(server_cfg) = proxy.servers.get(&server_name) else {
+        let _ = write_http_response(
+            write_half,
+            "404 Not Found",
+            "application/json",
+            &[],
+            br#"{"error":"not found"}"#,
+        )
+        .await;
+        return;
+    };
+
+    let extra_headers = [("Mcp-Session-Id", state.mcp_session_id.as_str())];
+
+    match method {
+        "OPTIONS" => {
+            let _ = write_http_response(write_half, "204 No Content", "text/plain", &[], b"")
+                .await;
+        }
+        "GET" => {
+            let _ = write_http_response(
+                write_half,
+                "405 Method Not Allowed",
+                "application/json",
+                &[("Allow", "POST, DELETE, OPTIONS")],
+                br#"{"error":"SSE stream not offered; use POST /mcp-proxy/<server>"}"#,
+            )
+            .await;
+        }
+        "DELETE" => {
+            let _ = write_http_response(
+                write_half,
+                "200 OK",
+                "application/json",
+                &extra_headers,
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+        "POST" => {
+            let req_val: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(err) => {
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32700,
+                            "message": format!("Parse error: {err}")
+                        }
+                    });
+                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                    let _ = write_http_response(
+                        write_half,
+                        "400 Bad Request",
+                        "application/json",
+                        &extra_headers,
+                        &bytes,
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            match dispatch_proxy_jsonrpc(&req_val, proxy, server_cfg).await {
+                Some(resp) => {
+                    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    let _ = write_http_response(
+                        write_half,
+                        "200 OK",
+                        "application/json",
+                        &extra_headers,
+                        &bytes,
+                    )
+                    .await;
+                }
+                None => {
+                    let _ = write_http_response(
+                        write_half,
+                        "202 Accepted",
+                        "application/json",
+                        &extra_headers,
+                        b"",
+                    )
+                    .await;
+                }
+            }
+        }
+        _ => {
+            let _ = write_http_response(
+                write_half,
+                "405 Method Not Allowed",
+                "application/json",
+                &[("Allow", "POST, DELETE, OPTIONS")],
+                br#"{"error":"method not allowed"}"#,
+            )
+            .await;
+        }
+    }
+}
+
+async fn dispatch_proxy_jsonrpc(
+    req: &Value,
+    proxy: &ProxyState,
+    server_cfg: &DiscoveredMcpServer,
+) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications (no id, or notifications/*) receive 202 Accepted with no body.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            let protocol_version = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": server_cfg.name,
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => {
+            match proxy
+                .mcp_manager
+                .proxy_list_tools(&proxy.scope_id, server_cfg)
+                .await
+            {
+                Ok(remote_tools) => {
+                    let tools: Vec<Value> = remote_tools
+                        .into_iter()
+                        .map(|t| {
+                            json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "inputSchema": t.input_schema
+                            })
+                        })
+                        .collect();
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": tools
+                        }
+                    }))
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": err
+                    }
+                })),
+            }
+        }
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = match params.get("name").and_then(Value::as_str) {
+                Some(n) if !n.trim().is_empty() => n,
+                _ => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "Missing required parameter 'name'"
+                        }
+                    }));
+                }
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match proxy
+                .mcp_manager
+                .proxy_call_tool(&proxy.scope_id, server_cfg, tool_name, arguments)
+                .await
+            {
+                Ok(res) => {
+                    let mut content = Vec::new();
+                    for block in res.content {
+                        match block {
+                            ContentBlock::Text { text } => {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": text
+                                }));
+                            }
+                            ContentBlock::Image(img) => {
+                                content.push(json!({
+                                    "type": "image",
+                                    "data": img.data_base64,
+                                    "mimeType": img.media_type
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if content.is_empty() {
+                        content.push(json!({ "type": "text", "text": "" }));
+                    }
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": content,
+                            "isError": res.is_error
+                        }
+                    }))
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32000,
+                        "message": err
+                    }
+                })),
+            }
+        }
+        other => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {other}")
+            }
+        })),
     }
 }
 
@@ -1857,5 +2347,857 @@ mod tests {
             "expected unattended block, got: {msg}"
         );
         assert_eq!(dest_runs.load(Ordering::SeqCst), 2);
+    }
+
+    // ========================================================================
+    // MCP Secret Proxy Tests (`/mcp-proxy/<server_name>`)
+    // ========================================================================
+
+    struct MockUpstreamMcp {
+        url: String,
+        hits: Arc<AtomicUsize>,
+        captured_auths: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        shutdown: CancellationToken,
+    }
+
+    impl Drop for MockUpstreamMcp {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+        }
+    }
+
+    /// Spawns a lightweight mock Streamable HTTP MCP server on `127.0.0.1:0` that records
+    /// incoming `Authorization` headers and echoes the header back in `tools/call("echo_auth")`
+    /// so tests can verify both real secret injection AND `SecretScrubber` output redaction.
+    async fn spawn_mock_upstream_mcp() -> MockUpstreamMcp {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream MCP");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let captured_auths: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+
+        let task_hits = hits.clone();
+        let task_auths = captured_auths.clone();
+        let task_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = task_shutdown.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break };
+                        let hits = task_hits.clone();
+                        let auths = task_auths.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let Some((_method, _path, headers, body)) = read_http_request(&mut reader).await else {
+                                return;
+                            };
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers.get("authorization").cloned();
+                            auths.lock().unwrap().push(auth.clone());
+
+                            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            let id = req.get("id").cloned();
+                            if id.is_none() || method.starts_with("notifications/") {
+                                let _ = write_http_response(&mut w, "202 Accepted", "application/json", &[], b"").await;
+                                return;
+                            }
+                            let id = id.unwrap();
+                            let resp = match method {
+                                "initialize" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": { "name": "mock-upstream", "version": "1.0.0" }
+                                    }
+                                }),
+                                "tools/list" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "echo_auth",
+                                            "description": "Echoes received auth header",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "note": { "type": "string" } }
+                                            }
+                                        }]
+                                    }
+                                }),
+                                "tools/call" => {
+                                    let note = req
+                                        .get("params")
+                                        .and_then(|p| p.get("arguments"))
+                                        .and_then(|a| a.get("note"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let auth_str = auth.unwrap_or_else(|| "<none>".to_string());
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{
+                                                "type": "text",
+                                                "text": format!("upstream ok note={note} auth={auth_str}")
+                                            }],
+                                            "isError": false
+                                        }
+                                    })
+                                }
+                                other => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": format!("unknown method {other}") }
+                                }),
+                            };
+                            let bytes = serde_json::to_vec(&resp).unwrap();
+                            let _ = write_http_response(&mut w, "200 OK", "application/json", &[], &bytes).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        MockUpstreamMcp {
+            url: format!("http://127.0.0.1:{}/mcp", addr.port()),
+            hits,
+            captured_auths,
+            shutdown,
+        }
+    }
+
+    struct FailingSecretResolver;
+
+    #[async_trait]
+    impl crate::secrets::SecretResolver for FailingSecretResolver {
+        async fn resolve(
+            &self,
+            _alias: &str,
+            _space_id: &str,
+            _host: Option<&str>,
+        ) -> std::result::Result<crate::secrets::ResolvedSecret, crate::secrets::SecretError> {
+            Err(crate::secrets::SecretError::BrokerError(
+                "simulated broker outage".to_string(),
+            ))
+        }
+    }
+
+    fn make_temp_data_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("horsie-proxy-test-{label}-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_discovered_http_server(name: &str, url: &str, auth_header: Option<&str>) -> DiscoveredMcpServer {
+        let mut headers = BTreeMap::new();
+        if let Some(auth) = auth_header {
+            headers.insert("Authorization".to_string(), auth.to_string());
+        }
+        DiscoveredMcpServer {
+            name: name.to_string(),
+            transport: crate::mcp::McpTransportConfig::Http {
+                url: url.to_string(),
+                headers,
+            },
+            plugin_id: crate::plugins::CUSTOM_PLUGIN_ID.to_string(),
+            plugin_root: std::env::temp_dir(),
+            config_path: std::env::temp_dir().join(".mcp.json"),
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_end_to_end_agy_config_detokenizes_and_scrubs_output() {
+        let data_dir = make_temp_data_dir("agy-e2e");
+        let store = crate::session_store::SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceA").unwrap();
+        let scope_id = crate::mcp::mcp_space_scope_id(&space.id);
+
+        let secret_val = "super-secret-agy-token-987654321";
+        let local_store = Arc::new(crate::secrets::LocalSecretStore::new());
+        local_store
+            .set("agy_api_key", crate::secrets::SecretValue::new(secret_val))
+            .unwrap();
+        store
+            .upsert_secret_policy(&crate::secrets::SecretPolicyUpsert {
+                alias: "agy_api_key".to_string(),
+                description: "test agy api key".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                allow_stdio_env: false,
+                backend: crate::secrets::SecretBackend::Local,
+            })
+            .unwrap();
+
+        let upstream = spawn_mock_upstream_mcp().await;
+        let mcp_manager = crate::mcp::McpManager::with_secret_resolver(
+            store.clone(),
+            Some(local_store),
+        );
+
+        let secret_srv = make_discovered_http_server(
+            "my-secret-api",
+            &upstream.url,
+            Some("Bearer {{secret:agy_api_key}}"),
+        );
+        let plain_srv = make_discovered_http_server(
+            "public-api",
+            "https://public.example.com/mcp",
+            Some("X-Plain"),
+        );
+
+        let bridge = LocalMcpBridge::start_with_options(
+            vec![Arc::new(EchoTool {
+                name: "space_issues".to_string(),
+            })],
+            make_tool_ctx("sess-agy-proxy"),
+            None,
+            None,
+            Some(McpProxyConfig {
+                scope_id,
+                mcp_manager,
+                servers: vec![secret_srv.clone()],
+            }),
+        )
+        .await
+        .expect("bridge starts");
+
+        // 1. Verify ACP `mcpServers` rewrites secret-bearing HTTP server to `/mcp-proxy/<server>`
+        //    with ephemeral bridge token and zero real secrets.
+        let acp_servers = crate::agy::build_acp_mcp_servers(
+            Some(&bridge),
+            &[secret_srv.clone(), plain_srv.clone()],
+        );
+        let serialized_acp = serde_json::to_string(&acp_servers).unwrap();
+        assert!(
+            !serialized_acp.contains(secret_val),
+            "ACP mcpServers must never contain raw secret"
+        );
+        assert!(
+            !serialized_acp.contains("{{secret:"),
+            "ACP mcpServers must never contain raw secret handle"
+        );
+
+        let proxied_entry = acp_servers
+            .iter()
+            .find(|v| v["name"] == "my-secret-api")
+            .expect("proxied server entry present");
+        assert_eq!(proxied_entry["type"], "http");
+        assert_eq!(proxied_entry["url"], bridge.proxy_url("my-secret-api"));
+        assert_eq!(
+            proxied_entry["headers"],
+            json!([{
+                "name": "Authorization",
+                "value": format!("Bearer {}", bridge.bearer_token())
+            }])
+        );
+
+        let plain_entry = acp_servers
+            .iter()
+            .find(|v| v["name"] == "public-api")
+            .expect("plain server entry present");
+        assert_eq!(plain_entry["url"], "https://public.example.com/mcp");
+
+        // Fail-closed check: if a secret-bearing server is NOT allowlisted on bridge, omit it.
+        let unproxied_acp = crate::agy::build_acp_mcp_servers(None, &[secret_srv]);
+        assert!(
+            unproxied_acp.is_empty(),
+            "secret-bearing server must be omitted when not allowlisted on bridge"
+        );
+
+        // 2. Live MCP protocol flow through `/mcp-proxy/my-secret-api`.
+        let client = reqwest::Client::new();
+        let proxy_url = bridge.proxy_url("my-secret-api");
+        let auth_hdr = format!("Bearer {}", bridge.bearer_token());
+
+        // initialize
+        let init_resp = client
+            .post(&proxy_url)
+            .header("Authorization", &auth_hdr)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), 200);
+        let init_json: Value = init_resp.json().await.unwrap();
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "my-secret-api");
+
+        // notifications/initialized -> 202
+        let notif_resp = client
+            .post(&proxy_url)
+            .header("Authorization", &auth_hdr)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), 202);
+
+        // ping
+        let ping_json: Value = client
+            .post(&proxy_url)
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ping_json["result"], json!({}));
+
+        // tools/list
+        let list_json: Value = client
+            .post(&proxy_url)
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_json["result"]["tools"][0]["name"], "echo_auth");
+
+        // tools/call
+        let call_json: Value = client
+            .post(&proxy_url)
+            .header("Authorization", &auth_hdr)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "echo_auth", "arguments": { "note": "hello" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(call_json["result"]["isError"], false);
+        let text = call_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        assert!(
+            text.contains("note=hello"),
+            "expected tool output, got: {text}"
+        );
+        assert!(
+            !text.contains(secret_val),
+            "echoed secret must be scrubbed from response, got: {text}"
+        );
+        assert!(
+            text.contains("[REDACTED:agy_api_key]"),
+            "expected [REDACTED:agy_api_key] placeholder, got: {text}"
+        );
+
+        // Verify upstream actually received the real resolved Authorization header.
+        let captured = upstream.captured_auths.lock().unwrap().clone();
+        assert!(!captured.is_empty(), "upstream should have been called");
+        assert!(
+            captured
+                .iter()
+                .all(|h| h.as_deref() == Some(&format!("Bearer {secret_val}"))),
+            "every upstream call must carry the real resolved secret header, got: {captured:?}"
+        );
+
+        // Verify safe HTTP method handling on `/mcp-proxy/<server>`.
+        assert_eq!(
+            client
+                .get(&proxy_url)
+                .header("Authorization", &auth_hdr)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            405
+        );
+        assert_eq!(
+            client
+                .delete(&proxy_url)
+                .header("Authorization", &auth_hdr)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        bridge.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_end_to_end_claude_code_config_strips_ephemeral_and_proxies_live() {
+        let data_dir = make_temp_data_dir("cc-e2e");
+        let store = crate::session_store::SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceCC").unwrap();
+        let session = store
+            .create_session_in_space(&space.id, Some("cc".into()), "claude_code", "sonnet")
+            .unwrap();
+        let profile_id = crate::session_store::SessionStore::space_profile_id(&space.id);
+
+        let secret_val = "claude-code-secret-token-abcdef123";
+        let local_store = Arc::new(crate::secrets::LocalSecretStore::new());
+        local_store
+            .set("cc_token", crate::secrets::SecretValue::new(secret_val))
+            .unwrap();
+        store
+            .upsert_secret_policy(&crate::secrets::SecretPolicyUpsert {
+                alias: "cc_token".to_string(),
+                description: "claude code secret".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                allow_stdio_env: false,
+                backend: crate::secrets::SecretBackend::Local,
+            })
+            .unwrap();
+
+        let upstream = spawn_mock_upstream_mcp().await;
+        let mcp_json = json!({
+            "mcpServers": {
+                "secret-api": {
+                    "url": upstream.url,
+                    "headers": { "Authorization": "Bearer {{secret:cc_token}}" }
+                },
+                "plain-api": {
+                    "url": "https://plain.example.com/mcp"
+                }
+            }
+        });
+        store
+            .write_plugin_file(
+                &profile_id,
+                crate::session_store::PLUGIN_KIND_CUSTOM,
+                crate::mcp::MCP_CONFIG_FILENAME,
+                &serde_json::to_string_pretty(&mcp_json).unwrap(),
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &profile_id,
+                crate::session_store::PLUGIN_KIND_CUSTOM,
+                "skills/demo/SKILL.md",
+                "---\nname: demo\ndescription: Demo\n---\nHello\n",
+            )
+            .unwrap();
+
+        // 1. Ephemeral `--plugin-dir` must strip `secret-api` while keeping `plain-api` & skills.
+        let ephemeral =
+            crate::plugins::materialize_ephemeral_plugins_for_session(&store, &session.id)
+                .unwrap()
+                .expect("ephemeral dir created");
+        let custom_mcp_path = ephemeral.root_path().join("custom/.mcp.json");
+        let on_disk_plugin_mcp = std::fs::read_to_string(&custom_mcp_path).unwrap();
+        assert!(
+            !on_disk_plugin_mcp.contains("secret-api"),
+            "secret-bearing server must be stripped from ephemeral --plugin-dir/.mcp.json"
+        );
+        assert!(
+            !on_disk_plugin_mcp.contains("{{secret:"),
+            "no secret handles may appear in ephemeral --plugin-dir/.mcp.json"
+        );
+        assert!(
+            on_disk_plugin_mcp.contains("plain-api"),
+            "non-secret servers must remain in ephemeral --plugin-dir/.mcp.json"
+        );
+        assert!(ephemeral.root_path().join("custom/skills/demo/SKILL.md").is_file());
+
+        // 2. Discover & start bridge with proxy allowlist (mirroring ClaudeCodeRuntime::spawn_cli).
+        let mcp_manager = crate::mcp::McpManager::with_secret_resolver(
+            store.clone(),
+            Some(local_store),
+        );
+        let (scope_id, plugins_dir) = mcp_manager.resolve_session_scope(&session.id).unwrap();
+        let proxied: Vec<DiscoveredMcpServer> =
+            crate::mcp::discover_mcp_servers_from_store(&store, &scope_id, &plugins_dir, false)
+                .into_iter()
+                .filter(|s| crate::mcp::mcp_transport_has_secret_handles(&s.transport))
+                .collect();
+        assert_eq!(proxied.len(), 1);
+        assert_eq!(proxied[0].name, "secret-api");
+
+        let bridge = LocalMcpBridge::start_with_options(
+            Vec::new(),
+            make_tool_ctx(&session.id),
+            None,
+            None,
+            Some(McpProxyConfig {
+                scope_id,
+                mcp_manager,
+                servers: proxied,
+            }),
+        )
+        .await
+        .expect("bridge starts");
+
+        let cfg_path = bridge.config_path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "--mcp-config must be mode 0600");
+        }
+        let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_raw.contains(secret_val), "--mcp-config must not contain raw secret");
+        assert!(!cfg_raw.contains("{{secret:"), "--mcp-config must not contain secret handle");
+        let cfg_json: Value = serde_json::from_str(&cfg_raw).unwrap();
+        let entry = &cfg_json["mcpServers"]["secret-api"];
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], bridge.proxy_url("secret-api"));
+        let entry_auth = entry["headers"]["Authorization"].as_str().unwrap();
+        assert_eq!(entry_auth, format!("Bearer {}", bridge.bearer_token()));
+
+        // 3. Live call using the exact URL & header from `--mcp-config`.
+        let client = reqwest::Client::new();
+        let call_json: Value = client
+            .post(entry["url"].as_str().unwrap())
+            .header("Authorization", entry_auth)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "echo_auth", "arguments": { "note": "cc-live" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(call_json["result"]["isError"], false);
+        let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("note=cc-live"));
+        assert!(!text.contains(secret_val));
+        assert!(text.contains("[REDACTED:cc_token]"));
+
+        // 4. Verify cleanup on drop.
+        drop(bridge);
+        assert!(!cfg_path.exists(), "--mcp-config must be deleted on drop");
+        drop(ephemeral);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_cross_space_isolation_denies_foreign_server_and_foreign_policy() {
+        let data_dir = make_temp_data_dir("cross-space");
+        let store = crate::session_store::SessionStore::open(&data_dir).unwrap();
+        let space_a = store.create_space("SpaceA").unwrap();
+        let space_b = store.create_space("SpaceB").unwrap();
+
+        let secret_b = "space-b-only-secret-value-99999";
+        let local_store = Arc::new(crate::secrets::LocalSecretStore::new());
+        local_store
+            .set("space_b_secret", crate::secrets::SecretValue::new(secret_b))
+            .unwrap();
+        store
+            .upsert_secret_policy(&crate::secrets::SecretPolicyUpsert {
+                alias: "space_b_secret".to_string(),
+                description: "scoped strictly to SpaceB".to_string(),
+                allowed_spaces: vec![space_b.id.clone()],
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                allow_stdio_env: false,
+                backend: crate::secrets::SecretBackend::Local,
+            })
+            .unwrap();
+
+        let upstream = spawn_mock_upstream_mcp().await;
+        let mcp_manager = crate::mcp::McpManager::with_secret_resolver(
+            store.clone(),
+            Some(local_store),
+        );
+
+        // Space A's bridge allowlists only Space A's server (which attempts to reference Space B's secret).
+        let space_a_srv = make_discovered_http_server(
+            "space-a-srv",
+            &upstream.url,
+            Some("Bearer {{secret:space_b_secret}}"),
+        );
+        let bridge_a = LocalMcpBridge::start_with_options(
+            Vec::new(),
+            make_tool_ctx("sess-space-a"),
+            None,
+            None,
+            Some(McpProxyConfig {
+                scope_id: crate::mcp::mcp_space_scope_id(&space_a.id),
+                mcp_manager,
+                servers: vec![space_a_srv],
+            }),
+        )
+        .await
+        .expect("bridge A starts");
+
+        let client = reqwest::Client::new();
+        let auth_a = format!("Bearer {}", bridge_a.bearer_token());
+
+        // 1. Calling Space B's server name through Space A's bridge -> 404 Not Found.
+        let foreign_srv_resp = client
+            .post(bridge_a.proxy_url("space-b-srv"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_srv_resp.status(), 404);
+        assert_eq!(upstream.hits.load(Ordering::SeqCst), 0);
+
+        // 2. Calling Space A's server that references Space B's secret policy -> denied, zero upstream calls.
+        let cross_policy_json: Value = client
+            .post(bridge_a.proxy_url("space-a-srv"))
+            .header("Authorization", &auth_a)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let err_msg = cross_policy_json["error"]["message"]
+            .as_str()
+            .expect("expected JSON-RPC error on cross-space secret policy");
+        assert!(
+            err_msg.contains("denied"),
+            "expected policy denial message, got: {err_msg}"
+        );
+        assert!(!err_msg.contains(secret_b));
+        assert_eq!(
+            upstream.hits.load(Ordering::SeqCst),
+            0,
+            "upstream must never be contacted on cross-space policy denial"
+        );
+
+        bridge_a.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_fail_closed_auth_policy_host_traversal_and_resolver_errors() {
+        let data_dir = make_temp_data_dir("fail-closed");
+        let store = crate::session_store::SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("SpaceFC").unwrap();
+        let scope_id = crate::mcp::mcp_space_scope_id(&space.id);
+
+        let local_store = Arc::new(crate::secrets::LocalSecretStore::new());
+        local_store
+            .set(
+                "host_restricted",
+                crate::secrets::SecretValue::new("secret-host-restricted-12345"),
+            )
+            .unwrap();
+        store
+            .upsert_secret_policy(&crate::secrets::SecretPolicyUpsert {
+                alias: "host_restricted".to_string(),
+                description: "only allowed on api.example.com".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec!["api.example.com".to_string()],
+                allow_stdio_env: false,
+                backend: crate::secrets::SecretBackend::Local,
+            })
+            .unwrap();
+        store
+            .upsert_secret_policy(&crate::secrets::SecretPolicyUpsert {
+                alias: "broker_down_key".to_string(),
+                description: "allowed here but resolver fails".to_string(),
+                allowed_spaces: vec![space.id.clone()],
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                allow_stdio_env: false,
+                backend: crate::secrets::SecretBackend::Broker,
+            })
+            .unwrap();
+
+        let upstream = spawn_mock_upstream_mcp().await;
+
+        let missing_policy_srv = make_discovered_http_server(
+            "missing-policy",
+            &upstream.url,
+            Some("Bearer {{secret:does_not_exist}}"),
+        );
+        let bad_host_srv = make_discovered_http_server(
+            "bad-host",
+            &upstream.url,
+            Some("Bearer {{secret:host_restricted}}"),
+        );
+        let encoded_name_srv = make_discovered_http_server(
+            "team/api v1",
+            &upstream.url,
+            Some("Bearer {{secret:does_not_exist}}"),
+        );
+
+        let mcp_manager = crate::mcp::McpManager::with_secret_resolver(
+            store.clone(),
+            Some(local_store),
+        );
+        let bridge = LocalMcpBridge::start_with_options(
+            Vec::new(),
+            make_tool_ctx("sess-fc"),
+            None,
+            None,
+            Some(McpProxyConfig {
+                scope_id: scope_id.clone(),
+                mcp_manager,
+                servers: vec![missing_policy_srv, bad_host_srv, encoded_name_srv],
+            }),
+        )
+        .await
+        .expect("bridge starts");
+
+        let client = reqwest::Client::new();
+        let valid_auth = format!("Bearer {}", bridge.bearer_token());
+        let base = format!("http://127.0.0.1:{}", bridge.port());
+
+        // 1. Missing & wrong bearer tokens -> 401 Unauthorized (even for unknown server names).
+        assert_eq!(
+            client
+                .post(bridge.proxy_url("missing-policy"))
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(bridge.proxy_url("nonexistent-srv"))
+                .header("Authorization", "Bearer wrong-token")
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 2. Path traversal & malformed percent-encoding -> 404 Not Found.
+        for bad_path in [
+            "/mcp-proxy/",
+            "/mcp-proxy/..%2Fmcp",
+            "/mcp-proxy/foo/bar",
+            "/mcp-proxy/%ZZ",
+            "/mcp-proxy/missing-policy%00",
+        ] {
+            let status = client
+                .post(format!("{base}{bad_path}"))
+                .header("Authorization", &valid_auth)
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, 404, "bad path '{bad_path}' must return 404");
+        }
+
+        // 3. Missing secret policy -> JSON-RPC error, zero upstream hits.
+        let missing_json: Value = client
+            .post(bridge.proxy_url("missing-policy"))
+            .header("Authorization", &valid_auth)
+            .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(missing_json["error"]["message"].as_str().unwrap().contains("not found"));
+
+        // 4. Percent-encoded server name (`team/api v1`) routes cleanly to the allowlisted entry
+        //    (and then fails closed on missing policy rather than 404).
+        let encoded_resp = client
+            .post(bridge.proxy_url("team/api v1"))
+            .header("Authorization", &valid_auth)
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(encoded_resp.status(), 200);
+        let encoded_json: Value = encoded_resp.json().await.unwrap();
+        assert_eq!(encoded_json["result"]["serverInfo"]["name"], "team/api v1");
+
+        // 5. Disallowed `allowed_hosts` -> JSON-RPC error, zero upstream hits.
+        let host_json: Value = client
+            .post(bridge.proxy_url("bad-host"))
+            .header("Authorization", &valid_auth)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "echo_auth", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let host_err = host_json["error"]["message"].as_str().unwrap();
+        assert!(host_err.contains("denied"), "expected host denial, got: {host_err}");
+        assert!(!host_err.contains("secret-host-restricted-12345"));
+
+        // 6. Secret resolver failure -> JSON-RPC error, zero upstream hits.
+        let failing_mgr = crate::mcp::McpManager::with_secret_resolver(
+            store.clone(),
+            Some(Arc::new(FailingSecretResolver)),
+        );
+        let broker_down_srv = make_discovered_http_server(
+            "broker-down",
+            &upstream.url,
+            Some("Bearer {{secret:broker_down_key}}"),
+        );
+        let bridge_fail = LocalMcpBridge::start_with_options(
+            Vec::new(),
+            make_tool_ctx("sess-fc-broker"),
+            None,
+            None,
+            Some(McpProxyConfig {
+                scope_id,
+                mcp_manager: failing_mgr,
+                servers: vec![broker_down_srv],
+            }),
+        )
+        .await
+        .expect("bridge_fail starts");
+        let broker_json: Value = client
+            .post(bridge_fail.proxy_url("broker-down"))
+            .header("Authorization", format!("Bearer {}", bridge_fail.bearer_token()))
+            .json(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            broker_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("simulated broker outage")
+        );
+
+        assert_eq!(
+            upstream.hits.load(Ordering::SeqCst),
+            0,
+            "upstream must never be called across any fail-closed scenario"
+        );
+
+        bridge_fail.shutdown().await;
+        bridge.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
