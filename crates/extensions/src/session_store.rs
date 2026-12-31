@@ -1283,6 +1283,10 @@ impl SessionStore {
                 bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
                 failures INTEGER NOT NULL,
                 retry_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS session_turns_in_flight (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                started_at TEXT NOT NULL
             );",
         )
         .map_err(|e| AgentError::Storage(format!("failed to init sqlite schema: {e}")))?;
@@ -5353,6 +5357,70 @@ impl SessionStore {
             }
         }
         Ok(())
+    }
+
+    // ---- In-flight turns (a turn cut off by a restart is reported on the next start) ----
+
+    /// Records that `session_id` has a turn running since `started_at`. The marker outlives the
+    /// process, so a turn cut off by a crash or restart can be reported on the next start
+    /// ([`Self::take_in_flight_turns`]). Deleting the session removes it.
+    pub fn mark_turn_in_flight(&self, session_id: &str, started_at: DateTime<Utc>) -> Result<()> {
+        let conn = self.lock_db();
+        conn.execute(
+            "INSERT OR REPLACE INTO session_turns_in_flight (session_id, started_at) VALUES (?1, ?2)",
+            params![session_id, started_at.to_rfc3339()],
+        )
+        .map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Clears the in-flight marker of `session_id`; returns whether one was set.
+    pub fn clear_turn_in_flight(&self, session_id: &str) -> Result<bool> {
+        let conn = self.lock_db();
+        let n = conn
+            .execute(
+                "DELETE FROM session_turns_in_flight WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(storage_err)?;
+        Ok(n > 0)
+    }
+
+    /// Sessions marked in flight, oldest turn first, as `(session_id, started_at)`.
+    pub fn in_flight_turns(&self) -> Result<Vec<(String, DateTime<Utc>)>> {
+        self.read(|conn| Self::in_flight_turns_conn(conn))
+    }
+
+    /// Atomically reads and clears every in-flight marker, for startup (nothing runs yet), so
+    /// each interrupted turn is reported once even across repeated restarts.
+    pub fn take_in_flight_turns(&self) -> Result<Vec<(String, DateTime<Utc>)>> {
+        self.write(|tx| {
+            let turns = Self::in_flight_turns_conn(tx)?;
+            tx.execute("DELETE FROM session_turns_in_flight", [])
+                .map_err(storage_err)?;
+            Ok(turns)
+        })
+    }
+
+    fn in_flight_turns_conn(conn: &Connection) -> Result<Vec<(String, DateTime<Utc>)>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, started_at FROM session_turns_in_flight
+                 ORDER BY started_at ASC, session_id ASC",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(storage_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (session_id, raw) = row.map_err(storage_err)?;
+            let started_at = DateTime::parse_from_rfc3339(&raw)
+                .map(|t| t.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push((session_id, started_at));
+        }
+        Ok(out)
     }
 
     // ---- Pending Messages (persisted across app restarts) ----
@@ -10106,6 +10174,49 @@ mod tests {
             .lock_db()
             .query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn in_flight_turn_markers_survive_reopen_and_are_taken_once() {
+        let dir = writetx_test_dir("in_flight_turns");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("in-flight").unwrap();
+        let a = store
+            .create_session_in_space(&space.id, Some("A".to_string()), "p", "m")
+            .unwrap();
+        let b = store
+            .create_session_in_space(&space.id, Some("B".to_string()), "p", "m")
+            .unwrap();
+        let t0 = Utc::now() - chrono::Duration::seconds(30);
+        store.mark_turn_in_flight(&a.id, t0).unwrap();
+        store.mark_turn_in_flight(&b.id, Utc::now()).unwrap();
+        // Re-marking replaces rather than duplicates.
+        store.mark_turn_in_flight(&a.id, t0).unwrap();
+        assert!(store.clear_turn_in_flight(&b.id).unwrap());
+        assert!(!store.clear_turn_in_flight(&b.id).unwrap());
+        // A turn for a session without a row (e.g. the built-in root session) is not tracked.
+        assert!(
+            store
+                .mark_turn_in_flight("no-such-session", Utc::now())
+                .is_err()
+        );
+        drop(store);
+
+        // A new process sees the marker left behind, takes it once, then nothing.
+        let store = SessionStore::open(&dir).unwrap();
+        let turns = store.in_flight_turns().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].0, a.id);
+        assert_eq!(turns[0].1.timestamp(), t0.timestamp());
+        assert_eq!(store.take_in_flight_turns().unwrap(), turns);
+        assert!(store.take_in_flight_turns().unwrap().is_empty());
+        assert!(store.in_flight_turns().unwrap().is_empty());
+
+        // Deleting a session drops its marker.
+        store.mark_turn_in_flight(&b.id, Utc::now()).unwrap();
+        store.delete_session(&b.id).unwrap();
+        assert!(store.in_flight_turns().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
