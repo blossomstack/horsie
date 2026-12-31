@@ -81,13 +81,43 @@ fn drive_path(letter: &str, rest: &str) -> String {
     format!("{}:\\{rest}", letter.to_ascii_uppercase())
 }
 
+/// `true` if `s` has a character that Win32's best-fit ANSI conversion can turn into a path
+/// metacharacter (`\ / : . "` and friends), so the path the OS opens may differ from the one we
+/// see: the whole full-width block U+FF01–FF5E (`：＼／．＂`…), plus one-dot leader, fraction
+/// slash, small full stop/colon/reverse solidus, ratio, set minus, division slash, modifier
+/// colons, typographic and ditto quotes, double prime, yen and won signs (#HorsieDev/214 F7/N4).
+pub fn has_best_fit_lookalike(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c, '\u{FF01}'..='\u{FF5E}')
+            || matches!(
+                c,
+                '\u{2024}' // one dot leader -> .
+                    | '\u{2025}' // two dot leader
+                    | '\u{2026}' // ellipsis
+                    | '\u{FE52}' // small full stop -> .
+                    | '\u{2044}' // fraction slash -> /
+                    | '\u{2215}' // division slash -> /
+                    | '\u{29F8}' // big solidus -> /
+                    | '\u{2216}' // set minus -> \
+                    | '\u{29F5}' // reverse solidus operator -> \
+                    | '\u{29F9}' // big reverse solidus -> \
+                    | '\u{FE68}' // small reverse solidus -> \
+                    | '\u{FE55}' // small colon -> :
+                    | '\u{2236}' // ratio -> :
+                    | '\u{A789}' // modifier letter colon -> :
+                    | '\u{02F8}' // modifier letter raised colon -> :
+                    | '\u{0589}' // Armenian full stop -> :
+                    | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' // quotes -> "
+                    | '\u{2033}' | '\u{02BA}' | '\u{02DD}' | '\u{02EE}' | '\u{3003}' // -> "
+                    | '\u{00A5}' // yen -> \ (Japanese code pages)
+                    | '\u{20A9}' // won -> \ (Korean code pages)
+            )
+    })
+}
+
 /// Windows semantics for `raw`, on any host. See the module docs.
 pub fn windows_text_to_native(raw: &str, syntax: PathSyntax, mounts: &MsysMounts) -> WinPath {
-    // Lookalikes that Win32's best-fit ANSI conversion can turn into `:`, `\` or `/`
-    // (full-width colon/solidus/backslash, division slash, set minus, yen and won signs).
-    if raw.contains([
-        '\u{FF1A}', '\u{FF3C}', '\u{FF0F}', '\u{2215}', '\u{2216}', '\u{00A5}', '\u{20A9}',
-    ]) {
+    if has_best_fit_lookalike(raw) {
         return WinPath::Unresolvable(raw.to_string());
     }
     let s = raw.replace('/', "\\");
@@ -376,9 +406,50 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
     let mut cur = String::new();
     let all: Vec<char> = raw.chars().collect();
     let mut idx = 0;
-    // `$'...'` (ANSI-C quoting) decodes to its text; `$"..."` is a double-quoted string.
+    // `$'...'` (ANSI-C quoting) decodes to its text; `$"..."` is a double-quoted string. Both
+    // only outside quotes: inside `"..."` or `'...'`, `$'` is literal text (N3).
     let mut cleaned = String::with_capacity(raw.len());
+    let mut quote: Option<char> = None;
     while idx < all.len() {
+        let c = all[idx];
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                cleaned.push(c);
+                idx += 1;
+                continue;
+            }
+            Some(_) => {
+                // Inside double quotes: `\x` escapes are kept as is; only `"` ends it.
+                if c == '\\' && idx + 1 < all.len() {
+                    cleaned.push(c);
+                    cleaned.push(all[idx + 1]);
+                    idx += 2;
+                    continue;
+                }
+                if c == '"' {
+                    quote = None;
+                }
+                cleaned.push(c);
+                idx += 1;
+                continue;
+            }
+            None => {}
+        }
+        if c == '\\' && idx + 1 < all.len() {
+            cleaned.push(c);
+            cleaned.push(all[idx + 1]);
+            idx += 2;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            cleaned.push(c);
+            idx += 1;
+            continue;
+        }
         if all[idx] == '$' && all.get(idx + 1) == Some(&'\'') {
             if let Some((text, next)) = ansi_c_quoted(&all, idx + 1) {
                 // Re-quote as a plain single-quoted string (`'` inside becomes `'\''`).
@@ -460,6 +531,82 @@ pub fn fs_guided_backslash_reading(word: &str) -> Option<String> {
         cur.push_str(part);
     }
     (cur != word).then_some(cur)
+}
+
+/// Windows: native-looking paths anywhere in `text`, found WITHOUT shell parsing, for code the
+/// gate can't parse (`perl -e 'unlink "C:\\…\\ti.db"'`, `python -c`, awk, node, ruby, `q{…}`)
+/// (#HorsieDev/214 N1). Finds drive paths (`C:\`, `c:/`), `\`-rooted and UNC paths, and Git
+/// Bash `/c/…` paths. Each is emitted as written and with `\\` runs collapsed to `\` (string
+/// escapes), cut at whitespace and, separately, extended through spaces (`C:\Users\John Smith`).
+/// Over-reporting is fine: a candidate only matters if it reaches a protected root.
+pub fn scan_native_paths(text: &str) -> Vec<String> {
+    const MAX: usize = 64;
+    let chars: Vec<char> = text.chars().collect();
+    let is_end = |c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']'
+                | ',' | '$' | '=' | '*' | '?' | '\n' | '\r' | '\t'
+        )
+    };
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: String, out: &mut Vec<String>| {
+        let s = s.trim_end_matches(['.', ' ']).to_string();
+        if s.len() > 1 && out.len() < MAX && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let prev_ok = i == 0 || !word_char(chars[i - 1]);
+        let drive = chars[i].is_ascii_alphabetic()
+            && chars.get(i + 1) == Some(&':')
+            && matches!(chars.get(i + 2), Some('\\' | '/'));
+        let rooted = chars[i] == '\\' && (i == 0 || (chars[i - 1] != '\\' && prev_ok));
+        let msys_drive = chars[i] == '/'
+            && (i == 0 || !(word_char(chars[i - 1]) || chars[i - 1] == '/' || chars[i - 1] == '.'))
+            && chars.get(i + 1).is_some_and(char::is_ascii_alphabetic)
+            && matches!(chars.get(i + 2), None | Some('/'));
+        if !(prev_ok && (drive || rooted || msys_drive)) {
+            i += 1;
+            continue;
+        }
+        let mut short_end = i;
+        while short_end < chars.len() && !is_end(chars[short_end]) && chars[short_end] != ' ' {
+            short_end += 1;
+        }
+        let mut long_end = short_end;
+        while long_end < chars.len() && !is_end(chars[long_end]) {
+            long_end += 1;
+        }
+        for end in [short_end, long_end] {
+            let raw: String = chars[i..end].iter().collect();
+            let mut collapsed = String::with_capacity(raw.len());
+            for c in raw.chars() {
+                if !(c == '\\' && collapsed.ends_with('\\')) {
+                    collapsed.push(c);
+                }
+            }
+            push(raw, &mut out);
+            push(collapsed, &mut out);
+        }
+        i = short_end.max(i + 1);
+    }
+    out
+}
+
+/// Windows: `text` lower-cased with `/` as `\` and `\` runs collapsed, for separator- and
+/// case-insensitive substring search (the data-dir needle).
+pub fn normalized_for_search(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let c = if c == '/' { '\\' } else { c.to_ascii_lowercase() };
+        if !(c == '\\' && out.ends_with('\\')) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Windows: the parts of a `:`-separated path list (`.:/c/x:/d/y`, as in Git Bash's `PATH`),
@@ -784,6 +931,43 @@ mod tests {
             assert!(matches!(sh(raw), WinPath::Unresolvable(_)), "{raw}");
             assert!(matches!(lit(raw), WinPath::Unresolvable(_)), "{raw}");
         }
+    }
+
+    #[test]
+    fn scan_finds_native_paths_in_interpreter_code() {
+        let has = |text: &str, want: &str| {
+            let got = scan_native_paths(text);
+            assert!(got.iter().any(|g| g == want), "{text:?}: {got:?} lacks {want:?}");
+        };
+        has(r#"perl -e 'unlink "C:\\Users\\me\\.horsie\\ti.db"'"#, r"C:\Users\me\.horsie\ti.db");
+        has(r"perl -e 'unlink q{c:\users\me\.horsie\ti.db}'", r"c:\users\me\.horsie\ti.db");
+        has(r#"awk 'BEGIN{printf "" > "C:\\Users\\me\\.horsie\\settings.json"}'"#, r"C:\Users\me\.horsie\settings.json");
+        has(r#"python -c 'import os; os.remove("C:/Users/me/.horsie/ti.db")'"#, "C:/Users/me/.horsie/ti.db");
+        has(r#"node -e "fs.rmSync('/c/Users/me/.horsie/ti.db')""#, "/c/Users/me/.horsie/ti.db");
+        has(r#"ruby -e 'File.delete("\\Users\\me\\.horsie\\ti.db")'"#, r"\Users\me\.horsie\ti.db");
+        has(r#"x "C:\Users\John Smith\.horsie\ti.db""#, r"C:\Users\John Smith\.horsie\ti.db");
+        has(r"cp a \\server\share\x", r"\\server\share\x");
+        assert!(scan_native_paths("git log --oneline src/main.rs").is_empty());
+        assert_eq!(normalized_for_search(r"C:/Users\\ME\.horsie"), r"c:\users\me\.horsie");
+    }
+
+    #[test]
+    fn ansi_c_quotes_only_count_outside_quotes() {
+        // N3: `"$'"` is literal text, so `cmd` after it is a word.
+        let words = shell_words(r#"echo "$'\x22";cmd /c dir;echo "'""#, false);
+        assert!(words.iter().any(|w| w == "cmd"), "{words:?}");
+        let words = shell_words(r"echo '$'cmd", false);
+        assert_eq!(words, vec!["echo", "$cmd"]);
+        assert_eq!(shell_words("$'cmd' /c", false), vec!["cmd", "/c"]);
+    }
+
+    #[test]
+    fn best_fit_lookalikes_cover_the_full_width_block() {
+        for s in ["\u{FF0E}\u{FF0E}\\\u{FF0E}horsie", "a\u{FF01}b", "a\u{FF5E}", "a\u{2024}b", "a\u{2044}b", "a\u{FE52}b", "\u{201C}x"] {
+            assert!(has_best_fit_lookalike(s), "{s}");
+            assert!(matches!(sh(s), WinPath::Unresolvable(_)), "{s}");
+        }
+        assert!(!has_best_fit_lookalike(r"C:\Users\me\.horsie\ti.db"));
     }
 
     #[test]
