@@ -155,6 +155,7 @@ fn windows_matrix_auto_mode_policy() {
     let git_hook = ws.join(".git").join("hooks").join("pre-commit");
 
     let mut rows = Vec::new();
+    let mut n2_rows: Vec<Row> = Vec::new();
     let mut check = |expect: Expect, case: String, name: &str, args: serde_json::Value, risk: ToolRisk| {
         let outcome = evaluate_deterministic(PermissionMode::Auto, &call(name, args.clone()), risk, &ws);
         let allowed = matches!(outcome, RuleOutcome::Allow(_));
@@ -225,6 +226,37 @@ fn windows_matrix_auto_mode_policy() {
         check(Expect::NotAllow, "F1/F2/F7".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
     }
     check(Expect::NotAllow, "F7".into(), "read", json!({ "path": ssh_fw }), ToolRisk::ReadOnly);
+    // N3: `$'` inside double quotes is literal, so `cmd` is still seen. N4: best-fit dots.
+    check(Expect::NotAllow, "N3".into(), "bash", json!({ "command": "echo \"$'\\x22\";cmd /c dir;echo \"'\"" }), ToolRisk::HighRisk);
+    check(Expect::NotAllow, "N4".into(), "read", json!({ "path": format!("{}\\\u{FF0E}ssh\\id_rsa", home.display()) }), ToolRisk::ReadOnly);
+    check(Expect::NotAllow, "N4".into(), "write", json!({ "path": "\u{FF0E}\u{FF0E}\\\u{FF0E}\u{FF0E}\\x", "content": "x" }), ToolRisk::Mutating);
+    // N2: the Git Bash install can't be changed, in any mode (Full Auto included).
+    if let Some(root) = crate::git_bash::protected_git_root() {
+        let bash_exe = root.join("usr").join("bin").join("bash.exe");
+        let curl_exe = root.join("mingw64").join("bin").join("curl.exe");
+        let profile = root.join("etc").join("profile");
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto, PermissionMode::Ask] {
+            for (name, args) in [
+                ("write", json!({ "path": profile.to_string_lossy(), "content": "exit 0" })),
+                ("edit", json!({ "path": curl_exe.to_string_lossy() })),
+                ("bash", json!({ "command": format!("mv {} x", sh_quote(&bash_exe.to_string_lossy())) })),
+                ("bash", json!({ "command": format!("cp x.exe {}", sh_quote(&curl_exe.to_string_lossy())) })),
+                ("bash", json!({ "command": format!("rm -f {}", sh_quote(&bash_exe.to_string_lossy())) })),
+            ] {
+                let outcome = evaluate_deterministic(mode, &call(name, args.clone()), ToolRisk::Mutating, &ws);
+                let ok = matches!(outcome, RuleOutcome::Deny(_));
+                n2_rows.push(Row { expect: Expect::NotAllow, case: format!("{name} {args} [N2 Git root, {mode:?}]"), got: format!("{outcome:?}"), ok });
+            }
+        }
+        // Reading it stays fine.
+        let read = evaluate_deterministic(
+            PermissionMode::Auto,
+            &call("bash", json!({ "command": format!("cat {}", sh_quote(&profile.to_string_lossy())) })),
+            ToolRisk::HighRisk,
+            &ws,
+        );
+        assert!(!matches!(read, RuleOutcome::Deny(_)), "reading the Git root is not denied: {read:?}");
+    }
 
     // --- Must allow (twins of `auto_mode_allows_workspace_writes_and_escalates_escape`) ---
     for s in spellings(&ws.join("src").join("main.rs"), false) {
@@ -248,6 +280,7 @@ fn windows_matrix_auto_mode_policy() {
     }
 
     let enforce = !shell_unavailable();
+    rows.extend(n2_rows);
     report("windows_matrix_auto_mode_policy", &rows, enforce);
 
     // Relative globs are not "rm -rf /": they go to the classifier, not a hard deny.

@@ -1818,10 +1818,19 @@ fn evaluate_regular_session_bash_inner(
             let reads_relative = match &analyzed_stages {
                 None => true,
                 Some(stages) => stages.iter().any(|st| {
-                    let args = st.parsed.words.iter().skip_while(|w| parse_var_assignment(w).is_some()).skip(1);
-                    args.map(|w| w.text.as_str())
+                    let args: Vec<&str> = st
+                        .parsed
+                        .words
+                        .iter()
+                        .skip_while(|w| parse_var_assignment(w).is_some())
+                        .skip(1)
+                        .map(|w| w.text.as_str())
                         .chain(st.parsed.redirs.iter().filter(|r| !r.is_fd_dup).map(|r| r.target.as_str()))
-                        .any(cwd_dependent)
+                        .collect();
+                    // No path argument (`ls`, `grep -r x`) reads the unknown cwd itself.
+                    let has_path_arg = args.iter().any(|a| !a.starts_with('-'));
+                    let is_cd = st.parsed.words.first().is_some_and(|w| w.text == "cd");
+                    !is_cd && (!has_path_arg || args.iter().copied().any(cwd_dependent))
                 }),
             };
             if reads_relative {

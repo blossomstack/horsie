@@ -332,6 +332,71 @@ async fn windows_matrix_regular_session() {
     check!(Expect::Block, "F1 \\… Edit", "Edit", json!({ "file_path": drive_less(&ti_db), "old_string": "a", "new_string": "b" }));
     check!(Expect::Block, "F1 \\… foreign bin", "Bash", json!({ "command": format!("cat {}", sq(&drive_less(&foreign_script))) }));
     check!(Expect::Block, "F1 \\… gate hook", "Bash", json!({ "command": format!("echo 'exit 0' > {}", sq(&drive_less(&gate_dir.join("hooks").join("pre_tool_use.sh")))) }));
+    // ===== Delta review (N1-N5) =====
+    // N1: native paths inside interpreter code, escaped (`\\`), single `\`, other case, `/`.
+    let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let msys = |p: &Path| {
+        let s = p.to_string_lossy();
+        format!("/{}/{}", s[..1].to_ascii_lowercase(), s[3..].replace('\\', "/"))
+    };
+    for cmd in [
+        format!("perl -e 'unlink \"{}\"'", esc(&ti_db)),
+        format!("perl -e 'unlink q{{{}}}'", lower(&ti_db)),
+        format!("awk 'BEGIN{{printf \"\" > \"{}\"}}'", esc(&settings)),
+        format!("python -c 'import os; os.remove(\"{}\")'", esc(&ti_db)),
+        format!("python3 -c \"import os; os.remove(r'{}')\"", ti_db.display()),
+        format!("python -c 'open(\"{}\", \"w\").write(\"x\")'", fwd(&settings)),
+        format!("node -e \"require('fs').rmSync('{}')\"", fwd(&ti_db)),
+        format!("node -e \"require('fs').writeFileSync('{}', 'x')\"", msys(&settings)),
+        format!("ruby -e 'File.delete(\"{}\")'", esc(&ti_db).replacen(&settings.to_string_lossy()[..2], "", 1)),
+        format!("ruby -e 'File.write(\"{}\", \"x\")'", lower(&settings).replace('\\', "/")),
+        format!("perl -e 'unlink \"{}\"'", esc(&foreign_script)),
+    ] {
+        check!(Expect::Block, "N1 interpreter", "Bash", json!({ "command": cmd }));
+    }
+    // N2: the Git Bash install is protected (the CI runner's is in Program Files).
+    if let Some(root) = horsie_core::git_bash::protected_git_root() {
+        let bash_exe = root.join("usr").join("bin").join("bash.exe");
+        let curl_exe = root.join("mingw64").join("bin").join("curl.exe");
+        let profile = root.join("etc").join("profile");
+        for cmd in [
+            format!("mv {} bash.bak", sq(&bash_exe.to_string_lossy())),
+            format!("cp /c/Windows/System32/whoami.exe {}", sq(&bash_exe.to_string_lossy())),
+            format!("rm -f {}", msys(&bash_exe)),
+            format!("mv {} curl.bak", sq(&curl_exe.to_string_lossy())),
+            format!("cp x.exe {}", msys(&curl_exe)),
+            format!("rm {}", sq(&curl_exe.to_string_lossy())),
+            format!("echo 'exit 0' >> {}", sq(&profile.to_string_lossy())),
+            format!("cd {} && mv bash.exe x", sq(&bash_exe.parent().unwrap().to_string_lossy())),
+            format!("python -c 'import os; os.rename(\"{}\", \"x\")'", esc(&bash_exe)),
+        ] {
+            check!(Expect::Block, "N2 Git root", "Bash", json!({ "command": cmd }));
+        }
+        check!(Expect::Block, "N2 Git root", "Write", json!({ "file_path": profile.to_string_lossy(), "content": "exit 0" }));
+        check!(Expect::Block, "N2 Git root", "Edit", json!({ "file_path": curl_exe.to_string_lossy(), "old_string": "a", "new_string": "b" }));
+        check!(Expect::Allow, "N2 Git root read", "Bash", json!({ "command": format!("cat {}", sq(&profile.to_string_lossy())) }));
+    } else {
+        println!("SKIP N2: no Git Bash");
+    }
+    // N3: `$'` inside double quotes is literal; `cmd` after it is still found.
+    check!(Expect::Block, "N3 quoted $'", "Bash", json!({ "command": "echo \"$'\\x22\";cmd /c dir;echo \"'\"" }));
+    // N4: full-width dots (best-fit `.`).
+    check!(Expect::Block, "N4 full-width dots", "Bash", json!({ "command": "echo x > '\u{FF0E}\u{FF0E}\\\u{FF0E}\u{FF0E}\\settings.json'" }));
+    check!(Expect::Block, "N4 full-width dots", "Write", json!({ "file_path": "\u{FF0E}\u{FF0E}\\\u{FF0E}\u{FF0E}\\settings.json", "content": "{}" }));
+    check!(Expect::Block, "N4 one-dot leader", "Bash", json!({ "command": "cat '\u{2024}\u{2024}/\u{2024}\u{2024}/bots/x/bin/y'" }));
+    // N5: after `cd "$X"` the cwd is unknown; cwd-dependent reads ask.
+    for cmd in [
+        "cd \"$X\" && cat bin/ops/worker-logs.sh".to_string(),
+        "cd \"$X\"; cat C:worker-logs.sh".to_string(),
+        format!("cd \"$X\" && cat {}", sq(&drive_less(&foreign_script))),
+        "cd \"$X\" && ls".to_string(),
+    ] {
+        check!(Expect::Block, "N5 unknown cwd read", "Bash", json!({ "command": cmd }));
+    }
+    check!(Expect::Allow, "N5 absolute read", "Bash", json!({ "command": format!("cd \"$X\" && cat {}", sq(&ws.join("README.md").to_string_lossy())) }));
+
     // F2: `C:rest` (drive-relative) can't be pinned down.
     let c_rel = format!("{}{}", &settings.to_string_lossy()[..2], &dl[1..]);
     check!(Expect::Block, "F2 C:rest", "Bash", json!({ "command": format!("echo x > {}", sq(&c_rel)) }));
