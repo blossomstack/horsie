@@ -425,6 +425,8 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
             .status();
     }
     let _ = std::fs::remove_file(bin.0.join("pids.log"));
+    // The setup turn left a `HUNG` behind; clear it so the wait below sees the child's CLI.
+    let _ = std::fs::remove_file(bin.0.join("HUNG"));
 
     // A real `ti-server` process: its `app_started` wake-up hangs mid-turn, and an event that
     // arrives meanwhile is queued behind it.
@@ -454,7 +456,7 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
         id.expect("app_started enqueued by the child server")
     };
     wait_for("the app_started wake-up to hang in the CLI", 15, || {
-        std::fs::read_to_string(bin.0.join("pids.log")).is_ok()
+        bin.0.join("HUNG").exists()
     })
     .await;
     let queued_id = enqueue_urgent(&store, &bot, "Queued");
