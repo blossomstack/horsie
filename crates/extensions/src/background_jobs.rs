@@ -161,10 +161,11 @@ impl BackgroundJobManager {
         working_dir: &Path,
         command: &str,
     ) -> std::io::Result<JobSummary> {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-lc")
-            .arg(command)
-            .current_dir(working_dir)
+        // `/bin/sh -lc` on Unix, Git Bash on Windows (#HorsieDev/214).
+        let mut cmd = Command::from(
+            horsie_core::git_bash::shell_command(command, true).map_err(std::io::Error::other)?,
+        );
+        cmd.current_dir(working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

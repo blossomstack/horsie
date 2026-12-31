@@ -106,8 +106,8 @@ impl LocalizeCtx<'_> {
         let root = self.store.attachments_dir();
         let dir = self.store.session_attachments_dir(self.session_id);
         std::fs::create_dir_all(&dir).ok()?;
-        let canonical_root = std::fs::canonicalize(&root).ok()?;
-        let canonical_dir = std::fs::canonicalize(&dir).ok()?;
+        let canonical_root = dunce::canonicalize(&root).ok()?;
+        let canonical_dir = dunce::canonicalize(&dir).ok()?;
         (canonical_dir.parent() == Some(canonical_root.as_path())).then_some(canonical_dir)
     }
 
@@ -264,7 +264,7 @@ mod tests {
         ];
         store.localize_attachments("sess-a", &mut blocks);
 
-        let session_dir = std::fs::canonicalize(store.session_attachments_dir("sess-a")).unwrap();
+        let session_dir = dunce::canonicalize(store.session_attachments_dir("sess-a")).unwrap();
         let f1 = source_path(&blocks[0]).expect("materialized from text_content");
         assert_eq!(f1, session_dir.join("f1-notes.txt"));
         assert_eq!(std::fs::read(&f1).unwrap(), b"hello");
@@ -311,7 +311,7 @@ mod tests {
         ];
         store.localize_attachments("sess-bot", &mut blocks);
 
-        let canonical_own = std::fs::canonicalize(&own_dir).unwrap();
+        let canonical_own = dunce::canonicalize(&own_dir).unwrap();
         let c1 = source_path(&blocks[0]).unwrap();
         assert_eq!(c1, canonical_own.join("c1-report.txt"));
         assert_eq!(std::fs::read(&c1).unwrap(), b"comms bytes");

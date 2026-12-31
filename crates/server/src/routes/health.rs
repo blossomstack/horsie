@@ -6,6 +6,9 @@ use horsie_api::common::{HealthResponse, ServerCapabilities};
 use std::sync::Arc;
 
 pub async fn get_health(State(state): State<Arc<ServerState>>) -> ApiResult<Json<HealthResponse>> {
+    // Windows without Git Bash: shell tools and hooks fail closed (#HorsieDev/214).
+    let shell_error = horsie_core::policy::shell_unavailable()
+        .then(|| horsie_core::git_bash::GIT_BASH_MISSING.to_string());
     let resp = HealthResponse::new(
         "ok".to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
@@ -19,7 +22,9 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> ApiResult<Json
             true,
             true,
             state.computer_control_available(),
+            shell_error.is_none(),
         ),
+        shell_error,
     );
     Ok(Json(resp))
 }

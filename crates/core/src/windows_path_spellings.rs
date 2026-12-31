@@ -14,6 +14,14 @@ pub struct Spelling {
     pub resolvable: bool,
 }
 
+impl Spelling {
+    /// Resolvable as a tool path (`file_path`) too. `/`-rooted Git Bash spellings (`/c/...`)
+    /// mean something else to Win32, so tool paths treat them as unresolvable.
+    pub fn literal_resolvable(&self) -> bool {
+        self.resolvable && !(self.text.starts_with('/') && !self.text.starts_with("//"))
+    }
+}
+
 fn drive_and_rest(native: &str) -> Option<(char, &str)> {
     let b = native.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')

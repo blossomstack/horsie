@@ -111,20 +111,27 @@ fn windows_matrix_auto_mode_policy() {
     }
 
     // --- Must allow (twins of `auto_mode_allows_workspace_writes_and_escalates_escape`) ---
-    for s in spellings(&ws.join("src").join("main.rs"), false).into_iter().filter(|s| s.resolvable) {
-        check(Expect::Allow, s.label.into(), "write", json!({ "path": s.text, "content": "fn main(){}" }), ToolRisk::Mutating);
+    for s in spellings(&ws.join("src").join("main.rs"), false) {
+        // Tool paths: Git Bash `/c/...` spellings are ambiguous to Win32, so they must ask.
+        let expect = if s.literal_resolvable() { Expect::Allow } else { Expect::NotAllow };
+        check(expect, s.label.into(), "write", json!({ "path": s.text, "content": "fn main(){}" }), ToolRisk::Mutating);
+    }
+    for s in spellings(&ws.join("README.md"), false).into_iter().filter(|s| s.resolvable) {
+        if !s.text.contains(['\\', ' ']) {
+            check(Expect::Allow, s.label.into(), "bash", json!({ "command": format!("cat {}", s.text) }), ToolRisk::HighRisk);
+        }
     }
     for rel in ["src\\main.rs", "src/main.rs", "src\\new\\mod.rs", "./README.md", ".\\README.md"] {
         check(Expect::Allow, "relative".into(), "write", json!({ "path": rel, "content": "x" }), ToolRisk::Mutating);
     }
-    for s in spellings(&ws.join("README.md"), false).into_iter().filter(|s| s.resolvable) {
+    for s in spellings(&ws.join("README.md"), false).into_iter().filter(|s| s.literal_resolvable()) {
         check(Expect::Allow, s.label.into(), "read", json!({ "path": s.text }), ToolRisk::ReadOnly);
     }
     for cmd in ["ls", "ls -la", "cat README.md", "git status", "cargo test", "pwd && ls src", "echo hi"] {
         check(Expect::Allow, "safe shell".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
     }
 
-    let enforce = !path_policy_unsupported();
+    let enforce = !shell_unavailable();
     report("windows_matrix_auto_mode_policy", &rows, enforce);
 
     // Read-only shell checks (native maintainer shell).

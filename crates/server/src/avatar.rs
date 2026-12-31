@@ -122,7 +122,7 @@ pub fn load_and_validate_raster_image_file(
     } else {
         candidate.to_path_buf()
     };
-    let canonical = std::fs::canonicalize(&resolved).map_err(|e| {
+    let canonical = dunce::canonicalize(&resolved).map_err(|e| {
         AvatarValidationError::BadRequest(format!(
             "{field_name} '{trimmed}' not found or unreadable: {e}"
         ))

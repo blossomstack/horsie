@@ -458,7 +458,7 @@ fn scan_agents_dir(
     if !agents_dir.is_dir() {
         return;
     }
-    let abs_root = std::fs::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
+    let abs_root = dunce::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
     for file_path in sorted_md_files(agents_dir) {
         let fallback_name = file_path.file_stem().and_then(|s| s.to_str());
         let content = match std::fs::read_to_string(&file_path) {
@@ -485,7 +485,7 @@ fn scan_agents_dir(
         };
         let key = frontmatter.name.to_ascii_lowercase();
         if seen_names.insert(key) {
-            let abs_path = std::fs::canonicalize(&file_path).unwrap_or(file_path);
+            let abs_path = dunce::canonicalize(&file_path).unwrap_or(file_path);
             out.push(DiscoveredSubagent {
                 frontmatter,
                 system_prompt,
@@ -938,7 +938,7 @@ fn load_hooks_from_file(
         }
     };
 
-    let abs_root = std::fs::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
+    let abs_root = dunce::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
     let mut out = Vec::new();
     for (event, entries) in config.events {
         for entry in entries {
@@ -1147,11 +1147,12 @@ pub fn hook_matcher_matches(matcher: Option<&str>, target: Option<&str>) -> bool
     }
 }
 
-/// Off Unix, hooks run via `cmd /C`, so a POSIX hook body usually errors out. Treating that as
-/// "continue" would silently disable a user's blocking PreToolUse hook, so on those OSes a hook
-/// execution error blocks instead (#HorsieDev/211). Unix keeps failing open.
+/// Hooks run through Git Bash on Windows (#HorsieDev/214), so they behave as on Unix. Without
+/// Git Bash a hook can't run at all; treating that as "continue" would silently disable a
+/// user's blocking PreToolUse hook, so there a hook execution error blocks instead. Unix (and
+/// Windows with Git Bash) keep failing open.
 fn hook_errors_fail_closed() -> bool {
-    cfg!(not(unix))
+    horsie_core::policy::shell_unavailable()
 }
 
 /// Outcome of executing a single command hook.
@@ -1170,24 +1171,22 @@ pub async fn execute_command_hook(
     payload: &Value,
     working_dir: Option<&Path>,
 ) -> HookExecutionOutcome {
-    let root_str = hook.plugin_root.to_string_lossy();
+    // Windows: `C:/...` survives unquoted use in the Git Bash command line (`\` would not).
+    let root_str = if cfg!(windows) {
+        std::borrow::Cow::Owned(hook.plugin_root.to_string_lossy().replace('\\', "/"))
+    } else {
+        hook.plugin_root.to_string_lossy()
+    };
     let expanded_cmd = hook
         .command
         .replace("${CLAUDE_PLUGIN_ROOT}", &root_str)
         .replace("${HORSIE_PLUGIN_ROOT}", &root_str)
         .replace("${TI_PLUGIN_ROOT}", &root_str);
 
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(&expanded_cmd);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(&expanded_cmd);
-        c
+    // `sh -c` on Unix, Git Bash on Windows (as Claude Code runs hooks there).
+    let mut cmd = match horsie_core::git_bash::shell_command(&expanded_cmd, false) {
+        Ok(c) => tokio::process::Command::from(c),
+        Err(err) => return HookExecutionOutcome::Error(format!("failed to spawn hook command: {err}")),
     };
 
     cmd.stdin(Stdio::piped())
@@ -1405,7 +1404,7 @@ impl PluginHooksHook {
                     );
                     if allow_block && hook_errors_fail_closed() {
                         return HookAction::Block(format!(
-                            "Plugin hook `{}` failed, and hook errors block on this OS: {err}",
+                            "Plugin hook `{}` failed, and hook errors block while Git Bash is missing: {err}",
                             hook.plugin_id
                         ));
                     }
@@ -2805,11 +2804,11 @@ Explore files quickly.
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// #HorsieDev/211: runs on every OS. A PreToolUse hook that errors (bad exit code, missing
-    /// program) must block off Unix, where POSIX hook bodies fail under `cmd /C`; Unix keeps
-    /// failing open.
+    /// #HorsieDev/211, #HorsieDev/214: runs on every OS. A PreToolUse hook that errors (bad exit
+    /// code, missing program) blocks on Windows without Git Bash, where hooks can't run; Unix and
+    /// Windows with Git Bash keep failing open.
     #[tokio::test]
-    async fn pre_tool_use_hook_errors_fail_closed_off_unix() {
+    async fn pre_tool_use_hook_errors_fail_closed_without_git_bash() {
         let data_dir = temp_dir("hook-fail-closed");
         let store = SessionStore::open(&data_dir).unwrap();
         let space = store.create_space("Space A").unwrap();
@@ -2844,10 +2843,11 @@ Explore files quickly.
         if hook_errors_fail_closed() {
             match action {
                 HookAction::Block(reason) => assert!(
-                    reason.contains("hook errors block on this OS"),
+                    reason.contains("Git Bash is missing")
+                        && reason.contains(horsie_core::git_bash::GIT_BASH_MISSING),
                     "unexpected reason: {reason}"
                 ),
-                other => panic!("an erroring hook must block off Unix, got {other:?}"),
+                other => panic!("an erroring hook must block without Git Bash, got {other:?}"),
             }
         } else {
             assert_eq!(action, HookAction::Continue);

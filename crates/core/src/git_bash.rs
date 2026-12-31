@@ -1,0 +1,232 @@
+//! Git Bash discovery (#HorsieDev/214). On Windows, Git Bash is the shell for the native `bash`
+//! tool, background jobs and plugin hooks, as it is for Claude Code. Without it those fail
+//! closed with [`GIT_BASH_MISSING`].
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Env var naming `bash.exe` explicitly (the one Claude Code reads too).
+pub const GIT_BASH_PATH_ENV: &str = "CLAUDE_CODE_GIT_BASH_PATH";
+
+/// Error text when Git Bash is needed but missing.
+pub const GIT_BASH_MISSING: &str = "Git Bash was not found. Horsie runs shell commands and hooks on Windows through Git for Windows: install it from https://git-scm.com/download/win (or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe), then restart Horsie";
+
+/// A Git for Windows install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBash {
+    /// `<root>\bin\bash.exe` (or whatever `CLAUDE_CODE_GIT_BASH_PATH` names).
+    pub bash: PathBuf,
+    /// The install root, which Git Bash mounts as `/`.
+    pub root: PathBuf,
+}
+
+/// The Git for Windows root for a `bash.exe` path: `<root>\bin\bash.exe` or
+/// `<root>\usr\bin\bash.exe`. `None` unless `<root>\usr\bin` exists, which rules out WSL's
+/// `System32\bash.exe`.
+pub fn root_for_bash(bash: &Path, is_dir: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let bin = bash.parent()?;
+    if !bin.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let parent = bin.parent()?;
+    let root = if parent
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("usr"))
+    {
+        parent.parent()?
+    } else {
+        parent
+    };
+    is_dir(&root.join("usr").join("bin")).then(|| root.to_path_buf())
+}
+
+/// Finds Git Bash, in Claude Code's order: `CLAUDE_CODE_GIT_BASH_PATH`, the standard install
+/// dirs, then `git.exe` on `PATH`. Every input is a parameter so this is tested on any OS.
+pub fn discover(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    is_file: &dyn Fn(&Path) -> bool,
+    is_dir: &dyn Fn(&Path) -> bool,
+) -> Option<GitBash> {
+    let found = |bash: PathBuf| {
+        if !is_file(&bash) {
+            return None;
+        }
+        let root = root_for_bash(&bash, is_dir)?;
+        Some(GitBash { bash, root })
+    };
+    if let Some(explicit) = env(GIT_BASH_PATH_ENV).filter(|v| !v.is_empty()) {
+        // An explicit setting wins, and a wrong one is not silently replaced.
+        return found(PathBuf::from(explicit));
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(dir) = env(var).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(dir).join("Git"));
+        }
+    }
+    if let Some(local) = env("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(local).join("Programs").join("Git"));
+    }
+    if let Some(path) = env("PATH") {
+        for dir in std::env::split_paths(&path) {
+            // `<root>\cmd\git.exe` or `<root>\bin\git.exe` / `<root>\mingw64\bin\git.exe`.
+            if is_file(&dir.join("git.exe")) {
+                for up in [dir.parent(), dir.parent().and_then(Path::parent)] {
+                    if let Some(root) = up {
+                        roots.push(root.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    roots
+        .into_iter()
+        .find_map(|root| found(root.join("bin").join("bash.exe")))
+}
+
+/// The Git Bash this process uses (Windows only; `None` elsewhere or when missing). Found once.
+pub fn git_bash() -> Option<&'static GitBash> {
+    static CACHE: OnceLock<Option<GitBash>> = OnceLock::new();
+    if !cfg!(windows) {
+        return None;
+    }
+    CACHE
+        .get_or_init(|| {
+            discover(
+                &|k| std::env::var_os(k),
+                &|p| p.is_file(),
+                &|p| p.is_dir(),
+            )
+            .map(|g| GitBash {
+                bash: dunce::canonicalize(&g.bash).unwrap_or(g.bash),
+                root: dunce::canonicalize(&g.root).unwrap_or(g.root),
+            })
+        })
+        .as_ref()
+}
+
+/// Shell status for `/health`: on Unix `/bin/sh` is always there.
+pub fn shell_status() -> serde_json::Value {
+    if !cfg!(windows) {
+        return serde_json::json!({ "available": true, "kind": "sh" });
+    }
+    match git_bash() {
+        Some(g) => serde_json::json!({
+            "available": true,
+            "kind": "git-bash",
+            "path": g.bash.to_string_lossy(),
+        }),
+        None => serde_json::json!({
+            "available": false,
+            "kind": "git-bash",
+            "error": GIT_BASH_MISSING,
+        }),
+    }
+}
+
+/// A command that runs `script` with the platform shell: `/bin/sh -lc` (or `sh -c` for hooks)
+/// on Unix, Git Bash on Windows. `login` picks `-lc` over `-c`. Errors with [`GIT_BASH_MISSING`]
+/// on Windows without Git Bash.
+pub fn shell_command(script: &str, login: bool) -> Result<std::process::Command, String> {
+    let program: PathBuf = if cfg!(windows) {
+        git_bash()
+            .map(|g| g.bash.clone())
+            .ok_or_else(|| GIT_BASH_MISSING.to_string())?
+    } else if login {
+        PathBuf::from("/bin/sh")
+    } else {
+        PathBuf::from("sh")
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg(if login { "-lc" } else { "-c" }).arg(script);
+    if cfg!(windows) {
+        // Keep the caller's working directory (Git Bash's login profile would `cd ~`) and the
+        // Windows PATH (so cargo, npm, etc. stay reachable).
+        cmd.env("CHERE_INVOKING", "1").env("MSYS2_PATH_TYPE", "inherit");
+    }
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct Fs {
+        files: HashSet<PathBuf>,
+        dirs: HashSet<PathBuf>,
+        env: HashMap<&'static str, OsString>,
+    }
+
+    impl Fs {
+        fn install(&mut self, root: &str) {
+            let root = PathBuf::from(root);
+            self.files.insert(root.join("bin").join("bash.exe"));
+            self.files.insert(root.join("cmd").join("git.exe"));
+            self.dirs.insert(root.join("usr").join("bin"));
+        }
+        fn discover(&self) -> Option<GitBash> {
+            discover(
+                &|k| self.env.get(k).cloned(),
+                &|p| self.files.contains(p),
+                &|p| self.dirs.contains(p),
+            )
+        }
+    }
+
+    fn fs() -> Fs {
+        Fs { files: HashSet::new(), dirs: HashSet::new(), env: HashMap::new() }
+    }
+
+    #[test]
+    fn finds_program_files_install() {
+        let mut f = fs();
+        f.env.insert("ProgramFiles", "/pf".into());
+        assert_eq!(f.discover(), None);
+        f.install("/pf/Git");
+        let g = f.discover().unwrap();
+        assert_eq!(g.root, PathBuf::from("/pf/Git"));
+        assert_eq!(g.bash, PathBuf::from("/pf/Git/bin/bash.exe"));
+    }
+
+    #[test]
+    fn finds_git_on_path_and_ignores_wsl_bash() {
+        let mut f = fs();
+        f.install("/opt/MyGit");
+        f.files.insert(PathBuf::from("/win/System32/bash.exe"));
+        f.env.insert("PATH", std::env::join_paths(["/win/System32", "/opt/MyGit/cmd"]).unwrap());
+        assert_eq!(f.discover().unwrap().root, PathBuf::from("/opt/MyGit"));
+        assert_eq!(root_for_bash(Path::new("/win/System32/bash.exe"), &|_| true), None);
+    }
+
+    #[test]
+    fn explicit_env_wins_and_is_not_replaced_when_wrong() {
+        let mut f = fs();
+        f.install("/pf/Git");
+        f.install("/custom/Git");
+        f.env.insert("ProgramFiles", "/pf".into());
+        f.env.insert(GIT_BASH_PATH_ENV, "/custom/Git/usr/bin/bash.exe".into());
+        f.files.insert(PathBuf::from("/custom/Git/usr/bin/bash.exe"));
+        assert_eq!(f.discover().unwrap().root, PathBuf::from("/custom/Git"));
+        f.env.insert(GIT_BASH_PATH_ENV, "/nope/bash.exe".into());
+        assert_eq!(f.discover(), None);
+    }
+
+    #[test]
+    fn missing_git_bash_fails_closed_with_a_clear_message() {
+        if cfg!(windows) {
+            if git_bash().is_none() {
+                let err = shell_command("true", true).unwrap_err();
+                assert!(err.contains("Git for Windows"), "{err}");
+                assert_eq!(shell_status()["available"], false);
+            }
+        } else {
+            assert!(git_bash().is_none());
+            assert_eq!(shell_status()["available"], true);
+            let cmd = shell_command("true", true).unwrap();
+            assert_eq!(cmd.get_program(), "/bin/sh");
+        }
+        assert!(GIT_BASH_MISSING.contains("install"));
+    }
+}

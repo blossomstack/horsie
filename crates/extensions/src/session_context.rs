@@ -33,7 +33,7 @@ pub fn load_agent_markdown_with_data_dir(
 
     // 1. Optional global instructions in <data_dir>/
     if let Some((p, content)) = find_first_in_dir(data_dir) {
-        if let Ok(canon) = std::fs::canonicalize(&p) {
+        if let Ok(canon) = dunce::canonicalize(&p) {
             if seen.insert(canon) {
                 found.push((p, content));
             }
@@ -44,7 +44,7 @@ pub fn load_agent_markdown_with_data_dir(
 
     // 2. Session working directory instructions
     if let Some((p, content)) = find_first_in_dir(working_dir) {
-        let is_new = std::fs::canonicalize(&p)
+        let is_new = dunce::canonicalize(&p)
             .map(|c| seen.insert(c))
             .unwrap_or(true);
         if is_new {

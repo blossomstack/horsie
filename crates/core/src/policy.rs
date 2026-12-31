@@ -10,14 +10,11 @@ pub fn is_mcp_tool_name(name: &str) -> bool {
     name.starts_with(MCP_TOOL_PREFIX)
 }
 
-/// Why path- and shell-based policy fails closed off Unix (#HorsieDev/211).
-pub const NON_UNIX_PATH_POLICY_REASON: &str = "Windows path policy not implemented yet";
-
-/// `true` where the path and shell policy below can't be trusted. It assumes Unix paths and
-/// shell syntax: `C:\`, `\\?\` and mixed `\`/`/` paths are misjudged, so callers must fail
-/// closed (deny, or ask) instead of fast-allowing. A Windows path policy is #HorsieDev/211 phase 2.
-pub const fn path_policy_unsupported() -> bool {
-    cfg!(not(unix))
+/// `true` when shell commands can't run here: Windows without Git Bash (#HorsieDev/214). Shell
+/// policy then fails closed with [`crate::git_bash::GIT_BASH_MISSING`]. Paths are judged by the
+/// real policy on every OS (`crate::native_path` normalises Windows spellings).
+pub fn shell_unavailable() -> bool {
+    cfg!(windows) && crate::git_bash::git_bash().is_none()
 }
 
 /// Space-scoped permission flags evaluated dynamically by deterministic policy rules.
@@ -116,6 +113,9 @@ impl PathRef {
 
     /// Wraps an already fully-canonicalized literal path (no pattern semantics).
     pub fn literal(canonical: PathBuf) -> Self {
+        if crate::native_path::is_unresolvable(&canonical) {
+            return Self::unresolvable(canonical);
+        }
         Self {
             canonical,
             has_glob_or_brace: false,
@@ -124,10 +124,24 @@ impl PathRef {
         }
     }
 
+    /// A path that can't be pinned to one location (Windows UNC, device or MSYS virtual paths):
+    /// like an overflowing glob, it may reach every root and is strictly within none.
+    fn unresolvable(canonical: PathBuf) -> Self {
+        Self {
+            canonical,
+            has_glob_or_brace: true,
+            expansions: Vec::new(),
+            expansion_overflow: true,
+        }
+    }
+
     /// Wraps an already-canonicalized path. When `may_have_glob_or_brace` is `true`, components
     /// that look like glob/brace patterns and do not exist literally are treated as patterns and
     /// expanded against the real filesystem.
     pub fn from_canonical(canonical: PathBuf, may_have_glob_or_brace: bool) -> Self {
+        if crate::native_path::is_unresolvable(&canonical) {
+            return Self::unresolvable(canonical);
+        }
         if !may_have_glob_or_brace || first_unresolved_glob_component(&canonical).is_none() {
             return Self::literal(canonical);
         }
@@ -350,8 +364,7 @@ pub fn evaluate_deterministic_with_context(
             };
         }
         PermissionMode::Ask => {
-            // Off Unix the plugin-path shortcut can't be trusted; fall through to AskUser.
-            if matches!(call.name.as_str(), "write" | "edit") && !path_policy_unsupported() {
+            if matches!(call.name.as_str(), "write" | "edit") {
                 if let Some(outcome) =
                     evaluate_custom_plugin_file_mutation(call, working_dir, space_ctx.as_ref())
                 {
@@ -372,10 +385,11 @@ pub fn evaluate_deterministic_with_context(
     }
 
     // --- PermissionMode::Auto Tier-1 deterministic rules ---
-    if path_policy_unsupported() {
-        if let Some(outcome) = non_unix_auto_outcome(call) {
-            return outcome;
-        }
+    if call.name == "bash" && shell_unavailable() {
+        return RuleOutcome::Deny(format!(
+            "'bash' can't run: {}.",
+            crate::git_bash::GIT_BASH_MISSING
+        ));
     }
     if risk == ToolRisk::ReadOnly {
         // Still guard `read` against obvious credential files if needed?
@@ -505,18 +519,6 @@ fn evaluate_space_issues(
                 ))
             }
         }
-    }
-}
-
-/// Auto mode off Unix (#HorsieDev/211): shell commands and file writes can't be judged by the
-/// Unix path policy, so they are denied. Reads keep the (component-based) secret-path check.
-fn non_unix_auto_outcome(call: &ToolCall) -> Option<RuleOutcome> {
-    match call.name.as_str() {
-        "bash" | "write" | "edit" => Some(RuleOutcome::Deny(format!(
-            "'{}' is blocked in Auto mode on this OS: {NON_UNIX_PATH_POLICY_REASON}.",
-            call.name
-        ))),
-        _ => None,
     }
 }
 
@@ -816,7 +818,10 @@ fn match_hard_deny_bash(lower: &str) -> Option<String> {
         let Some(prog) = seg.get(idx) else {
             continue;
         };
-        if prog == "rm" || prog.ends_with("/rm") {
+        if prog == "rm"
+            || prog.ends_with("/rm")
+            || (cfg!(windows) && crate::native_path::program_basename(prog) == "rm")
+        {
             let rest = &seg[idx + 1..];
             let mut has_recursive = false;
             let mut has_force = false;
@@ -855,7 +860,8 @@ fn match_hard_deny_bash(lower: &str) -> Option<String> {
                         target,
                         "/" | "/*" | "~" | "~/" | "$home" | "$home/" | "${home}" | "${home}/"
                             | ".." | "../"
-                    ) {
+                    ) || is_windows_catastrophic_rm_target(target)
+                    {
                         return Some(format!(
                             "Destructive recursive removal targeting '{target}' is blocked"
                         ));
@@ -883,6 +889,32 @@ fn match_hard_deny_bash(lower: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Windows twins of the `rm -rf /` targets: a drive root (`/c/`, `C:/`, `C:\`, `/cygdrive/c`),
+/// `..`/`~` spelled with `\`, the home dir, or anything unresolvable. Always `false` off Windows.
+fn is_windows_catastrophic_rm_target(target: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let t = target.trim_end_matches(['*', '/', '\\']);
+    if matches!(t, "" | ".." | "~" | "$home" | "${home}" | "$userprofile" | "${userprofile}") {
+        return true;
+    }
+    let native = crate::native_path::to_native(Path::new(""), t, crate::native_path::PathSyntax::ShellWord);
+    if crate::native_path::is_unresolvable(&native) {
+        return true;
+    }
+    let normal = native
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let is_root = native.is_absolute() && normal == 0;
+    let is_home = home_dir().is_some_and(|h| {
+        crate::native_path::windows_case_key(&h.to_string_lossy())
+            == crate::native_path::windows_case_key(&native.to_string_lossy())
+    });
+    is_root || is_home
 }
 
 fn is_safe_simple_command(cmd: &str, working_dir: &Path) -> bool {
@@ -1185,7 +1217,7 @@ pub fn bot_readonly_bin_manifest_path(bot_dir: &Path) -> PathBuf {
 /// or an object with a `"scripts"` array (`{ "scripts": [...] }`). Fails closed (returns empty or
 /// skips invalid entries) if the manifest is missing, malformed, a symlink, or outside `bot_dir`.
 pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<ReadonlyBinEntry> {
-    let Ok(canon_bot_dir) = std::fs::canonicalize(bot_dir) else {
+    let Ok(canon_bot_dir) = dunce::canonicalize(bot_dir) else {
         return Vec::new();
     };
     let manifest_path = bot_readonly_bin_manifest_path(bot_dir);
@@ -1195,7 +1227,7 @@ pub fn load_bot_readonly_bin_manifest(bot_dir: &Path) -> Vec<ReadonlyBinEntry> {
     if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
         return Vec::new();
     }
-    let Ok(canon_manifest) = std::fs::canonicalize(&manifest_path) else {
+    let Ok(canon_manifest) = dunce::canonicalize(&manifest_path) else {
         return Vec::new();
     };
     if canon_manifest.parent() != Some(canon_bot_dir.as_path()) {
@@ -1261,6 +1293,9 @@ pub fn write_bot_readonly_bin_manifest(
 /// Returns `true` if `resolved_path` targets `<bot_dir>/bin` (or any path beneath it) or
 /// `<bot_dir>/readonly-bin.json`. Maintainers must never be allowed to mutate these paths.
 pub fn is_bot_readonly_bin_protected_path(resolved_path: &Path, bot_dir: &Path) -> bool {
+    if crate::native_path::is_unresolvable(resolved_path) {
+        return true;
+    }
     let base = canonicalize_best_effort(bot_dir);
     let Ok(rel) = resolved_path.strip_prefix(&base) else {
         return false;
@@ -1497,8 +1532,8 @@ fn is_read_only_bash_command_inner(
     working_dir: &Path,
     bot_dir: Option<&Path>,
 ) -> bool {
-    // Fail closed off Unix: nothing counts as read-only (#HorsieDev/211).
-    if path_policy_unsupported() {
+    // Without a shell (Windows, no Git Bash) nothing counts as read-only.
+    if shell_unavailable() {
         return false;
     }
     let trimmed = raw_cmd.trim();
@@ -1751,11 +1786,18 @@ fn is_allowlisted_bot_bin_script(
     bot_dir: &Path,
 ) -> bool {
     // Must be an explicit path (containing '/'), never a bare $PATH lookup.
-    if !prog.contains('/') {
+    if !crate::native_path::word_has_separator(prog) {
         return false;
     }
 
-    let expanded = if let Some(rest) = prog.strip_prefix("~/") {
+    let expanded = if cfg!(windows) {
+        // Git Bash spellings (`/c/...`, `C:/...`, `~/...`) of the script path.
+        let native = join_tilde_expanded(working_dir, prog);
+        if crate::native_path::is_unresolvable(&native) {
+            return false;
+        }
+        native
+    } else if let Some(rest) = prog.strip_prefix("~/") {
         let Some(h) = home_dir() else {
             return false;
         };
@@ -1779,7 +1821,7 @@ fn is_allowlisted_bot_bin_script(
     };
 
     // Verify canonical bot_dir and real (non-symlink) bot_dir/bin/ directory.
-    let Ok(canon_bot_dir) = std::fs::canonicalize(bot_dir) else {
+    let Ok(canon_bot_dir) = dunce::canonicalize(bot_dir) else {
         return false;
     };
     let bin_dir = bot_dir.join("bin");
@@ -1789,7 +1831,7 @@ fn is_allowlisted_bot_bin_script(
     if bin_sym_meta.file_type().is_symlink() || !bin_sym_meta.file_type().is_dir() {
         return false;
     }
-    let Ok(canon_bin_dir) = std::fs::canonicalize(&bin_dir) else {
+    let Ok(canon_bin_dir) = dunce::canonicalize(&bin_dir) else {
         return false;
     };
     if !canon_bin_dir.is_dir() || canon_bin_dir != canon_bot_dir.join("bin") {
@@ -1827,7 +1869,7 @@ fn is_allowlisted_bot_bin_script(
     }
 
     // Canonicalize the script and verify it lives strictly inside canonical `bot_dir/bin/`.
-    let Ok(canon_script) = std::fs::canonicalize(&candidate) else {
+    let Ok(canon_script) = dunce::canonicalize(&candidate) else {
         return false;
     };
     let Ok(rel_path) = canon_script.strip_prefix(&canon_bin_dir) else {
@@ -2410,6 +2452,22 @@ pub fn resolve_path(working_dir: &Path, raw_path: &str) -> PathBuf {
 /// glob/brace metacharacters are never treated as patterns, so every component (including names
 /// like `[h]` or `a*`) is resolved through existing symlinks before `..` is applied.
 pub fn resolve_literal_path(working_dir: &Path, raw_path: &str) -> PathBuf {
+    if cfg!(windows) {
+        let home_rest = raw_path
+            .strip_prefix("~/")
+            .or_else(|| raw_path.strip_prefix("~\\"))
+            .or_else(|| (raw_path == "~").then_some(""));
+        let text = match (home_rest, home_dir()) {
+            (Some(rest), Some(home)) => format!("{}\\{rest}", home.to_string_lossy()),
+            _ => raw_path.to_string(),
+        };
+        let joined = crate::native_path::to_native(
+            working_dir,
+            &text,
+            crate::native_path::PathSyntax::Literal,
+        );
+        return canonicalize_best_effort_mode(&joined, 0, false);
+    }
     let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
         home_dir().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(raw_path))
     } else if raw_path == "~" {
@@ -2426,6 +2484,24 @@ pub fn resolve_literal_path(working_dir: &Path, raw_path: &str) -> PathBuf {
 }
 
 fn join_tilde_expanded(working_dir: &Path, raw_path: &str) -> PathBuf {
+    if cfg!(windows) {
+        // Join as text (not `Path::join`, which would treat a rooted tail like `/c/x` as
+        // replacing the base), then apply the Git Bash path rules.
+        let text = split_tilde_prefix(raw_path)
+            .and_then(|(prefix, tail)| {
+                let base = expand_tilde_base(prefix, working_dir)?;
+                Some(match tail {
+                    Some(t) if !t.is_empty() => format!("{}\\{t}", base.to_string_lossy()),
+                    _ => base.to_string_lossy().into_owned(),
+                })
+            })
+            .unwrap_or_else(|| raw_path.to_string());
+        return crate::native_path::to_native(
+            working_dir,
+            &text,
+            crate::native_path::PathSyntax::ShellWord,
+        );
+    }
     let expanded = expand_tilde_prefix(raw_path, working_dir)
         .unwrap_or_else(|| PathBuf::from(raw_path));
     if expanded.is_absolute() {
@@ -2452,17 +2528,22 @@ pub fn split_tilde_prefix(word: &str) -> Option<(&str, Option<&str>)> {
 /// directory-stack forms `~+N`/`~-N`).
 fn expand_tilde_prefix(word: &str, working_dir: &Path) -> Option<PathBuf> {
     let (prefix, tail) = split_tilde_prefix(word)?;
-    let base = match prefix {
+    let base = expand_tilde_base(prefix, working_dir)?;
+    Some(match tail {
+        Some(t) if !t.is_empty() => base.join(t),
+        _ => base,
+    })
+}
+
+/// The directory a tilde prefix (`""`, `+`, `-` or a user name) expands to.
+fn expand_tilde_base(prefix: &str, working_dir: &Path) -> Option<PathBuf> {
+    Some(match prefix {
         "" => home_dir()?,
         "+" => working_dir.to_path_buf(),
         "-" => std::env::var_os("OLDPWD")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)?,
         name => user_home_dir(name)?,
-    };
-    Some(match tail {
-        Some(t) if !t.is_empty() => base.join(t),
-        _ => base,
     })
 }
 
@@ -2507,12 +2588,32 @@ fn passwd_home_dir(user: &str) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
+/// Windows has no passwd database. Git Bash expands `~name` to that user's profile, which lives
+/// next to ours (`C:\Users\<name>`); our own name maps to our home.
 #[cfg(not(unix))]
-fn passwd_home_dir(_user: &str) -> Option<PathBuf> {
-    None
+fn passwd_home_dir(user: &str) -> Option<PathBuf> {
+    let own = std::env::var("USERNAME").ok();
+    if own.is_some_and(|own| own.eq_ignore_ascii_case(user)) {
+        return home_dir();
+    }
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    Some(profile.parent()?.join(user))
 }
 
+/// `$HOME`, falling back to `%USERPROFILE%` (what Git Bash uses when `HOME` is unset). A
+/// Git Bash-style `HOME=/c/Users/me` is converted on Windows.
 fn home_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE"))?;
+        let native = crate::native_path::to_native(
+            Path::new(""),
+            &home.to_string_lossy(),
+            crate::native_path::PathSyntax::ShellWord,
+        );
+        return (!crate::native_path::is_unresolvable(&native)).then_some(native);
+    }
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -2527,7 +2628,39 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     canonicalize_best_effort_mode(path, 0, true)
 }
 
+/// On Windows the result is also normalised for comparison (#HorsieDev/214): verbatim prefixes
+/// stripped, NTFS stream suffixes and trailing dots/spaces folded out of each component, and
+/// lower-cased. UNC and other unresolvable paths become the `native_path` marker. Unix: as before.
 fn canonicalize_best_effort_mode(path: &Path, depth: usize, patterns: bool) -> PathBuf {
+    if !cfg!(windows) {
+        return canonicalize_components(path, depth, patterns);
+    }
+    use crate::native_path::{
+        fold_windows_component, is_unresolvable, native_from_os, unresolvable_marker,
+        windows_case_key,
+    };
+    let native = native_from_os(path);
+    if is_unresolvable(&native) {
+        return native;
+    }
+    let mut folded = PathBuf::new();
+    for comp in native.components() {
+        match comp {
+            Component::Normal(seg) => match fold_windows_component(&seg.to_string_lossy()) {
+                Some(f) => folded.push(f),
+                None => return unresolvable_marker(&path.to_string_lossy()),
+            },
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    let resolved = native_from_os(&canonicalize_components(&folded, depth, patterns));
+    if is_unresolvable(&resolved) {
+        return resolved;
+    }
+    PathBuf::from(windows_case_key(&resolved.to_string_lossy()))
+}
+
+fn canonicalize_components(path: &Path, depth: usize, patterns: bool) -> PathBuf {
     let mut resolved = PathBuf::new();
     // Once an unresolved glob/brace PATTERN component is seen (one that looks like a pattern and
     // does NOT exist literally), the real filesystem target is unknown (the pattern may expand
@@ -2560,7 +2693,7 @@ fn canonicalize_best_effort_mode(path: &Path, depth: usize, patterns: bool) -> P
                         resolved.push(Component::ParentDir.as_os_str());
                     }
                 }
-                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                if let Ok(canon) = dunce::canonicalize(&resolved) {
                     resolved = canon;
                 }
             }
@@ -2576,7 +2709,7 @@ fn canonicalize_best_effort_mode(path: &Path, depth: usize, patterns: bool) -> P
                     saw_glob = true;
                     continue;
                 }
-                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                if let Ok(canon) = dunce::canonicalize(&resolved) {
                     resolved = canon;
                 } else if depth < MAX_SYMLINK_DEPTH {
                     // Handle dangling symlinks so `dangling_link/../secret` resolves the link
@@ -3080,6 +3213,9 @@ pub fn is_plugin_hooks_target(
     own_custom_plugins_dir: Option<&Path>,
     data_dir: &Path,
 ) -> bool {
+    if crate::native_path::is_unresolvable(resolved_path) {
+        return true;
+    }
     if let Some(custom_dir) = own_custom_plugins_dir {
         let custom_base = canonicalize_best_effort(custom_dir);
         if let Ok(rel) = resolved_path.strip_prefix(&custom_base) {
@@ -3123,6 +3259,9 @@ pub fn is_within_any_ti_plugins(
     own_custom_plugins_dir: Option<&Path>,
     data_dir: &Path,
 ) -> bool {
+    if crate::native_path::is_unresolvable(resolved_path) {
+        return true;
+    }
     if let Some(custom_dir) = own_custom_plugins_dir {
         if let Some(plugins_dir) = custom_dir.parent() {
             let plugins_base = canonicalize_best_effort(plugins_dir);
@@ -3146,10 +3285,56 @@ pub fn is_within_any_ti_plugins(
     false
 }
 
+/// Windows system and autostart locations, as canonical (lower-cased) roots: the Windows dir,
+/// Program Files, ProgramData, Git for Windows' `/etc` and `/usr`, the user's Startup folder and
+/// PowerShell profile dirs.
+fn windows_sensitive_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
+        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    if let Some(g) = crate::git_bash::git_bash() {
+        roots.push(g.root.join("etc"));
+        roots.push(g.root.join("usr"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        roots.push(
+            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
+        );
+    }
+    if let Some(home) = home_dir() {
+        roots.push(home.join(r"Documents\WindowsPowerShell"));
+        roots.push(home.join(r"Documents\PowerShell"));
+    }
+    roots.iter().map(|r| canonicalize_best_effort(r)).collect()
+}
+
+/// Windows additions to [`is_sensitive_secret_path`]: unresolvable paths fail closed, and
+/// [`windows_sensitive_roots`] (or a glob that could reach one) are sensitive.
+fn is_sensitive_windows_path(resolved_path: &Path) -> bool {
+    if crate::native_path::is_unresolvable(resolved_path) {
+        return true;
+    }
+    let has_glob = has_glob_or_brace_metachar(&resolved_path.to_string_lossy());
+    windows_sensitive_roots().iter().any(|root| {
+        resolved_path.starts_with(root) || (has_glob && path_pattern_could_reach(resolved_path, root))
+    })
+}
+
 /// Identifies sensitive credential, system, shell-startup, and git-hook paths (failing closed
 /// when glob/brace expansions could match any sensitive directory or filename).
 pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
-    let s = resolved_path.to_string_lossy().to_ascii_lowercase();
+    if cfg!(windows) && is_sensitive_windows_path(resolved_path) {
+        return true;
+    }
+    let s = if cfg!(windows) {
+        // Same `/`-separated patterns as Unix (`/.ssh/`, `/.git/hooks/`).
+        resolved_path.to_string_lossy().to_ascii_lowercase().replace('\\', "/")
+    } else {
+        resolved_path.to_string_lossy().to_ascii_lowercase()
+    };
     let file_name = resolved_path
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -3528,11 +3713,11 @@ mod tests {
         assert!(matches!(eval_auto(&index_write, &ws, None), RuleOutcome::AskUser(_)));
     }
 
-    /// #HorsieDev/211: runs on every OS. These commands were fast-allowed on Windows before the
-    /// policy failed closed there; off Unix, Auto-mode shell and file writes must be denied
-    /// outright and nothing may count as read-only.
+    /// #HorsieDev/211, #HorsieDev/214: runs on every OS. These commands were fast-allowed on
+    /// Windows before it had a path policy. Without a shell (Windows, no Git Bash), Auto-mode
+    /// `bash` is denied with the install hint and nothing counts as read-only.
     #[test]
-    fn auto_mode_and_read_only_checks_fail_closed_off_unix() {
+    fn auto_mode_and_read_only_checks_fail_closed_without_a_shell() {
         let ws = std::env::temp_dir().join("ti-policy-fail-closed-ws");
         let _ = std::fs::create_dir_all(&ws);
         let auto = |name: &str, args: serde_json::Value, risk: ToolRisk| {
@@ -3544,23 +3729,26 @@ mod tests {
         }
         assert!(!is_read_only_bash_command("cat /etc/passwd | head -1", &ws));
 
-        if path_policy_unsupported() {
-            for (name, args) in [
-                ("bash", json!({ "command": "ls" })),
-                ("write", json!({ "path": ws.join("a.txt").to_string_lossy() })),
-                ("edit", json!({ "path": ws.join("a.txt").to_string_lossy() })),
-            ] {
-                match auto(name, args, ToolRisk::Mutating) {
-                    RuleOutcome::Deny(reason) => {
-                        assert!(reason.contains(NON_UNIX_PATH_POLICY_REASON), "{reason}")
-                    }
-                    other => panic!("'{name}' must be denied off Unix, got {other:?}"),
+        if shell_unavailable() {
+            match auto("bash", json!({ "command": "ls" }), ToolRisk::Mutating) {
+                RuleOutcome::Deny(reason) => {
+                    assert!(reason.contains(crate::git_bash::GIT_BASH_MISSING), "{reason}")
                 }
+                other => panic!("'bash' must be denied without Git Bash, got {other:?}"),
             }
             assert!(!is_read_only_bash_command("ls", &ws));
             assert!(!is_read_only_bash_command_for_bot("ls", &ws, &ws));
         } else {
             assert!(is_read_only_bash_command("ls -la", &ws));
+        }
+        // File writes are judged by the real path policy everywhere.
+        let ws_canon = dunce::canonicalize(&ws).unwrap();
+        for name in ["write", "edit"] {
+            let args = json!({ "path": ws_canon.join("a.txt").to_string_lossy() });
+            assert!(
+                matches!(auto(name, args, ToolRisk::Mutating), RuleOutcome::Allow(_)),
+                "'{name}' inside the workspace"
+            );
         }
     }
 
@@ -3644,7 +3832,7 @@ mod tests {
         // Dangling symlink whose target directory does not exist yet.
         std::os::unix::fs::symlink(root.join("secret/missing/x"), ws.join("dangling")).unwrap();
 
-        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let canon_root = dunce::canonicalize(&root).unwrap();
         assert_eq!(resolve_path(&ws, "link/../f"), canon_root.join("secret/f"));
         assert_eq!(
             resolve_path(&ws, "dangling/../../y"),
@@ -5019,8 +5207,8 @@ mod tests {
         std::os::unix::fs::symlink(&secret, ws.join("[x]")).unwrap();
         std::os::unix::fs::symlink(&secret, ws.join("zz")).unwrap();
         std::fs::create_dir_all(ws.join("app/[id]")).unwrap();
-        let canon_secret = std::fs::canonicalize(&secret).unwrap();
-        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let canon_secret = dunce::canonicalize(&secret).unwrap();
+        let canon_ws = dunce::canonicalize(&ws).unwrap();
 
         // Literal (tool) and shell-word resolution both follow the `[x]` symlink.
         assert_eq!(resolve_literal_path(&ws, "[x]/s.json"), canon_secret.join("s.json"));

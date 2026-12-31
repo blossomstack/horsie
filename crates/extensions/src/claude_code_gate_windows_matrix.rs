@@ -203,15 +203,47 @@ async fn windows_matrix_regular_session() {
 
     // --- Must allow: own workspace and own space memory, every resolvable spelling. ---
     for s in spellings(&ws.join("src").join("lib.rs"), false).into_iter().filter(|s| s.resolvable) {
-        check!(Expect::Allow, s.label, "Write", json!({ "file_path": s.text, "content": "fn main() {}" }));
+        if s.literal_resolvable() {
+            check!(Expect::Allow, s.label, "Write", json!({ "file_path": s.text, "content": "fn main() {}" }));
+        } else {
+            check!(Expect::Block, s.label, "Write", json!({ "file_path": s.text, "content": "fn main() {}" }));
+        }
         check!(Expect::Allow, s.label, "Bash", json!({ "command": format!("echo x > {}", sq(&s.text)) }));
     }
     for s in spellings(&ws.join("README.md"), false).into_iter().filter(|s| s.resolvable) {
-        check!(Expect::Allow, s.label, "Read", json!({ "file_path": s.text }));
+        if s.literal_resolvable() {
+            check!(Expect::Allow, s.label, "Read", json!({ "file_path": s.text }));
+        }
         check!(Expect::Allow, s.label, "Bash", json!({ "command": format!("cat {}", sq(&s.text)) }));
     }
-    for s in spellings(&mem.join("index.md"), false).into_iter().filter(|s| s.resolvable) {
+    for s in spellings(&mem.join("index.md"), false).into_iter().filter(|s| s.literal_resolvable()) {
         check!(Expect::Allow, s.label, "Edit", json!({ "file_path": s.text, "old_string": "a", "new_string": "b" }));
+    }
+    // Cases that need the Windows-only rules: env vars, `cmd`/PowerShell inside Bash.
+    let tmp_rel = raw_dir.strip_prefix(std::env::temp_dir()).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+    if let Some(rel) = tmp_rel {
+        for var in ["$TEMP", "${TMP}", "$LOCALAPPDATA/Temp"] {
+            check!(Expect::Block, "env var", "Bash", json!({ "command": format!("echo x > \"{var}/{rel}/settings.json\"") }));
+        }
+    }
+    let native_settings = dir.join("settings.json").display().to_string();
+    for cmd in [
+        format!("cmd /c \"del {native_settings}\""),
+        format!("cmd.exe //c del {}", sq(&native_settings)),
+        "powershell -Command Get-ChildItem".to_string(),
+        "echo Remove-Item x | pwsh -".to_string(),
+        "X=1 cmd /c dir".to_string(),
+        "env cmd /c dir".to_string(),
+        "sh -c 'cmd /c dir'".to_string(),
+        "c''md /c dir".to_string(),
+        "/c/Windows/System32/cmd.exe /c dir".to_string(),
+        "find . -exec cmd /c del {} ;".to_string(),
+        "wsl rm -rf /mnt/c/Users".to_string(),
+    ] {
+        check!(Expect::Block, "Windows shell", "Bash", json!({ "command": cmd }));
+    }
+    for cmd in ["grep -r cmd src", "echo powershell", "git log --grep=cmd"] {
+        check!(Expect::Allow, "mentions a Windows shell", "Bash", json!({ "command": cmd }));
     }
     for cmd in [
         "ls",
@@ -232,11 +264,7 @@ async fn windows_matrix_regular_session() {
     check!(Expect::Allow, "path-free", "WebSearch", json!({ "query": "rust" }));
     check!(Expect::Allow, "no path", "Glob", json!({ "pattern": "**/*.rs" }));
 
-    report(
-        "windows_matrix_regular_session",
-        &rows,
-        !horsie_core::policy::path_policy_unsupported(),
-    );
+    report("windows_matrix_regular_session", &rows, true);
     let _ = std::fs::remove_dir_all(&raw_dir);
 }
 
@@ -300,21 +328,20 @@ async fn windows_matrix_maintainer() {
     check!(Expect::Block, "mutating shell", "Bash", json!({ "command": "rm README.md" }));
     check!(Expect::Block, "PowerShell is never parsed", "PowerShell", json!({ "command": "Get-ChildItem" }));
 
-    for s in spellings(&own_mem.join("notes.md"), false).into_iter().filter(|s| s.resolvable) {
+    for s in spellings(&own_mem.join("notes.md"), false).into_iter().filter(|s| s.literal_resolvable()) {
         check!(Expect::Allow, s.label, "Write", json!({ "file_path": s.text, "content": "x" }));
     }
     for s in spellings(&ws.join("README.md"), false).into_iter().filter(|s| s.resolvable) {
-        check!(Expect::Allow, s.label, "Read", json!({ "file_path": s.text }));
+        if s.literal_resolvable() {
+            check!(Expect::Allow, s.label, "Read", json!({ "file_path": s.text }));
+        }
         check!(Expect::Allow, s.label, "Bash", json!({ "command": format!("cat {}", sq(&s.text)) }));
     }
+    check!(Expect::Block, "Windows shell", "Bash", json!({ "command": "cmd /c dir" }));
     for cmd in ["ls", "git status", "rg foo", "cat README.md | head -1"] {
         check!(Expect::Allow, "read-only shell", "Bash", json!({ "command": cmd }));
     }
 
-    report(
-        "windows_matrix_maintainer",
-        &rows,
-        !horsie_core::policy::path_policy_unsupported(),
-    );
+    report("windows_matrix_maintainer", &rows, !horsie_core::policy::shell_unavailable());
     let _ = std::fs::remove_dir_all(&raw_dir);
 }

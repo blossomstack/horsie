@@ -543,10 +543,12 @@ impl Tool for BashTool {
             return Err(AgentError::Interrupted);
         }
 
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-lc")
-            .arg(cmd_str)
-            .current_dir(&ctx.working_dir)
+        // `/bin/sh -lc` on Unix, Git Bash on Windows (#HorsieDev/214).
+        let mut cmd = match horsie_core::git_bash::shell_command(cmd_str, true) {
+            Ok(c) => Command::from(c),
+            Err(err) => return Ok(ToolResult::error(&call.id, "bash", err)),
+        };
+        cmd.current_dir(&ctx.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);

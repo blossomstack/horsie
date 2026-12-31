@@ -58,7 +58,7 @@ pub fn migrate_from_ti(from_dir: &Path, to_dir: &Path) -> Result<TiMigrationRepo
         )));
     };
 
-    let from_canon = std::fs::canonicalize(from_dir)?;
+    let from_canon = dunce::canonicalize(from_dir)?;
     let to_resolved = canonicalize_or_normalize(to_dir)?;
     if from_canon == to_resolved
         || to_resolved.starts_with(&from_canon)
@@ -83,7 +83,7 @@ pub fn migrate_from_ti(from_dir: &Path, to_dir: &Path) -> Result<TiMigrationRepo
         std::fs::create_dir_all(to_dir)?;
     }
 
-    let to_canon = std::fs::canonicalize(to_dir)?;
+    let to_canon = dunce::canonicalize(to_dir)?;
 
     // 1. Copy the SQLite database using a strictly read-only source connection and SQLite's
     // online Backup API so `from_dir` is never written to.
@@ -131,7 +131,7 @@ pub fn migrate_from_ti(from_dir: &Path, to_dir: &Path) -> Result<TiMigrationRepo
 
 fn canonicalize_or_normalize(path: &Path) -> std::io::Result<PathBuf> {
     if path.exists() {
-        return std::fs::canonicalize(path);
+        return dunce::canonicalize(path);
     }
     let mut missing = Vec::new();
     let mut cur = path.to_path_buf();
@@ -145,7 +145,7 @@ fn canonicalize_or_normalize(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     let mut base = if cur.exists() {
-        std::fs::canonicalize(&cur)?
+        dunce::canonicalize(&cur)?
     } else {
         std::env::current_dir()?.join(&cur)
     };

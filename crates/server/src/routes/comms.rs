@@ -6,7 +6,9 @@ use crate::convert::{
     to_api_inter_space_message,
 };
 use crate::error::{ApiResult, ServerError};
-use crate::routes::sessions::{MAX_ATTACHMENT_UPLOAD_BYTES, sanitize_attachment_filename};
+use crate::routes::sessions::{
+    MAX_ATTACHMENT_UPLOAD_BYTES, canonicalize_path, sanitize_attachment_filename,
+};
 use crate::runtime::ServerState;
 use axum::Json;
 use axum::body::Bytes;
@@ -102,7 +104,7 @@ pub async fn upload_comms_attachment(
     tokio::fs::create_dir_all(&comms_dir)
         .await
         .map_err(|e| ServerError::internal(format!("failed to create comms attachments dir: {e}")))?;
-    let canonical_dir = tokio::fs::canonicalize(&comms_dir).await.map_err(|e| {
+    let canonical_dir = canonicalize_path(&comms_dir).await.map_err(|e| {
         ServerError::internal(format!("failed to canonicalize comms attachments dir: {e}"))
     })?;
 
@@ -176,7 +178,7 @@ async fn load_attachment_from_comms_dir(
     id: &str,
 ) -> ApiResult<(CommsAttachmentMeta, std::path::PathBuf, Vec<u8>)> {
     let comms_dir = state.store.comms_attachments_dir();
-    let canonical_dir = tokio::fs::canonicalize(&comms_dir).await.map_err(|e| {
+    let canonical_dir = canonicalize_path(&comms_dir).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ServerError::not_found(format!("attachment not found: {id}"))
         } else {
@@ -203,7 +205,7 @@ async fn load_attachment_from_comms_dir(
     if file_path.parent() != Some(canonical_dir.as_path()) || !file_path.starts_with(&canonical_dir) {
         return Err(ServerError::bad_request("invalid attachment path"));
     }
-    let canonical_file_path = tokio::fs::canonicalize(&file_path).await.map_err(|e| {
+    let canonical_file_path = canonicalize_path(&file_path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ServerError::not_found(format!("attachment file not found: {id}"))
         } else {
@@ -232,7 +234,7 @@ async fn load_session_attachment_fallback(
     id: &str,
 ) -> ApiResult<(CommsAttachmentMeta, std::path::PathBuf, Vec<u8>)> {
     let attachments_dir = state.store.attachments_dir();
-    let canonical_root = tokio::fs::canonicalize(&attachments_dir).await.map_err(|e| {
+    let canonical_root = canonicalize_path(&attachments_dir).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ServerError::not_found(format!("attachment not found: {id}"))
         } else {
@@ -263,7 +265,7 @@ async fn load_session_attachment_fallback(
         if dir_type.is_symlink() || !dir_type.is_dir() {
             continue;
         }
-        let canonical_session_dir = match tokio::fs::canonicalize(dir_entry.path()).await {
+        let canonical_session_dir = match canonicalize_path(dir_entry.path()).await {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -300,7 +302,7 @@ async fn load_session_attachment_fallback(
             {
                 return Err(ServerError::bad_request("invalid attachment path"));
             }
-            let canonical_file_path = match tokio::fs::canonicalize(&file_path).await {
+            let canonical_file_path = match canonicalize_path(&file_path).await {
                 Ok(p) => p,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
@@ -347,7 +349,7 @@ async fn load_session_attachment_fallback(
             if meta_path.parent() == Some(canonical_session_dir.as_path())
                 && meta_path.starts_with(&canonical_root)
             {
-                if let Ok(canonical_meta_path) = tokio::fs::canonicalize(&meta_path).await {
+                if let Ok(canonical_meta_path) = canonicalize_path(&meta_path).await {
                     if canonical_meta_path.parent() == Some(canonical_session_dir.as_path())
                         && canonical_meta_path.starts_with(&canonical_root)
                     {

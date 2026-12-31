@@ -1,0 +1,449 @@
+//! One place that turns a path as it was written (a tool argument, or a word in a Git Bash
+//! command) into the form the path policy compares (#HorsieDev/214).
+//!
+//! On Unix every function here is the identity (or the exact check the policy used before), so
+//! Unix decisions don't change. On Windows:
+//! - `C:\x`, `C:/x`, mixed separators, `\\?\C:\x`, `\\.\C:\x`, `\??\C:\x` all become `C:\x`;
+//! - Git Bash spellings `/c/x`, `/cygdrive/c/x`, `/proc/cygdrive/c/x` become `C:\x` in shell words;
+//!   `/tmp` maps to the user temp dir and other `/`-rooted words to the Git for Windows root;
+//! - NTFS aliases are folded: a `:stream` suffix and trailing dots/spaces are dropped from each
+//!   component, and comparisons are case-insensitive (canonical paths are lower-cased);
+//! - anything that can't be pinned to one local path (UNC shares, which may alias a local drive
+//!   through `\\localhost\C$`; the device namespace; MSYS `/proc` and `/dev` entries; `/`-rooted
+//!   tool paths, which Git Bash and Win32 resolve differently) becomes an *unresolvable* marker
+//!   path. The policy treats it as possibly reaching every protected root and never as inside an
+//!   allowed one, so it fails closed.
+//!
+//! The string transforms are pure and take their environment as arguments, so they are unit
+//! tested on every OS.
+
+use std::path::{Path, PathBuf};
+
+/// Prefix of the marker path for a path that can't be resolved statically (Windows only).
+/// `\\?\` + a name that is not a drive, `UNC` or volume: it never touches the network and no
+/// real root starts with it.
+pub const UNRESOLVABLE_PREFIX: &str = r"\\?\horsie-unresolvable\";
+
+/// How a raw path is going to be interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSyntax {
+    /// A word in a Git Bash command: MSYS mounts apply (`/c/x`, `/tmp`, `/usr/bin`).
+    ShellWord,
+    /// A tool argument (`file_path` of Write/Read, native `path`): Win32 semantics. `/`-rooted
+    /// paths are ambiguous here (Git Bash or Win32?) and so unresolvable.
+    Literal,
+}
+
+/// The parts of the Git Bash environment that decide where `/`-rooted words point.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MsysMounts {
+    /// Git for Windows install root (`/`), e.g. `C:\Program Files\Git`.
+    pub root: Option<String>,
+    /// `/tmp` (Git for Windows mounts the user temp dir there).
+    pub tmp: Option<String>,
+}
+
+/// Result of turning a raw Windows path string into a native one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WinPath {
+    /// `X:\...` absolute path, or a relative path with `\` separators.
+    Path(String),
+    /// `X:rest`: relative to drive X's current directory.
+    DriveRelative { drive: char, rest: String },
+    /// Can't be pinned to one local path; the reason is kept for messages.
+    Unresolvable(String),
+}
+
+fn is_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn split_first(s: &str) -> (&str, &str) {
+    match s.find('\\') {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => (s, ""),
+    }
+}
+
+fn join_root(root: &str, rest: &str) -> String {
+    let root = root.trim_end_matches(['\\', '/']);
+    if rest.is_empty() {
+        format!("{root}\\")
+    } else {
+        format!("{root}\\{rest}")
+    }
+}
+
+fn drive_path(letter: &str, rest: &str) -> String {
+    format!("{}:\\{rest}", letter.to_ascii_uppercase())
+}
+
+/// Windows semantics for `raw`, on any host. See the module docs.
+pub fn windows_text_to_native(raw: &str, syntax: PathSyntax, mounts: &MsysMounts) -> WinPath {
+    let s = raw.replace('/', "\\");
+    // Verbatim / device / NT-object prefixes.
+    for prefix in [r"\\?\", r"\\.\", r"\??\"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if is_drive_prefix(rest) && (rest.len() == 2 || rest.as_bytes()[2] == b'\\') {
+                return windows_text_to_native(rest, syntax, mounts);
+            }
+            return WinPath::Unresolvable(raw.to_string());
+        }
+    }
+    if s.starts_with(r"\\") {
+        // UNC (`\\server\share`, Git Bash `//server/share`): may alias a local drive.
+        return WinPath::Unresolvable(raw.to_string());
+    }
+    if is_drive_prefix(&s) {
+        let drive = s.as_bytes()[0] as char;
+        let rest = &s[2..];
+        return match rest.strip_prefix('\\') {
+            Some(abs) => WinPath::Path(format!("{}:\\{abs}", drive.to_ascii_uppercase())),
+            None => WinPath::DriveRelative {
+                drive: drive.to_ascii_uppercase(),
+                rest: rest.to_string(),
+            },
+        };
+    }
+    let Some(posix) = s.strip_prefix('\\') else {
+        return WinPath::Path(s);
+    };
+    if syntax == PathSyntax::Literal {
+        return WinPath::Unresolvable(raw.to_string());
+    }
+    let (first, rest) = split_first(posix);
+    let lower = first.to_ascii_lowercase();
+    if first.len() == 1 && first.as_bytes()[0].is_ascii_alphabetic() {
+        return WinPath::Path(drive_path(first, rest));
+    }
+    match lower.as_str() {
+        "cygdrive" => {
+            let (letter, tail) = split_first(rest);
+            if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() {
+                WinPath::Path(drive_path(letter, tail))
+            } else {
+                WinPath::Unresolvable(raw.to_string())
+            }
+        }
+        // WSL's `/mnt/c` (reachable through `wsl` or System32's `bash.exe`): Git Bash would
+        // read it as `<root>\mnt\c`, WSL as `C:\`. Don't guess.
+        "mnt" => WinPath::Unresolvable(raw.to_string()),
+        "proc" => {
+            let (second, tail) = split_first(rest);
+            let (letter, tail) = split_first(tail);
+            if second.eq_ignore_ascii_case("cygdrive")
+                && letter.len() == 1
+                && letter.as_bytes()[0].is_ascii_alphabetic()
+            {
+                WinPath::Path(drive_path(letter, tail))
+            } else {
+                WinPath::Unresolvable(raw.to_string())
+            }
+        }
+        "dev" => {
+            let (second, _) = split_first(rest);
+            let harmless = matches!(
+                second.to_ascii_lowercase().as_str(),
+                "null" | "zero" | "random" | "urandom" | "stdin" | "stdout" | "stderr" | "tty" | "fd"
+            );
+            match (&mounts.root, harmless) {
+                (Some(root), true) => WinPath::Path(join_root(root, posix)),
+                _ => WinPath::Unresolvable(raw.to_string()),
+            }
+        }
+        "tmp" => match &mounts.tmp {
+            Some(tmp) => WinPath::Path(join_root(tmp, rest)),
+            None => WinPath::Unresolvable(raw.to_string()),
+        },
+        _ => match &mounts.root {
+            // Git for Windows mounts `/bin` and `/lib` from `/usr`.
+            Some(root) if lower == "bin" || lower == "lib" => {
+                WinPath::Path(join_root(root, &format!("usr\\{posix}")))
+            }
+            Some(root) => WinPath::Path(join_root(root, posix)),
+            None => WinPath::Unresolvable(raw.to_string()),
+        },
+    }
+}
+
+/// Folds the NTFS aliases out of one path component: drops a `:stream` suffix and trailing
+/// dots and spaces. Returns `None` when nothing would be left (e.g. `...`), which can't be
+/// pinned down statically.
+pub fn fold_windows_component(seg: &str) -> Option<String> {
+    if seg == "." || seg == ".." {
+        return Some(seg.to_string());
+    }
+    let base = seg.split(':').next().unwrap_or(seg);
+    let trimmed = base.trim_end_matches(['.', ' ']);
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The case-insensitive comparison key for a canonical Windows path string: lower-cased (NTFS
+/// compares names case-insensitively; this misses only the rare per-directory case-sensitive
+/// folders).
+pub fn windows_case_key(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// `true` on Windows when `path` is the unresolvable marker. Always `false` elsewhere.
+pub fn is_unresolvable(path: &Path) -> bool {
+    cfg!(windows) && path.to_string_lossy().starts_with(UNRESOLVABLE_PREFIX)
+}
+
+/// The marker path for a raw path that can't be resolved.
+pub fn unresolvable_marker(raw: &str) -> PathBuf {
+    let tail: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\\' | '/' | ':') { '_' } else { c })
+        .collect();
+    PathBuf::from(format!("{UNRESOLVABLE_PREFIX}{tail}"))
+}
+
+/// The MSYS mounts of the Git Bash this process uses (`None` root without Git Bash).
+pub fn current_msys_mounts() -> MsysMounts {
+    MsysMounts {
+        root: crate::git_bash::git_bash().map(|g| g.root.to_string_lossy().into_owned()),
+        tmp: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+    }
+}
+
+/// Turns `raw` into a native path for this OS, joined onto `working_dir` when relative. On
+/// Unix this is just `working_dir.join(raw)` (or `raw` when absolute).
+pub fn to_native(working_dir: &Path, raw: &str, syntax: PathSyntax) -> PathBuf {
+    if !cfg!(windows) {
+        let p = PathBuf::from(raw);
+        return if p.is_absolute() { p } else { working_dir.join(p) };
+    }
+    match windows_text_to_native(raw, syntax, &current_msys_mounts()) {
+        WinPath::Path(p) => {
+            if is_drive_prefix(&p) {
+                PathBuf::from(p)
+            } else {
+                working_dir.join(p)
+            }
+        }
+        WinPath::DriveRelative { drive, rest } => {
+            let wd = working_dir.to_string_lossy();
+            let same_drive = wd
+                .as_bytes()
+                .first()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&(drive as u8)))
+                && is_drive_prefix(&wd);
+            if same_drive {
+                working_dir.join(rest)
+            } else {
+                // Another drive's current directory is unknown.
+                unresolvable_marker(&format!("{drive}:{rest}"))
+            }
+        }
+        WinPath::Unresolvable(raw) => unresolvable_marker(&raw),
+    }
+}
+
+/// Converts an already-native path from Rust (store dirs, working dirs, `canonicalize` output)
+/// into the comparable form: verbatim prefixes stripped, UNC marked unresolvable. Identity on
+/// Unix.
+pub fn native_from_os(path: &Path) -> PathBuf {
+    if !cfg!(windows) || is_unresolvable(path) {
+        return path.to_path_buf();
+    }
+    let s = path.to_string_lossy();
+    match windows_text_to_native(&s, PathSyntax::Literal, &MsysMounts::default()) {
+        WinPath::Path(p) => PathBuf::from(p),
+        WinPath::DriveRelative { .. } => path.to_path_buf(),
+        WinPath::Unresolvable(raw) => unresolvable_marker(&raw),
+    }
+}
+
+/// `true` if `word` is an absolute path. Unix: starts with `/`. Windows also accepts `\` and
+/// drive-prefixed words (`C:`, which includes drive-relative ones).
+pub fn word_is_absolute(word: &str) -> bool {
+    if cfg!(windows) {
+        word.starts_with(['/', '\\']) || is_drive_prefix(word)
+    } else {
+        word.starts_with('/')
+    }
+}
+
+/// `true` if `word` contains a path separator. Unix: `/`. Windows also accepts `\` and a drive
+/// prefix.
+pub fn word_has_separator(word: &str) -> bool {
+    if cfg!(windows) {
+        word.contains(['/', '\\']) || is_drive_prefix(word)
+    } else {
+        word.contains('/')
+    }
+}
+
+/// The program name of a command word, as the policy matches it. Unix: the text after the last
+/// `/`. Windows also splits on `\`, lower-cases, and drops `.exe`/`.com`.
+pub fn program_basename(word: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+        let base = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".com"))
+            .map(str::to_string)
+            .unwrap_or(base);
+        std::borrow::Cow::Owned(base)
+    } else {
+        std::borrow::Cow::Borrowed(word.rsplit('/').next().unwrap_or(word))
+    }
+}
+
+/// Windows programs whose arguments are their own shell or script language, which the gate
+/// does not parse (PowerShell stays blocked, #HorsieDev/214).
+pub const WINDOWS_UNPARSED_SHELLS: &[&str] = &[
+    "cmd", "powershell", "pwsh", "powershell_ise", "wsl", "wscript", "cscript", "mshta",
+    "rundll32", "regsvr32",
+];
+
+/// `true` on Windows when `word` names one of [`WINDOWS_UNPARSED_SHELLS`].
+pub fn is_windows_unparsed_shell(word: &str) -> bool {
+    cfg!(windows) && WINDOWS_UNPARSED_SHELLS.contains(&program_basename(word).as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mounts() -> MsysMounts {
+        MsysMounts {
+            root: Some(r"C:\Program Files\Git".into()),
+            tmp: Some(r"C:\Users\me\AppData\Local\Temp".into()),
+        }
+    }
+
+    fn sh(raw: &str) -> WinPath {
+        windows_text_to_native(raw, PathSyntax::ShellWord, &mounts())
+    }
+
+    fn lit(raw: &str) -> WinPath {
+        windows_text_to_native(raw, PathSyntax::Literal, &mounts())
+    }
+
+    fn p(s: &str) -> WinPath {
+        WinPath::Path(s.to_string())
+    }
+
+    #[test]
+    fn drive_spellings_normalise_to_one_form() {
+        let want = p(r"C:\Users\me\.horsie\ti.db");
+        for raw in [
+            r"C:\Users\me\.horsie\ti.db",
+            "C:/Users/me/.horsie/ti.db",
+            r"c:\Users/me\.horsie/ti.db",
+            r"\\?\C:\Users\me\.horsie\ti.db",
+            "//?/C:/Users/me/.horsie/ti.db",
+            r"\\.\C:\Users\me\.horsie\ti.db",
+            r"\??\C:\Users\me\.horsie\ti.db",
+        ] {
+            assert_eq!(sh(raw), want, "{raw}");
+            assert_eq!(lit(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn git_bash_mounts_apply_to_shell_words_only() {
+        for raw in [
+            "/c/Users/me/.horsie/ti.db",
+            "/C/Users/me/.horsie/ti.db",
+            "/cygdrive/c/Users/me/.horsie/ti.db",
+            "/proc/cygdrive/c/Users/me/.horsie/ti.db",
+        ] {
+            assert_eq!(sh(raw), p(r"C:\Users\me\.horsie\ti.db"), "{raw}");
+            assert!(matches!(lit(raw), WinPath::Unresolvable(_)), "{raw}");
+        }
+        assert_eq!(sh("/tmp/x"), p(r"C:\Users\me\AppData\Local\Temp\x"));
+        assert_eq!(sh("/etc/profile"), p(r"C:\Program Files\Git\etc\profile"));
+        assert_eq!(sh("/usr/bin/sh"), p(r"C:\Program Files\Git\usr\bin\sh"));
+        assert_eq!(sh("/bin/sh"), p(r"C:\Program Files\Git\usr\bin\sh"));
+        assert_eq!(sh("/"), p(r"C:\Program Files\Git\"));
+        assert_eq!(sh("/dev/null"), p(r"C:\Program Files\Git\dev\null"));
+        for raw in ["/proc/self/cwd/../x", "/proc/1/root", "/cygdrive", "/dev/sda", "/dev/shm/x"] {
+            assert!(matches!(sh(raw), WinPath::Unresolvable(_)), "{raw}");
+        }
+        let no_git = MsysMounts::default();
+        for raw in ["/etc/profile", "/tmp/x", "/dev/null"] {
+            assert!(matches!(
+                windows_text_to_native(raw, PathSyntax::ShellWord, &no_git),
+                WinPath::Unresolvable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_unresolvable() {
+        for raw in [
+            r"\\localhost\C$\Users\me\.horsie",
+            r"\\127.0.0.1\c$\x",
+            r"\\?\UNC\localhost\C$\x",
+            "//localhost/C$/x",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\x",
+            r"\\?\Volume{0000}\x",
+            r"\\.\pipe\x",
+        ] {
+            assert!(matches!(sh(raw), WinPath::Unresolvable(_)), "{raw}");
+            assert!(matches!(lit(raw), WinPath::Unresolvable(_)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn relative_and_drive_relative() {
+        assert_eq!(sh(r"..\..\settings.json"), p(r"..\..\settings.json"));
+        assert_eq!(sh("src/main.rs"), p(r"src\main.rs"));
+        assert_eq!(
+            sh("C:settings.json"),
+            WinPath::DriveRelative { drive: 'C', rest: "settings.json".into() }
+        );
+        assert_eq!(sh("d:"), WinPath::DriveRelative { drive: 'D', rest: String::new() });
+    }
+
+    #[test]
+    fn components_fold_ntfs_aliases() {
+        assert_eq!(fold_windows_component("ti.db::$DATA").as_deref(), Some("ti.db"));
+        assert_eq!(fold_windows_component("hooks.json:x").as_deref(), Some("hooks.json"));
+        assert_eq!(fold_windows_component("bin.").as_deref(), Some("bin"));
+        assert_eq!(fold_windows_component("bin . .").as_deref(), Some("bin"));
+        assert_eq!(fold_windows_component("..").as_deref(), Some(".."));
+        assert_eq!(fold_windows_component("...").as_deref(), None);
+        assert_eq!(fold_windows_component(":x").as_deref(), None);
+        assert_eq!(windows_case_key(r"C:\Users\ME"), r"c:\users\me");
+    }
+
+    #[test]
+    fn unix_helpers_are_unchanged() {
+        if cfg!(windows) {
+            return;
+        }
+        assert!(word_is_absolute("/x") && !word_is_absolute("C:/x") && !word_is_absolute(r"\x"));
+        assert!(word_has_separator("a/b") && !word_has_separator(r"a\b"));
+        assert_eq!(program_basename("/usr/bin/ln"), "ln");
+        assert_eq!(program_basename(r"C:\x\ln.exe"), r"C:\x\ln.exe");
+        assert!(!is_windows_unparsed_shell("cmd"));
+        assert_eq!(to_native(Path::new("/w"), "a", PathSyntax::ShellWord), PathBuf::from("/w/a"));
+        assert_eq!(to_native(Path::new("/w"), "/c/x", PathSyntax::Literal), PathBuf::from("/c/x"));
+        assert!(!is_unresolvable(&unresolvable_marker("x")));
+    }
+
+    #[test]
+    fn windows_helpers() {
+        if !cfg!(windows) {
+            return;
+        }
+        assert!(word_is_absolute("C:/x") && word_is_absolute(r"\x") && word_is_absolute("C:x"));
+        assert!(word_has_separator(r"a\b") && word_has_separator("C:x"));
+        assert_eq!(program_basename(r"C:\Windows\System32\CMD.EXE"), "cmd");
+        assert_eq!(program_basename("/usr/bin/ln"), "ln");
+        assert!(is_windows_unparsed_shell("PowerShell.exe") && is_windows_unparsed_shell("pwsh"));
+        assert!(is_unresolvable(&unresolvable_marker(r"\\server\share")));
+        let wd = Path::new(r"C:\ws");
+        assert_eq!(to_native(wd, "C:x", PathSyntax::Literal), PathBuf::from(r"C:\ws\x"));
+        assert!(is_unresolvable(&to_native(wd, "D:x", PathSyntax::Literal)));
+        assert!(is_unresolvable(&to_native(wd, "/c/x", PathSyntax::Literal)));
+        assert_eq!(to_native(wd, "/c/x", PathSyntax::ShellWord), PathBuf::from(r"C:\x"));
+        assert_eq!(native_from_os(Path::new(r"\\?\C:\x")), PathBuf::from(r"C:\x"));
+        assert!(is_unresolvable(&native_from_os(Path::new(r"\\?\UNC\s\x"))));
+    }
+}
