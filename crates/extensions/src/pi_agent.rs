@@ -45,9 +45,27 @@ pub struct PiAgentRuntime {
     approval_broker: Arc<ApprovalBroker>,
     config_resolver: ExternalAgentConfigResolver,
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
+    steer_notifiers: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     events: broadcast::Sender<AgentEvent>,
     active_cancels: ActiveTurns,
     mcp_ready_timeout_ms: AtomicU64,
+}
+
+struct SteerNotifyGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    session_id: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for SteerNotifyGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock()
+            && let Some(existing) = guard.get(&self.session_id)
+            && Arc::ptr_eq(existing, &self.notify)
+        {
+            guard.remove(&self.session_id);
+        }
+    }
 }
 
 impl PiAgentRuntime {
@@ -65,6 +83,7 @@ impl PiAgentRuntime {
             agent,
             config_resolver,
             pending_messages_drainer: RwLock::new(None),
+            steer_notifiers: Mutex::new(HashMap::new()),
             events,
             active_cancels: ActiveTurns::new(),
             mcp_ready_timeout_ms: AtomicU64::new(PI_MCP_READY_TIMEOUT.as_millis() as u64),
@@ -95,6 +114,57 @@ impl PiAgentRuntime {
             Some(f) => f(session_id),
             None => Vec::new(),
         }
+    }
+
+    /// Wakes an active `pi` turn so it immediately drains pending messages and writes an RPC
+    /// `steer` command to Pi's stdin while streaming or executing a tool (before
+    /// `tool_execution_end`).
+    pub fn notify_steer(&self, session_id: &str) {
+        if let Ok(guard) = self.steer_notifiers.lock()
+            && let Some(notify) = guard.get(session_id)
+        {
+            notify.notify_one();
+        }
+    }
+
+    fn is_waiting_for_input(&self, session_id: &str) -> bool {
+        self.question_broker
+            .pending_for_session(session_id)
+            .is_some()
+            || self
+                .approval_broker
+                .pending_for_session(session_id)
+                .is_some()
+    }
+
+    async fn drain_and_steer(
+        &self,
+        session_id: &str,
+        history: &mut Vec<Message>,
+        stdin: &mut ChildStdin,
+        command_seq: &mut u64,
+    ) -> bool {
+        if self.is_waiting_for_input(session_id) {
+            return false;
+        }
+        let steered = self.drain_pending_messages(session_id);
+        if steered.is_empty() {
+            return false;
+        }
+        for m in &steered {
+            self.append_and_persist_message(session_id, history, m.clone())
+                .await;
+        }
+        *command_seq += 1;
+        let steer_cmd = encode_rpc_steer_command(&format!("ti-steer-{}", *command_seq), &steered);
+        if let Err(err) = write_jsonl_line(stdin, &steer_cmd).await {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %err,
+                "failed to write rpc steer command to pi stdin"
+            );
+        }
+        true
     }
 
     async fn emit(&self, event: AgentEvent) {
@@ -541,6 +611,17 @@ impl AgentRuntime for PiAgentRuntime {
             ended: false,
         };
 
+        let steer_notify = Arc::new(tokio::sync::Notify::new());
+        self.steer_notifiers
+            .lock()
+            .expect("steer_notifiers poisoned")
+            .insert(session_id.clone(), steer_notify.clone());
+        let _steer_guard = SteerNotifyGuard {
+            map: &self.steer_notifiers,
+            session_id: session_id.clone(),
+            notify: steer_notify.clone(),
+        };
+
         self.emit(AgentEvent::TurnStart {
             session_id: session_id.clone(),
         })
@@ -747,8 +828,23 @@ impl AgentRuntime for PiAgentRuntime {
         // Send initial user turn via RPC `prompt` command (unless cancelled while waiting: the
         // loop below then interrupts the turn without starting a model request; or Pi already
         // exited: the loop is skipped and the exit is reported below).
+        // Drain any pending messages that arrived during startup / `wait_for_tools_listed` so they
+        // are included immediately instead of waiting for a later tool boundary.
+        let mut initial_messages = user_messages;
+        if !turn_cancel.is_cancelled()
+            && early_exit.is_none()
+            && !self.is_waiting_for_input(&session_id)
+        {
+            let startup_pending = self.drain_pending_messages(&session_id);
+            for m in &startup_pending {
+                self.append_and_persist_message(&session_id, history, m.clone())
+                    .await;
+            }
+            initial_messages.extend(startup_pending);
+        }
         let mut command_seq: u64 = 1;
-        let prompt_cmd = encode_rpc_prompt_command(&format!("ti-prompt-{command_seq}"), &user_messages);
+        let prompt_cmd =
+            encode_rpc_prompt_command(&format!("ti-prompt-{command_seq}"), &initial_messages);
         let prompt_written = if turn_cancel.is_cancelled() || early_exit.is_some() {
             Ok(())
         } else {
@@ -792,11 +888,18 @@ impl AgentRuntime for PiAgentRuntime {
         let mut interrupted = false;
 
         while early_exit.is_none() {
-            line_buf.clear();
+            // Do NOT clear `line_buf` before `select!`: `AsyncBufReadExt::read_until` is only
+            // cancel-safe if partial bytes remain in `line_buf` when another branch wins.
             let bytes_read = tokio::select! {
+                biased;
                 _ = turn_cancel.cancelled() => {
                     interrupted = true;
                     break;
+                }
+                _ = steer_notify.notified(), if !self.is_waiting_for_input(&session_id) => {
+                    self.drain_and_steer(&session_id, history, &mut stdin, &mut command_seq)
+                        .await;
+                    continue;
                 }
                 res = stdout_reader.read_until(b'\n', &mut line_buf) => {
                     match res {
@@ -809,11 +912,12 @@ impl AgentRuntime for PiAgentRuntime {
                 }
             };
 
-            if bytes_read == 0 {
+            if bytes_read == 0 && line_buf.is_empty() {
                 break;
             }
 
-            let raw_line = String::from_utf8_lossy(&line_buf);
+            let raw_line = String::from_utf8_lossy(&line_buf).into_owned();
+            line_buf.clear();
             let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim();
             if trimmed.is_empty() {
                 continue;
@@ -894,6 +998,16 @@ impl AgentRuntime for PiAgentRuntime {
                             got_settled = true;
                             break;
                         }
+                    } else if command == "steer" && !success {
+                        let err_msg = event
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Pi RPC steer command failed.");
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err_msg,
+                            "pi rpc steer command returned error"
+                        );
                     }
                 }
                 "message_start" => {
@@ -1165,20 +1279,10 @@ impl AgentRuntime for PiAgentRuntime {
                         .await;
                     }
 
-                    // Mid-loop steering: forward any queued pending messages between tool steps.
-                    let steered = self.drain_pending_messages(&session_id);
-                    if !steered.is_empty() {
-                        for m in &steered {
-                            self.append_and_persist_message(&session_id, history, m.clone())
-                                .await;
-                        }
-                        command_seq += 1;
-                        let steer_cmd = encode_rpc_steer_command(
-                            &format!("ti-steer-{command_seq}"),
-                            &steered,
-                        );
-                        let _ = write_jsonl_line(&mut stdin, &steer_cmd).await;
-                    }
+                    // Fallback steering drain in case a pending message was queued without a
+                    // steer notification.
+                    self.drain_and_steer(&session_id, history, &mut stdin, &mut command_seq)
+                        .await;
                 }
                 "extension_ui_request" => {
                     match self
@@ -2372,7 +2476,251 @@ done
         .expect("dropped turn must still emit TurnEnd");
         assert_eq!(end, StopReason::Error);
         assert!(!runtime.active_cancels.contains(&session_id));
+        assert!(
+            runtime
+                .steer_notifiers
+                .lock()
+                .expect("steer_notifiers poisoned")
+                .is_empty(),
+            "dropped turn must remove its steer notifier via RAII guard"
+        );
         assert!(!outer_cancel.is_cancelled(), "only the turn's own child token is cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_mid_turn_steer_arrives_before_tool_execution_end() {
+        let dir = make_temp_dir("ti-pi-instant-steer");
+        let steer_log = dir.join("steer.jsonl");
+
+        // Mock Pi script:
+        // 1. On `prompt`, starts a tool call (`tool_execution_start`) and then BLOCKS reading
+        //    stdin until it receives a `{"type":"steer",...}` command.
+        // 2. Only AFTER receiving `steer` does it emit `tool_execution_end`, final assistant
+        //    message, `agent_end`, and `agent_settled`.
+        // If `PiAgentRuntime` waited for `tool_execution_end` before draining and writing `steer`,
+        // this test would deadlock and time out.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"id":"ti-get-state","type":"response","command":"get_state","success":true,"data":{{"sessionFile":"/tmp/pi-steer.jsonl","sessionId":"pi-steer-1"}}}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+      printf '%s\n' '{{"type":"agent_start"}}'
+      printf '%s\n' '{{"type":"turn_start"}}'
+      printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
+      printf '%s\n' '{{"type":"tool_execution_start","toolCallId":"call_slow","toolName":"bash","args":{{"command":"sleep 5"}}}}'
+      printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"call_slow","name":"bash","arguments":{{"command":"sleep 5"}}}}],"stopReason":"toolUse"}}}}'
+      # Block until a mid-turn `steer` command arrives on stdin BEFORE emitting tool_execution_end.
+      while IFS= read -r steer_line; do
+        case "$steer_line" in
+          *'"type":"steer"'*)
+            printf '%s\n' "$steer_line" >> "{steer_log}"
+            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"steer","success":true,"data":{{"disposition":"queued"}}}}'
+            printf '%s\n' '{{"type":"tool_execution_end","toolCallId":"call_slow","toolName":"bash","result":{{"content":[{{"type":"text","text":"tool done"}}]}},"isError":false}}'
+            printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
+            printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Got your mid-turn steer!"}}],"stopReason":"stop"}}}}'
+            printf '%s\n' '{{"type":"agent_end","messages":[],"willRetry":false}}'
+            printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+            break
+            ;;
+        esac
+      done
+      ;;
+  esac
+done
+"#,
+            steer_log = steer_log.display()
+        );
+        let mock_bin = write_mock_script(&dir, "mock-pi-steer.sh", &script);
+        let (store, runtime, session_id) =
+            setup_runtime(&dir, mock_bin.to_string_lossy().to_string());
+
+        let store_for_drain = store.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |sid| {
+            store_for_drain.drain_pending_messages(sid).unwrap_or_default()
+        }));
+
+        let mut rx = runtime.event_sender().subscribe();
+        let store_c = store.clone();
+        let sid_c = session_id.clone();
+        let rt_c = runtime.clone();
+        let steer_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::ToolCallStarted { call, .. } = ev
+                    && call.id == "call_slow"
+                {
+                    let steer_msg = Message::new(
+                        Role::User,
+                        vec![
+                            ContentBlock::Text {
+                                text: "Change course right now".to_string(),
+                            },
+                            ContentBlock::Image(horsie_core::ImageAttachment {
+                                id: "img-1".to_string(),
+                                media_type: "image/png".to_string(),
+                                data_base64: "iVBORw0KGgo=".to_string(),
+                                filename: Some("ref.png".to_string()),
+                                source_path: None,
+                            }),
+                        ],
+                    );
+                    store_c
+                        .enqueue_pending_message(&sid_c, &steer_msg)
+                        .expect("enqueue pending steer");
+                    rt_c.notify_steer(&sid_c);
+                    break;
+                }
+            }
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: session_id.clone(),
+            provider_id: RUNTIME_PI.to_string(),
+            model_id: "default".to_string(),
+            working_dir: dir.clone(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: Default::default(),
+            allowed_tools: None,
+        };
+
+        let mut history = Vec::new();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Run slow tool")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("turn timed out waiting for instant mid-turn steer before tool_execution_end")
+        .expect("turn should succeed");
+        steer_task.await.expect("steer task joined");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // Verify exact Pi 1.12.0 RPC `steer` JSON schema (including image attachment).
+        let steer_raw = std::fs::read_to_string(&steer_log).expect("steer log written");
+        let steer_json: Value = serde_json::from_str(steer_raw.trim()).expect("valid json");
+        assert_eq!(steer_json["type"], "steer");
+        assert_eq!(steer_json["message"], "Change course right now");
+        assert_eq!(steer_json["images"][0]["type"], "image");
+        assert_eq!(steer_json["images"][0]["mimeType"], "image/png");
+        assert_eq!(steer_json["images"][0]["data"], "iVBORw0KGgo=");
+
+        // Verify the steered user message was persisted to history.
+        assert!(history.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text == "Change course right now")
+                })
+        }));
+
+        // Verify RAII guard removed the steer notifier on turn exit.
+        assert!(
+            runtime
+                .steer_notifiers
+                .lock()
+                .expect("steer_notifiers poisoned")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_startup_pending_message_drained_into_initial_prompt() {
+        let dir = make_temp_dir("ti-pi-startup-steer");
+        let prompt_log = dir.join("prompt.jsonl");
+
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"id":"ti-get-state","type":"response","command":"get_state","success":true,"data":{{"sessionFile":"/tmp/pi-startup.jsonl","sessionId":"pi-startup-1"}}}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' "$line" >> "{prompt_log}"
+      printf '%s\n' '{{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+      printf '%s\n' '{{"type":"agent_start"}}'
+      printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Handled both!"}}],"stopReason":"stop"}}}}'
+      printf '%s\n' '{{"type":"agent_end","messages":[],"willRetry":false}}'
+      printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+      ;;
+  esac
+done
+"#,
+            prompt_log = prompt_log.display()
+        );
+        let mock_bin = write_mock_script(&dir, "mock-pi-startup.sh", &script);
+        let (store, runtime, session_id) =
+            setup_runtime(&dir, mock_bin.to_string_lossy().to_string());
+
+        let store_for_drain = store.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |sid| {
+            store_for_drain.drain_pending_messages(sid).unwrap_or_default()
+        }));
+
+        // Enqueue a pending message before the turn sends its initial `prompt` command.
+        store
+            .enqueue_pending_message(&session_id, &Message::user_text("Arrived during startup"))
+            .expect("enqueue startup pending");
+
+        let cfg = AgentRunConfig {
+            session_id: session_id.clone(),
+            provider_id: RUNTIME_PI.to_string(),
+            model_id: "default".to_string(),
+            working_dir: dir.clone(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: Default::default(),
+            allowed_tools: None,
+        };
+
+        let mut history = Vec::new();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Initial message")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("turn timed out")
+        .expect("turn should succeed");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let prompt_raw = std::fs::read_to_string(&prompt_log).expect("prompt log written");
+        let prompt_json: Value = serde_json::from_str(prompt_raw.trim()).expect("valid json");
+        assert_eq!(prompt_json["type"], "prompt");
+        let msg = prompt_json["message"].as_str().unwrap_or("");
+        assert!(msg.contains("Initial message"), "got: {msg}");
+        assert!(msg.contains("Arrived during startup"), "got: {msg}");
+        assert!(
+            store.list_pending_messages(&session_id).unwrap().is_empty(),
+            "startup pending message should be drained"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
