@@ -1,5 +1,5 @@
 //! Session turns and user issue edits land in the Space Maintainer bot's inbox, whatever runtime
-//! ran the turn (#TiAgent/4).
+//! ran the turn (#HorsieDev/4).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

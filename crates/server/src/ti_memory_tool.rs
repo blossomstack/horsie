@@ -14,7 +14,7 @@ pub const TI_MEMORY_TOOL_NAME: &str = "horsie_memory";
 /// for a `ti_memory` call from `session_id`.
 ///
 /// Enforces the strict isolation matrix:
-/// - Space Maintainer / Ti bot: read/write on its own `bot:<bot_id>`, read-only on its space's
+/// - Space Maintainer / Horsie root bot: read/write on its own `bot:<bot_id>`, read-only on its space's
 ///   `space:<space_id>` (defaults to `"bot"` when `scope_arg` is omitted).
 /// - Legacy non-maintainer bot: read/write on its own `bot:<bot_id>`, no space memory access
 ///   (defaults to `"bot"`).
@@ -445,7 +445,7 @@ impl Extension for TiMemoryExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Memory Tool"
+        "Horsie Memory Tool"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -895,7 +895,7 @@ mod tests {
                 .is_err()
         );
 
-        // 3. Root Ti bot (BUILTIN_TI_SESSION_ID): sees both ti_memory and ti_* admin tools.
+        // 3. Horsie Root bot (BUILTIN_TI_SESSION_ID): sees both ti_memory and ti_* admin tools.
         let root_tools = bridge_tool_names(BUILTIN_TI_SESSION_ID).await;
         assert!(root_tools.contains(TI_MEMORY_TOOL_NAME));
         assert!(root_tools.contains("horsie_spaces"));

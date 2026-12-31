@@ -1692,7 +1692,7 @@ mod tests {
             source: "system".to_string(),
             event_type: "app_started".to_string(),
             severity: InboxSeverity::Info,
-            title: "Ti Agent started".to_string(),
+            title: "Horsie started".to_string(),
             body: "PID 1234, v0.1.0".to_string(),
             metadata_json: "{}".to_string(),
             created_at: Utc::now(),
@@ -1717,7 +1717,7 @@ mod tests {
         let parsed = parse_event_notification(&digest_single).expect("should parse single digest");
         assert_eq!(parsed.kind, EventNotificationKind::BotInboxDigest);
         assert_eq!(parsed.title, "📬 Bot Inbox Digest: 1 new notification");
-        assert!(parsed.body.contains("Ti Agent started"));
+        assert!(parsed.body.contains("Horsie started"));
         assert!(!parsed.body.contains("Use `bot_inbox`"));
         assert!(!parsed.body.starts_with('\n'));
 
@@ -1741,7 +1741,7 @@ mod tests {
         let non_events = [
             "",
             "   ",
-            "Hello Ti Agent, can you help?",
+            "Hello Horsie, can you help?",
             "[TODO] Fix the flaky test",
             "[Bug]: Crash on startup\nSteps to reproduce...",
             "[feature request] Add dark mode",
@@ -1997,7 +1997,7 @@ mod tests {
                 "m10",
                 "app_started",
                 InboxSeverity::Urgent,
-                "Ti Agent started (v0.1.0 (abc1234))",
+                "Ti Agent started (v0.1.0 (abc1234))", // legacy pre-rebrand title
                 "Ti Agent v0.1.0 (abc1234) started.",
             ),
             make_msg(

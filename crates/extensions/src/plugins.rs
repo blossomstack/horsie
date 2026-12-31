@@ -1313,7 +1313,7 @@ fn parse_json_block_decision(stdout: &str) -> Option<String> {
 }
 
 // ============================================================================
-// PluginHooksExtension (bridges `hooks/hooks.json` into Ti Agent ExtensionHost)
+// PluginHooksExtension (bridges `hooks/hooks.json` into Horsie ExtensionHost)
 // ============================================================================
 
 struct PluginHooksHook {
@@ -1551,7 +1551,7 @@ impl Hook for PluginHooksHook {
 }
 
 /// Extension that bridges Claude Code-compatible `hooks/hooks.json` command hooks
-/// into Ti Agent's `ExtensionHost` lifecycle pipeline.
+/// into Horsie's `ExtensionHost` lifecycle pipeline.
 ///
 /// Register AFTER security gate extensions (such as `SpaceBotExtension`) so that
 /// plugin hooks can only further restrict tool calls and never weaken built-in gates.

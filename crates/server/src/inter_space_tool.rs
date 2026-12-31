@@ -1,4 +1,4 @@
-//! `space_message` MCP tool: peer message passing between Space Maintainers and the Ti bot
+//! `space_message` MCP tool: peer message passing between Space Maintainers and the Horsie root bot
 //! with strict access control, space isolation, and rolling-window loop protection.
 
 use crate::ti_tools::{TiAdminContext, TiStateChange};
@@ -21,7 +21,7 @@ pub const SPACE_MESSAGE_EVENT_TYPE: &str = "space_message";
 pub const SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE: &str = "space_message_loop_blocked";
 
 pub const SPACE_MESSAGE_ACCESS_DENIED: &str =
-    "Tool `space_message` is only available to Space Maintainer bots and the built-in Ti bot.";
+    "Tool `space_message` is only available to Space Maintainer bots and the built-in Horsie root bot.";
 
 /// Resolved sender identity for a `space_message` tool call.
 #[derive(Debug, Clone)]
@@ -35,7 +35,7 @@ pub struct SpaceMessageCaller {
 
 /// Authorizes `session_id` for `space_message`.
 ///
-/// Allowed ONLY for Space Maintainers (including the built-in Ti bot, which maintains the
+/// Allowed ONLY for Space Maintainers (including the built-in Horsie root bot, which maintains the
 /// root space). Coding sessions, legacy non-maintainer bots, and orphan sessions are rejected.
 pub fn resolve_space_message_caller(
     store: &SessionStore,
@@ -311,7 +311,7 @@ impl SpaceMessageTool {
                 return err(format!(
                     "Loop guard blocked delivery: thread '{thread_id}' already has {existing_hops} hops \
                      within the last {} minutes (limit: {max_hops}). \
-                     The Ti bot has been alerted with a warning notification.",
+                     The Horsie root bot has been alerted with a warning notification.",
                     INTER_SPACE_HOP_WINDOW_SECS / 60
                 ));
             }
@@ -332,7 +332,7 @@ impl SpaceMessageTool {
                 return err(format!(
                     "Loop guard blocked delivery: space pair '{}' ↔ '{}' already has {existing_hops} messages \
                      within the last {} minutes (limit: {max_hops}). \
-                     The Ti bot has been alerted with a warning notification.",
+                     The Horsie root bot has been alerted with a warning notification.",
                     caller.space_name,
                     target.name,
                     INTER_SPACE_HOP_WINDOW_SECS / 60

@@ -561,7 +561,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
         "unexpected error for space bot: {err}"
     );
 
-    // 3. Built-in root Ti Agent bot session cannot be forked
+    // 3. Built-in Horsie root bot session cannot be forked
     let ti_bot = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
         .unwrap();
@@ -574,7 +574,7 @@ fn test_fork_session_from_message_rejects_bot_sessions() {
         .unwrap_err();
     assert!(
         err.to_string().contains("Bot sessions cannot be forked"),
-        "unexpected error for ti bot: {err}"
+        "unexpected error for Horsie root bot: {err}"
     );
 
     // Verify no extra sessions were created in the space or globally
@@ -1121,7 +1121,7 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
     assert!(store.delete_space(ROOT_SPACE_ID).is_err());
     assert!(store.delete_space(&user_spaces[0].id).is_err());
 
-    // Its maintainer is the built-in Ti bot (idempotent), and it gets no other bot.
+    // Its maintainer is the built-in Horsie root bot (idempotent), and it gets no other bot.
     assert!(store.get_space_bot(ROOT_SPACE_ID).unwrap().is_none());
     let bot1 = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
@@ -2537,7 +2537,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
         "BOT_B_BODY_SECRET",
     );
 
-    // 6. Root Ti Agent Bot plugins: only visible to root Ti Agent bot
+    // 6. Horsie Root Bot plugins: only visible to Horsie root bot
     let root_bot_profile = SessionStore::bot_profile_id(&root_bot.id);
     write_db_skill(
         &root_bot_profile,
@@ -2617,7 +2617,7 @@ async fn test_agent_skills_injection_precedence_and_strict_isolation() {
     assert!(!bot_a_prompt.contains("bot-b-secret"));
     assert!(!bot_a_prompt.contains("root-orchestrator"));
 
-    // --- Verify Root Ti Agent Bot (strictly isolated to root_bot's plugins) ---
+    // --- Verify Horsie Root Bot (strictly isolated to root_bot's plugins) ---
     let root_prompt = run_hook(root_bot.session_id.clone()).await;
     assert!(root_prompt.contains("<available_skills>"));
     assert!(
@@ -3378,7 +3378,7 @@ async fn custom_plugins_prompt_is_injected_and_strictly_isolated_for_spaces_and_
     assert!(!space_bot_prompt.contains(&alpha_space_custom.display().to_string()));
     assert!(!space_bot_prompt.contains(&root_bot_custom.display().to_string()));
 
-    // 3. Root Ti Agent bot prompt uses `ti_plugins` scoped to Root Bot (no disk path)
+    // 3. Horsie Root bot prompt uses `ti_plugins` scoped to Root Bot (no disk path)
     let root_bot_prompt = &prompts[2];
     assert!(root_bot_prompt.contains(&format!(
         "<custom_plugins scope=\"bot\" id=\"{}\"",

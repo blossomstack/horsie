@@ -1,4 +1,4 @@
-//! Integration tests for Ti bot server status & lifecycle control (`#TiAgent/9`).
+//! Integration tests for Horsie root bot server status & lifecycle control (`#HorsieDev/9`).
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -305,7 +305,7 @@ async fn role_gating_restricts_server_tools_strictly_to_ti_bot() {
         provider_options: Default::default(),
     };
 
-    // 1. Ti bot sees both tools and passes before_tool_call.
+    // 1. Horsie root bot sees both tools and passes before_tool_call.
     let mut ti_req = make_req();
     run_before_model_request(&state, BUILTIN_TI_SESSION_ID, &mut ti_req).await;
     assert!(
@@ -313,14 +313,14 @@ async fn role_gating_restricts_server_tools_strictly_to_ti_bot() {
             .tools
             .iter()
             .any(|t| t.name == TI_SERVER_STATUS_TOOL_NAME),
-        "Ti bot must see ti_server_status"
+        "Horsie root bot must see ti_server_status"
     );
     assert!(
         ti_req
             .tools
             .iter()
             .any(|t| t.name == TI_SERVER_CONTROL_TOOL_NAME),
-        "Ti bot must see ti_server_control"
+        "Horsie root bot must see ti_server_control"
     );
 
     let mut ti_call = ToolCall {
@@ -335,7 +335,7 @@ async fn role_gating_restricts_server_tools_strictly_to_ti_bot() {
     ));
     let ti_res =
         execute_tool_raw(&state, BUILTIN_TI_SESSION_ID, TI_SERVER_STATUS_TOOL_NAME, json!({})).await;
-    assert!(!ti_res.is_error, "Ti bot must be able to execute ti_server_status");
+    assert!(!ti_res.is_error, "Horsie root bot must be able to execute ti_server_status");
 
     // 2. Non-root space maintainer and regular session must NOT see or call either tool.
     for (label, sid) in [
@@ -409,7 +409,7 @@ async fn ti_server_status_reports_metadata_runtimes_and_running_sessions() {
     state
         .store
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Medium)
-        .expect("ensure root Ti bot");
+        .expect("ensure Horsie root bot");
 
     let space = state
         .store
@@ -424,7 +424,7 @@ async fn ti_server_status_reports_metadata_runtimes_and_running_sessions() {
         )
         .expect("create session");
 
-    // Mark both the coding session and Ti bot as running.
+    // Mark both the coding session and Horsie root bot as running.
     {
         let mut runs = state.active_runs.lock().unwrap();
         runs.insert(sess.id.clone(), CancellationToken::new());
@@ -455,7 +455,7 @@ async fn ti_server_status_reports_metadata_runtimes_and_running_sessions() {
         .expect("by_space array");
     assert!(
         by_space.iter().any(|s| s["space_id"] == ROOT_SPACE_ID),
-        "should group Ti bot under root space"
+        "should group Horsie root bot under root space"
     );
     assert!(
         by_space.iter().any(|s| s["space_id"] == space.id
@@ -522,7 +522,7 @@ async fn ti_server_control_restart_waits_for_active_turn_and_rejects_new_turns_w
         .await
         .expect("busy turn started");
 
-    // Simulate Ti bot itself being mid-turn (must NOT block its own restart).
+    // Simulate Horsie root bot itself being mid-turn (must NOT block its own restart).
     state
         .active_runs
         .lock()

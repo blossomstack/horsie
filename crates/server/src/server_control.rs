@@ -1,9 +1,9 @@
-//! Ti bot server status and lifecycle control tools (`#TiAgent/9`).
+//! Horsie root bot server status and lifecycle control tools (`#HorsieDev/9`).
 //!
-//! - `ti_server_status` (Ti bot only, `ToolRisk::ReadOnly`): reports version, git commit, PID,
+//! - `ti_server_status` (Horsie root bot only, `ToolRisk::ReadOnly`): reports version, git commit, PID,
 //!   uptime, server mode (desktop local vs headless server), active runtimes & configured
 //!   providers/models, draining/restarting state, and currently running sessions grouped by space.
-//! - `ti_server_control` (Ti bot only, `ToolRisk::HighRisk`, always-ask confirmation via
+//! - `ti_server_control` (Horsie root bot only, `ToolRisk::HighRisk`, always-ask confirmation via
 //!   [`Tool::confirmation_required`]): safe restart (drain active turns up to timeout, or `force`)
 //!   and detached deploy hook (`TI_DEPLOY_SCRIPT` or standard ops `ti-desktop-deploy.sh`).
 
@@ -321,7 +321,7 @@ pub fn build_git_commit() -> Option<&'static str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Collects running sessions from `state`, optionally excluding one session ID (e.g. the Ti bot's
+/// Collects running sessions from `state`, optionally excluding one session ID (e.g. the Horsie root bot's
 /// own current turn when draining for a restart).
 pub fn collect_busy_sessions(
     state: &ServerState,
@@ -737,7 +737,7 @@ impl Tool for TiServerStatusTool {
             description: "Inspect the running Horsie server/app status: version, git commit, \
                 PID, uptime, server mode (desktop_local vs headless_server), draining/restarting \
                 state, configured providers/models, external runtime availability, and currently \
-                running sessions grouped by space. Read-only; Ti bot only."
+                running sessions grouped by space. Read-only; Horsie root bot only."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -828,7 +828,7 @@ impl Tool for TiServerControlTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_SERVER_CONTROL_TOOL_NAME.to_string(),
-            description: "Control the Horsie server/app lifecycle (Ti bot only; ALWAYS requires \
+            description: "Control the Horsie server/app lifecycle (Horsie root bot only; ALWAYS requires \
                 user confirmation). Supports `restart` (drains active turns in other sessions up \
                 to `drain_timeout_secs` unless `force: true`, then restarts cleanly) and `deploy` \
                 (triggers the configured deploy script for a git `ref` in detached mode)."
@@ -942,7 +942,7 @@ impl Extension for ServerControlExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Bot Server Status & Lifecycle Control"
+        "Horsie Root Bot Server Status & Lifecycle Control"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -983,10 +983,10 @@ mod tests {
 
     #[test]
     fn macos_app_bundle_detection() {
-        let bundled = Path::new("/Applications/Ti Agent.app/Contents/MacOS/ti-app");
+        let bundled = Path::new("/Applications/Horsie.app/Contents/MacOS/ti-app");
         assert_eq!(
             DefaultServerControlExecutor::macos_app_bundle_for_exe(bundled),
-            Some(PathBuf::from("/Applications/Ti Agent.app"))
+            Some(PathBuf::from("/Applications/Horsie.app"))
         );
 
         let standalone = Path::new("/usr/local/bin/ti-server");
@@ -995,7 +995,7 @@ mod tests {
             None
         );
 
-        let wrong_ext = Path::new("/tmp/TiAgent/Contents/MacOS/ti-app");
+        let wrong_ext = Path::new("/tmp/HorsieDev/Contents/MacOS/ti-app");
         assert_eq!(
             DefaultServerControlExecutor::macos_app_bundle_for_exe(wrong_ext),
             None

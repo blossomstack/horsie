@@ -193,7 +193,7 @@ pub fn claim_due_digest_wakeups(store: &SessionStore, now: DateTime<Utc>) -> Vec
 }
 
 /// Messages queued by a space event: the space maintainer's copy (unless missing or paused) and
-/// any copy forwarded into the Ti bot's inbox.
+/// any copy forwarded into the Horsie root bot's inbox.
 #[derive(Debug, Clone, Default)]
 pub struct EnqueuedSpaceEvent {
     pub maintainer: Option<InboxMessage>,
@@ -202,18 +202,18 @@ pub struct EnqueuedSpaceEvent {
 
 impl EnqueuedSpaceEvent {
     /// One message to pass to `ServerState::deliver_bot_inbox_event`: the maintainer's copy when
-    /// present (delivery also notifies the Ti bot for non-root spaces), otherwise the forwarded
-    /// Ti bot copy so live SSE updates still fire when the source maintainer is paused.
+    /// present (delivery also notifies the Horsie root bot for non-root spaces), otherwise the forwarded
+    /// Horsie root bot copy so live SSE updates still fire when the source maintainer is paused.
     pub fn delivery_target(self) -> Option<InboxMessage> {
         self.maintainer.or(self.forwarded)
     }
 }
 
 /// Enqueues a space coding session lifecycle event into that space's Space Maintainer bot inbox,
-/// and copies it to the Ti bot when it's severe enough ([`crate::oversight::forward_space_event`]).
+/// and copies it to the Horsie root bot when it's severe enough ([`crate::oversight::forward_space_event`]).
 ///
 /// Skips bot sessions and subagent sessions (`parent_session_id.is_some()`). Root-space sessions
-/// go to the root space's maintainer, the built-in Ti bot. Returns the maintainer's message.
+/// go to the root space's maintainer, the built-in Horsie root bot. Returns the maintainer's message.
 pub fn enqueue_space_session_event(
     store: &SessionStore,
     session: &SessionMeta,
@@ -235,7 +235,7 @@ pub fn enqueue_space_session_event(
     .maintainer
 }
 
-/// Like [`enqueue_space_session_event`], but also returns any copy forwarded into the Ti bot's
+/// Like [`enqueue_space_session_event`], but also returns any copy forwarded into the Horsie root bot's
 /// inbox (even when the source space maintainer is missing or paused).
 pub fn enqueue_space_session_event_with_forwarded(
     store: &SessionStore,
@@ -393,7 +393,7 @@ pub fn enqueue_session_turn_outcome(
     enqueue_session_turn_outcome_with_forwarded(store, session, outcome).maintainer
 }
 
-/// Like [`enqueue_session_turn_outcome`], but also returns any copy forwarded into the Ti bot's
+/// Like [`enqueue_session_turn_outcome`], but also returns any copy forwarded into the Horsie root bot's
 /// inbox (even when the source space maintainer is missing or paused).
 pub fn enqueue_session_turn_outcome_with_forwarded(
     store: &SessionStore,
@@ -662,7 +662,7 @@ pub fn enqueue_bot_schedule_fired(
 }
 
 /// Enqueues a user-initiated issue lifecycle event into that space's Space Maintainer bot inbox,
-/// and copies it to the Ti bot when it's severe enough ([`crate::oversight::forward_space_event`]).
+/// and copies it to the Horsie root bot when it's severe enough ([`crate::oversight::forward_space_event`]).
 ///
 /// Returns `None` if the space has no maintainer bot or the bot is paused.
 pub fn enqueue_space_issue_event(
@@ -686,7 +686,7 @@ pub fn enqueue_space_issue_event(
     .maintainer
 }
 
-/// Like [`enqueue_space_issue_event`], but also returns any copy forwarded into the Ti bot's
+/// Like [`enqueue_space_issue_event`], but also returns any copy forwarded into the Horsie root bot's
 /// inbox (even when the source space maintainer is missing or paused).
 pub fn enqueue_space_issue_event_with_forwarded(
     store: &SessionStore,
@@ -976,7 +976,7 @@ pub fn enqueue_issue_deleted(store: &SessionStore, issue: &IssueMeta) -> Option<
     )
 }
 
-/// Metadata included in the `app_started` bot inbox event emitted once on Ti Agent startup.
+/// Metadata included in the `app_started` bot inbox event emitted once on Horsie startup.
 #[derive(Debug, Clone)]
 pub struct AppStartedMetadata {
     pub started_at: DateTime<Utc>,
@@ -1002,9 +1002,9 @@ impl AppStartedMetadata {
 }
 
 /// Enqueues an `app_started` inbox event to every Space Maintainer Bot's inbox so bots can
-/// immediately resume pending work on Ti Agent startup.
+/// immediately resume pending work on Horsie startup.
 ///
-/// Targets every space's maintainer bot (`store.list_spaces()`), the root space's built-in Ti bot
+/// Targets every space's maintainer bot (`store.list_spaces()`), the root space's built-in Horsie root bot
 /// included.
 ///
 /// Uses `InboxSeverity::Urgent` so bots wake immediately under default `BotInboxSettings`
@@ -1459,7 +1459,7 @@ impl Tool for BotInboxTool {
                         return Ok(ToolResult::error(
                             &call.id,
                             &call.name,
-                            "`forward_min_severity` is a setting of the Ti bot only.",
+                            "`forward_min_severity` is a setting of the Horsie root bot only.",
                         ));
                     }
                     Some(v) => match v.as_str().map(str::trim) {
@@ -1644,7 +1644,7 @@ mod tests {
         }
         assert!(blocked);
 
-        // Space Maintainer bot & built-in Ti Agent bot both retain `bot_inbox`
+        // Space Maintainer bot & built-in Horsie root bot both retain `bot_inbox`
         for bot_sess in [
             &space_bot.session_id,
             &BUILTIN_TI_SESSION_ID.to_string(),
@@ -1747,7 +1747,7 @@ mod tests {
                 "system",
                 "message",
                 InboxSeverity::Info,
-                "Ti Agent Note",
+                "Horsie Note",
                 "Body",
                 "{}",
             )
@@ -1763,7 +1763,7 @@ mod tests {
         let list_val: Value = serde_json::from_str(&res.text_summary()).unwrap();
         assert_eq!(list_val["count"], 2);
 
-        // Cross-bot ack must fail (space_bot cannot ack Ti Agent's message)
+        // Cross-bot ack must fail (space_bot cannot ack Horsie's message)
         let cross = tool
             .execute(
                 &make_call(json!({ "action": "ack", "message_id": ti_msg.id })),
@@ -1817,7 +1817,7 @@ mod tests {
         let ack_val: Value = serde_json::from_str(&ack_all.text_summary()).unwrap();
         assert_eq!(ack_val["acked_count"], 1);
 
-        // Ti Agent bot still has its unread message untouched
+        // Horsie root bot still has its unread message untouched
         let ti_list = tool
             .execute(&make_call(json!({ "action": "list" })), &ti_ctx)
             .await
@@ -2199,7 +2199,7 @@ mod tests {
         assert!(enqueued_bot_ids.contains(&default_bot.id.as_str()));
         assert!(enqueued_bot_ids.contains(&bot_a.id.as_str()));
         assert!(enqueued_bot_ids.contains(&bot_b.id.as_str()));
-        // The root space's maintainer, the built-in Ti bot, gets it too.
+        // The root space's maintainer, the built-in Horsie root bot, gets it too.
         assert!(enqueued_bot_ids.contains(&ti_bot.id.as_str()));
         let ti_msgs = store.list_bot_inbox_messages(&ti_bot.id, true, 10).unwrap();
         assert_eq!(ti_msgs.len(), 1);

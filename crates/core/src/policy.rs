@@ -21,7 +21,7 @@ pub struct SpacePolicyContext {
     pub own_space_memory_dir: Option<PathBuf>,
     /// The calling bot's own directory (`<data_dir>/bots/<bot_id>`), if this session is a bot.
     pub own_bot_dir: Option<PathBuf>,
-    /// The Ti Agent data directory for this store (falls back to `crate::paths::data_dir()` if `None`).
+    /// The Horsie data directory for this store (falls back to `crate::paths::data_dir()` if `None`).
     pub data_dir: Option<PathBuf>,
 }
 
@@ -3042,7 +3042,7 @@ pub fn is_within_own_custom_plugins_safe_subdir(
 }
 
 /// Returns `true` if `resolved_path` targets any file under a `hooks/` directory or named
-/// `hooks.json` inside the caller's own `plugins/` directory or any Ti Agent space/bot `plugins/` directory.
+/// `hooks.json` inside the caller's own `plugins/` directory or any Horsie space/bot `plugins/` directory.
 pub fn is_plugin_hooks_target(
     resolved_path: &Path,
     own_custom_plugins_dir: Option<&Path>,
@@ -3084,7 +3084,7 @@ pub fn is_plugin_hooks_target(
     false
 }
 
-/// Returns `true` if `resolved_path` is anywhere inside a Ti Agent `spaces/<id>/plugins/...`,
+/// Returns `true` if `resolved_path` is anywhere inside a Horsie `spaces/<id>/plugins/...`,
 /// `bots/<id>/plugins/...`, or the caller's own `plugins/` directory.
 pub fn is_within_any_ti_plugins(
     resolved_path: &Path,

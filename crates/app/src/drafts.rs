@@ -52,7 +52,7 @@ impl Default for PersistedDraftsFile {
 /// Device-local, atomic JSON store for composer drafts keyed by `session_id` (or
 /// [`COMMS_DRAFT_KEY`] for the Comms Group Chat composer).
 ///
-/// Covers space maintainer chats, coding sessions (including the floating Ti bot chat),
+/// Covers space maintainer chats, coding sessions (including the floating Horsie root bot chat),
 /// and the Comms Group Chat composer.
 #[derive(Debug)]
 pub struct DraftStore {

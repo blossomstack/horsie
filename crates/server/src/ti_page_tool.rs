@@ -393,7 +393,7 @@ fn page_sections_schema() -> Value {
 
 /// Resolves the authorized `space_id` for a `ti_page` call from `session_id`.
 ///
-/// Space Maintainers, the built-in Ti bot (root space maintainer), and coding sessions in any
+/// Space Maintainers, the built-in Horsie root bot (root space maintainer), and coding sessions in any
 /// space are allowed and strictly scoped to their own `space_id`. Legacy non-maintainer bots and
 /// orphan sessions outside any space are blocked.
 pub(crate) fn resolve_ti_page_space(
@@ -404,7 +404,7 @@ pub(crate) fn resolve_ti_page_space(
         return Ok(caller.space_id().to_string());
     }
     Err(
-        "Tool `ti_page` is only available to Space Maintainers, the built-in Ti bot, and coding sessions belonging to a space."
+        "Tool `ti_page` is only available to Space Maintainers, the built-in Horsie root bot, and coding sessions belonging to a space."
             .to_string(),
     )
 }
@@ -838,7 +838,7 @@ impl Extension for TiPageExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Page Tool"
+        "Horsie Page Tool"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -976,7 +976,7 @@ mod tests {
         assert!(bridge_tool_names(&coding_a.id).await.contains(TI_PAGE_TOOL_NAME));
         assert!(!bridge_tool_names(orphan_sid).await.contains(TI_PAGE_TOOL_NAME));
 
-        // 2. Gate checks: Ti bot, maintainer, coding allowed; orphan blocked
+        // 2. Gate checks: Horsie root bot, maintainer, coding allowed; orphan blocked
         assert!(check_call(BUILTIN_TI_SESSION_ID, TI_PAGE_TOOL_NAME, json!({ "action": "list" })).await.is_ok());
         assert!(check_call(&bot_a.session_id, TI_PAGE_TOOL_NAME, json!({ "action": "list" })).await.is_ok());
         assert!(check_call(&coding_a.id, TI_PAGE_TOOL_NAME, json!({ "action": "list" })).await.is_ok());

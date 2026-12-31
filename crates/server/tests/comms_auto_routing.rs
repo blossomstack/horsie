@@ -94,7 +94,7 @@ async fn comms_auto_routing_explicit_bypass_high_single_multi_and_ambiguous_gate
 
     let _ti_bot = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
-        .expect("ensure ti bot");
+        .expect("ensure Horsie root bot");
     let infra = store.create_space("Infra").expect("create infra");
     let infra_bot = store
         .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
@@ -256,7 +256,7 @@ async fn comms_auto_routing_explicit_bypass_high_single_multi_and_ambiguous_gate
 
     // -------------------------------------------------------------------------
     // 3. Untagged + high-confidence multi-target -> dispatches to both, persists
-    //    1 grouped bubble (#TiAgent/123) with routed_by = "auto"
+    //    1 grouped bubble (#HorsieDev/123) with routed_by = "auto"
     // -------------------------------------------------------------------------
     mock_router.set_result(Ok(CommsRoutingDecision {
         targets: vec!["Infra".to_string(), "Marketing".to_string()],

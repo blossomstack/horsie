@@ -21,7 +21,7 @@ pub(crate) fn is_ti_secrets_write_action(action: &str) -> bool {
 /// Authorized caller scope for `ti_secrets`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TiSecretsCaller {
-    /// Built-in Ti bot (`BUILTIN_TI_SESSION_ID`): can list all policies and mutate policies.
+    /// Built-in Horsie root bot (`BUILTIN_TI_SESSION_ID`): can list all policies and mutate policies.
     TiAdmin,
     /// Space Maintainer bot or coding session belonging to `space_id`: read-only `list`
     /// scoped strictly to policies permitted for `space_id`.
@@ -66,7 +66,7 @@ pub(crate) fn resolve_ti_secrets_access(
             }
             if action != "list" && !action.is_empty() {
                 return Err(format!(
-                    "Action '{action}' on `{TI_SECRETS_TOOL_NAME}` is not allowed for non-Ti sessions. Only 'list' is available."
+                    "Action '{action}' on `{TI_SECRETS_TOOL_NAME}` is only allowed for the Horsie root bot. Only 'list' is available."
                 ));
             }
             Ok(TiSecretsCaller::SpaceReadOnly { space_id })
@@ -124,7 +124,7 @@ impl Tool for TiSecretsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_SECRETS_TOOL_NAME.to_string(),
-            description: "Inspect secret handle policies (`list` — metadata only, never values) and, for the built-in Ti bot only, manage secret policies (`upsert_policy`, `delete_policy`). \
+            description: "Inspect secret handle policies (`list` — metadata only, never values) and, for the built-in Horsie root bot only, manage secret policies (`upsert_policy`, `delete_policy`). \
                 Use `{{secret:<alias>}}` handles in MCP configs rather than raw credentials. \
                 Policy mutations always require explicit user confirmation."
                 .to_string(),
@@ -469,7 +469,7 @@ impl Extension for TiSecretsExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Secret Policies"
+        "Horsie Secret Policies"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -618,7 +618,7 @@ mod tests {
         );
 
         // 2. Hook gate matrix:
-        //    - Ti bot: list, upsert_policy, delete_policy all allowed
+        //    - Horsie root bot: list, upsert_policy, delete_policy all allowed
         //    - Space Maintainer & coding session: list allowed; upsert_policy & delete_policy blocked
         //    - Orphan session: all actions blocked
         for action in ["list", "upsert_policy", "delete_policy"] {
@@ -630,7 +630,7 @@ mod tests {
                 )
                 .await
                 .is_ok(),
-                "Ti bot must be allowed '{action}'"
+                "Horsie root bot must be allowed '{action}'"
             );
             assert!(
                 check_call(orphan_sid, TI_SECRETS_TOOL_NAME, json!({ "action": action }))
@@ -677,7 +677,7 @@ mod tests {
         let coding_b_ctx = tool_ctx(&coding_b.id, space_b.workspace_dir.clone());
         let orphan_ctx = tool_ctx(orphan_sid, dir.clone());
 
-        // Ti bot creates 3 policies: Space A, Space B, and Ti-only (empty allowed_spaces).
+        // Horsie root bot creates 3 policies: Space A, Space B, and Ti-only (empty allowed_spaces).
         let r1 = tool
             .execute(
                 &call(json!({
@@ -727,7 +727,7 @@ mod tests {
             .unwrap();
         assert!(!r3.is_error);
 
-        // Ti bot sees all 3 policies.
+        // Horsie root bot sees all 3 policies.
         let ti_list: Value = serde_json::from_str(
             &tool
                 .execute(&call(json!({ "action": "list" })), &ti_ctx)
@@ -786,7 +786,7 @@ mod tests {
             .unwrap();
         assert!(denied_orphan.is_error);
 
-        // Ti bot deletes space_b_key.
+        // Horsie root bot deletes space_b_key.
         let del = tool
             .execute(
                 &call(json!({ "action": "delete_policy", "alias": "space_b_key" })),

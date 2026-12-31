@@ -404,7 +404,7 @@ pub fn resolve_instance_config() -> InstanceConfig {
     )
 }
 
-/// Sets the process-wide active Ti Agent data directory (called once at app startup).
+/// Sets the process-wide active Horsie data directory (called once at app startup).
 pub fn set_data_dir(path: PathBuf) {
     let mut guard = CONFIGURED_DATA_DIR
         .write()
@@ -412,7 +412,7 @@ pub fn set_data_dir(path: PathBuf) {
     *guard = Some(path);
 }
 
-/// Returns the active Ti Agent data directory for this process.
+/// Returns the active Horsie data directory for this process.
 ///
 /// Precedence:
 /// 1. Explicitly configured process data directory (`set_data_dir`, e.g. from `--data-dir`)
@@ -499,31 +499,31 @@ mod tests {
         let cfg = resolve_instance_config_with(
             Vec::<&str>::new(),
             None,
-            Some("Ti Agent [ENV]"),
+            Some("Horsie [ENV]"),
             Some(home),
             Some(cwd),
         );
-        assert_eq!(cfg.window_title, "Ti Agent [ENV]");
+        assert_eq!(cfg.window_title, "Horsie [ENV]");
 
         // CLI (--window-title <title>) overrides env
         let cfg = resolve_instance_config_with(
-            ["--window-title", "Ti Agent [TEST]"],
+            ["--window-title", "Horsie [TEST]"],
             None,
-            Some("Ti Agent [ENV]"),
+            Some("Horsie [ENV]"),
             Some(home),
             Some(cwd),
         );
-        assert_eq!(cfg.window_title, "Ti Agent [TEST]");
+        assert_eq!(cfg.window_title, "Horsie [TEST]");
 
         // CLI (--window-title=<title>) overrides env
         let cfg = resolve_instance_config_with(
-            ["--window-title=Ti Agent [EQ]"],
+            ["--window-title=Horsie [EQ]"],
             None,
-            Some("Ti Agent [ENV]"),
+            Some("Horsie [ENV]"),
             Some(home),
             Some(cwd),
         );
-        assert_eq!(cfg.window_title, "Ti Agent [EQ]");
+        assert_eq!(cfg.window_title, "Horsie [EQ]");
 
         // Empty/whitespace env falls back to default
         let cfg = resolve_instance_config_with(
@@ -574,7 +574,7 @@ mod tests {
                 "--data-dir",
                 "/tmp/isolated",
                 "--another=foo",
-                "--window-title=Ti Agent [TEST]",
+                "--window-title=Horsie [TEST]",
             ],
             None,
             None,
@@ -582,7 +582,7 @@ mod tests {
             Some(cwd),
         );
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/isolated"));
-        assert_eq!(cfg.window_title, "Ti Agent [TEST]");
+        assert_eq!(cfg.window_title, "Horsie [TEST]");
 
         // Trailing --data-dir with no value does not panic
         let cfg = resolve_instance_config_with(
@@ -599,7 +599,7 @@ mod tests {
     fn derived_paths_are_scoped_under_data_dir() {
         let cfg = InstanceConfig {
             data_dir: PathBuf::from("/tmp/ti-isolated"),
-            window_title: "Ti Agent [TEST]".to_string(),
+            window_title: "Horsie [TEST]".to_string(),
         };
         assert_eq!(cfg.db_path(), PathBuf::from("/tmp/ti-isolated/horsie.db"));
         assert_eq!(

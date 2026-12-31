@@ -94,10 +94,10 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     let store = state.store.clone();
     let mut sse_rx = state.event_tx.subscribe();
 
-    // Ensure the built-in Ti bot exists so loop-guard alerts and escalations route to it.
+    // Ensure the built-in Horsie root bot exists so loop-guard alerts and escalations route to it.
     let _ti_bot = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
-        .expect("ensure ti bot");
+        .expect("ensure Horsie root bot");
 
     // Create three spaces with maintainer bots.
     let space_a = store.create_space("Alpha").expect("create space A");
@@ -156,7 +156,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     let all_defs = tools.definitions();
 
     for (label, sid, expected_allowed) in [
-        ("Ti bot", BUILTIN_TI_SESSION_ID, true),
+        ("Horsie root bot", BUILTIN_TI_SESSION_ID, true),
         ("Space A Maintainer", bot_a.session_id.as_str(), true),
         ("Space B Maintainer", bot_b.session_id.as_str(), true),
         ("Coding session", coding_session.id.as_str(), false),
@@ -333,7 +333,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
         .expect("C list_thread");
     assert!(c_read.is_error, "unrelated Space C must be denied list_thread");
 
-    // Participant B and Ti bot can read the thread.
+    // Participant B and Horsie root bot can read the thread.
     let b_read = space_msg_tool
         .execute(
             &call_tool(
@@ -362,10 +362,10 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
         )
         .await
         .expect("Ti list_thread");
-    assert!(!ti_read.is_error, "Ti bot must read any thread");
+    assert!(!ti_read.is_error, "Horsie root bot must read any thread");
 
     // ------------------------------------------------------------------------
-    // 3. Loop guard: hops 2..=10 succeed; 11th hop is blocked and alerts Ti bot
+    // 3. Loop guard: hops 2..=10 succeed; 11th hop is blocked and alerts Horsie root bot
     // ------------------------------------------------------------------------
     for hop in 2..=MAX_INTER_SPACE_HOPS {
         let sender = if hop % 2 == 0 {
@@ -399,7 +399,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
         assert_eq!(payload["hop_count"], hop as i64);
     }
 
-    // 11th hop must be refused AND notify Ti bot with warning severity.
+    // 11th hop must be refused AND notify Horsie root bot with warning severity.
     let blocked_hop = space_msg_tool
         .execute(
             &call_tool(
@@ -420,8 +420,8 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
 
     let ti_bot = store
         .get_space_bot(ROOT_SPACE_ID)
-        .expect("get ti bot")
-        .expect("ti bot exists");
+        .expect("get Horsie root bot")
+        .expect("Horsie root bot exists");
     let ti_inbox = store
         .list_bot_inbox_messages(&ti_bot.id, false, 20)
         .expect("Ti inbox");
@@ -430,11 +430,11 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
             m.event_type == SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE
                 && m.severity == InboxSeverity::Warning
         }),
-        "expected warning loop-guard alert in Ti bot inbox"
+        "expected warning loop-guard alert in Horsie root bot inbox"
     );
 
     // ------------------------------------------------------------------------
-    // 4. ti_delegate and escalate_to_ti auto-log into GET /api/v1/comms/messages
+    // 4. ti_delegate and escalate_to_horsie auto-log into GET /api/v1/comms/messages
     // ------------------------------------------------------------------------
     let delegate_tool = tools
         .get(TI_DELEGATE_TOOL_NAME)
@@ -462,7 +462,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
 
     let escalate_tool = tools
         .get(ESCALATE_TOOL_NAME)
-        .expect("escalate_to_ti tool");
+        .expect("escalate_to_horsie tool");
     let report_res = escalate_tool
         .execute(
             &call_tool(
@@ -540,7 +540,7 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     assert_eq!(del_thread[1]["kind"], "Report");
 
     // ------------------------------------------------------------------------
-    // 5. Space C cannot forge Space A's delegation_id via escalate_to_ti
+    // 5. Space C cannot forge Space A's delegation_id via escalate_to_horsie
     // ------------------------------------------------------------------------
     let c_forge_delegation = escalate_tool
         .execute(

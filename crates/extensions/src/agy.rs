@@ -6,7 +6,7 @@
 //! or respawn, the conversation is reattached with `session/resume` (no history replay) from the
 //! session's `external_session_id`.
 //!
-//! Ti Agent external-runtime integration:
+//! Horsie external-runtime integration:
 //! - **MCP**: Ti's session-scoped tools (`space_issues`, `space_sessions`, `bot_inbox`, `schedule`,
 //!   `ti_*`, `ask_user`, etc.) are served over [`LocalMcpBridge`] (`name: "ti"`, eagerly loaded),
 //!   and space/bot `.mcp.json` servers are forwarded natively in ACP `mcpServers`.

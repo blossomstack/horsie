@@ -5918,7 +5918,7 @@ impl SessionStore {
         let space_id = space_id.into();
         if space_id == ROOT_SPACE_ID {
             return Err(AgentError::Storage(
-                "The root space's only bot is the built-in Ti bot.".to_string(),
+                "The root space's only bot is the built-in Horsie root bot.".to_string(),
             ));
         }
         if !self.list_bots_in_space(&space_id)?.is_empty() {

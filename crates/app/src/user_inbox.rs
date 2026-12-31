@@ -551,12 +551,12 @@ mod tests {
         assert_eq!(status_label(&UserInboxStatus::Dismissed), "Dismissed");
 
         assert_eq!(link_button_label("horsie://page/abc-123"), "Open Page");
-        assert_eq!(link_button_label("horsie://issue/TiAgent/120"), "Open Issue");
+        assert_eq!(link_button_label("horsie://issue/HorsieDev/120"), "Open Issue");
         assert_eq!(link_button_label("horsie://session/sess-1"), "Open Chat");
         assert_eq!(link_button_label("horsie://space/sp-1"), "Open Space");
         // Legacy ti:// links also map cleanly
         assert_eq!(link_button_label("ti://page/abc-123"), "Open Page");
-        assert_eq!(link_button_label("ti://issue/TiAgent/120"), "Open Issue");
+        assert_eq!(link_button_label("ti://issue/HorsieDev/120"), "Open Issue");
         assert_eq!(link_button_label("ti://session/sess-1"), "Open Chat");
         assert_eq!(link_button_label("ti://space/sp-1"), "Open Space");
         assert_eq!(link_button_label("https://example.com"), "Open Link");

@@ -302,7 +302,7 @@ impl ClaudeCodeRuntime {
         prior_history: &[Message],
         turn_cancel: &CancellationToken,
     ) -> Result<LiveCli> {
-        // Prepare space/bot-scoped system prompt & Ti Agent workspace/bot tools via ExtensionHost hooks.
+        // Prepare space/bot-scoped system prompt & Horsie workspace/bot tools via ExtensionHost hooks.
         let prepared = prepare_bridge_context(
             &self.extensions,
             session_id,
@@ -829,7 +829,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                     self.emit(AgentEvent::Error {
                         session_id: session_id.clone(),
                         message: format!(
-                            "Claude Code stayed idle for {} without confirming {unechoed} message{} Ti sent; ending the turn.",
+                            "Claude Code stayed idle for {} without confirming {unechoed} message{} Horsie sent; ending the turn.",
                             format_duration(unechoed_idle_limit),
                             if unechoed == 1 { "" } else { "s" },
                         ),
@@ -1917,7 +1917,7 @@ pub fn map_permission_mode(mode: PermissionMode, unattended: bool) -> &'static s
     }
 }
 
-/// Maps Ti Agent `ThinkingLevel` to Claude Code's `--effort <level>` value.
+/// Maps Horsie `ThinkingLevel` to Claude Code's `--effort <level>` value.
 /// `ThinkingLevel::Off` returns `None` because `claude --effort` only accepts
 /// `low | medium | high | xhigh | max`.
 pub fn map_effort_level(level: ThinkingLevel) -> Option<&'static str> {
@@ -2944,7 +2944,7 @@ log("exit.log", "clean")
         assert_eq!(
             notices,
             [
-                "Claude Code stayed idle for 0s without confirming 1 message Ti sent; ending the turn."
+                "Claude Code stayed idle for 0s without confirming 1 message Horsie sent; ending the turn."
             ]
         );
         assert_eq!(message_texts(&store, &session_id).last().unwrap(), "hi");

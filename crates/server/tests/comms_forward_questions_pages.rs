@@ -1,6 +1,6 @@
 //! Integration tests verifying that `ask_user` questions (`AgentEvent::QuestionAsked`)
 //! and newly published Pages (`horsie_page(action: "publish")`) are forwarded into Comms
-//! Group Chat (`comms_feed_items` + live `ServerEvent::CommsFeedItemCreated`) (#TiAgent/124).
+//! Group Chat (`comms_feed_items` + live `ServerEvent::CommsFeedItemCreated`) (#HorsieDev/124).
 
 use horsie_api::events::ServerEvent;
 use horsie_core::{

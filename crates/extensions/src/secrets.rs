@@ -390,7 +390,7 @@ pub enum SecretDestination<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretAccessRequest<'a> {
     pub space_id: &'a str,
-    /// Explicitly marks built-in Ti bot / admin callers. Defaults to `false`.
+    /// Explicitly marks built-in Horsie root bot / admin callers. Defaults to `false`.
     /// Note: admin callers still obey `allowed_hosts` and `allow_stdio_env` guards.
     pub is_admin: bool,
     pub destination: SecretDestination<'a>,
