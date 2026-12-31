@@ -13370,6 +13370,8 @@ mod tests {
             SpacePolicyContext {
                 in_space: true,
                 own_custom_plugins_dir: Some(store.space_custom_plugins_dir(ROOT_SPACE_ID)),
+                own_space_memory_dir: Some(store.space_memory_dir(ROOT_SPACE_ID)),
+                own_bot_dir: None,
                 data_dir: Some(dir.clone()),
             }
         );
@@ -13378,6 +13380,8 @@ mod tests {
             SpacePolicyContext {
                 in_space: false,
                 own_custom_plugins_dir: None,
+                own_space_memory_dir: None,
+                own_bot_dir: None,
                 data_dir: Some(dir.clone()),
             }
         );

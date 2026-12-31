@@ -1470,6 +1470,11 @@ fn evaluate_regular_session_bash_inner(
             for cwd in &stmt_cwds {
                 let Some(candidates) = resolve_shell_word(cwd, &token, prev_cwds.as_deref())
                 else {
+                    if brace_expand_word(&token).is_none() {
+                        return GateDecision::RequireApproval(format!(
+                            "Brace expansion of '{token}' has too many alternatives to check; running it requires explicit user approval."
+                        ));
+                    }
                     continue;
                 };
                 for candidate in candidates {
@@ -1610,11 +1615,11 @@ fn evaluate_regular_session_bash_inner(
 
         for token in stage_tokens_to_check {
             for cwd in &stmt_cwds {
-                // `~-` / `~+N` with an unknown target: fail closed.
+                // `~-` / `~+N` with an unknown target, or brace-expansion overflow: fail closed.
                 let Some(candidates) = resolve_shell_word(cwd, &token, prev_cwds.as_deref())
                 else {
                     return GateDecision::RequireApproval(format!(
-                        "Cannot resolve '{token}' (unknown `OLDPWD` / directory stack); modifying files requires explicit user approval."
+                        "Cannot resolve '{token}' (unknown `OLDPWD` / directory stack, or too many brace alternatives); modifying files requires explicit user approval."
                     ));
                 };
                 for candidate in candidates {
@@ -3840,27 +3845,115 @@ fn is_enterable_dir(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(p).is_ok()
 }
 
-/// Resolves a shell word against `cwd`, expanding the cwd-relative tilde prefixes `~+` (`$PWD`)
-/// and `~-` (`$OLDPWD`, from the tracked `prev_cwds`). Returns `None` when the word cannot be
-/// resolved statically (`~-` with unknown `OLDPWD`, directory-stack forms `~+N` / `~-N`).
-/// Other tilde forms (`~`, `~/`, `~user`) are expanded by [`resolve_path`].
+/// Maximum number of words a single shell word may brace-expand to before the gate gives up and
+/// fails closed.
+const MAX_BRACE_EXPANSIONS: usize = 256;
+
+/// Brace-expands comma groups (`{a,b}`, nested, empty alternatives) across the WHOLE shell word,
+/// as bash does before tilde expansion and pathname splitting, so alternatives containing `/`
+/// (`{zz/settings.json,q}`, `{zz/,q}x`, `z{z/x,q}`) yield their real paths. Sequence groups
+/// (`{1..3}`) and other non-comma braces stay literal; their `/`-free text is still treated as a
+/// per-component pattern by [`PathRef`]. `${…}` is never brace-expanded. Returns `None` when the
+/// expansion would exceed [`MAX_BRACE_EXPANSIONS`] words (callers must fail closed).
+fn brace_expand_word(word: &str) -> Option<Vec<String>> {
+    let b = word.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' if i == 0 || b[i - 1] != b'$' => {
+                if let Some((close, commas)) = match_brace_group(b, i) {
+                    if !commas.is_empty() {
+                        let preamble = &word[..i];
+                        let mut alts = Vec::with_capacity(commas.len() + 1);
+                        let mut start = i + 1;
+                        for &c in commas.iter().chain(std::iter::once(&close)) {
+                            alts.push(&word[start..c]);
+                            start = c + 1;
+                        }
+                        let posts = brace_expand_word(&word[close + 1..])?;
+                        let mut out = Vec::new();
+                        for alt in alts {
+                            for a in brace_expand_word(alt)? {
+                                for p in &posts {
+                                    if out.len() >= MAX_BRACE_EXPANSIONS {
+                                        return None;
+                                    }
+                                    out.push(format!("{preamble}{a}{p}"));
+                                }
+                            }
+                        }
+                        return Some(out);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(vec![word.to_string()])
+}
+
+/// For the `{` at `open`, returns the index of its matching `}` and the indices of its top-level
+/// commas, or `None` if unmatched.
+fn match_brace_group(b: &[u8], open: usize) -> Option<(usize, Vec<usize>)> {
+    let mut depth = 0usize;
+    let mut commas = Vec::new();
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, commas));
+                }
+            }
+            b',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Resolves a shell word against `cwd`: brace-expands the whole word first (see
+/// [`brace_expand_word`]), then expands the cwd-relative tilde prefixes `~+` (`$PWD`) and `~-`
+/// (`$OLDPWD`, from the tracked `prev_cwds`). Returns `None` when the word cannot be resolved
+/// statically (too many brace alternatives, `~-` with unknown `OLDPWD`, directory-stack forms
+/// `~+N` / `~-N`). Other tilde forms (`~`, `~/`, `~user`) are expanded by [`resolve_path`].
 fn resolve_shell_word(
     cwd: &Path,
     token: &str,
     prev_cwds: Option<&[PathBuf]>,
 ) -> Option<Vec<PathBuf>> {
-    if let Some((prefix, tail)) = split_tilde_prefix(token) {
-        let rel = format!("./{}", tail.unwrap_or(""));
-        match prefix {
-            "+" => return Some(vec![resolve_path(cwd, &rel)]),
-            "-" => {
-                return prev_cwds.map(|ps| ps.iter().map(|p| resolve_path(p, &rel)).collect());
+    let mut out = Vec::new();
+    for word in brace_expand_word(token)? {
+        if let Some((prefix, tail)) = split_tilde_prefix(&word) {
+            let rel = format!("./{}", tail.unwrap_or(""));
+            match prefix {
+                "+" => {
+                    out.push(resolve_path(cwd, &rel));
+                    continue;
+                }
+                "-" => {
+                    out.extend(prev_cwds?.iter().map(|p| resolve_path(p, &rel)));
+                    continue;
+                }
+                p if p.starts_with('+') || p.starts_with('-') => return None,
+                _ => {}
             }
-            p if p.starts_with('+') || p.starts_with('-') => return None,
-            _ => {}
         }
+        out.push(resolve_path(cwd, &word));
     }
-    Some(vec![resolve_path(cwd, token)])
+    Some(out)
 }
 
 /// Applies a `cd`-like action with set-valued `Chdir` join semantics: because the `cd` may
@@ -8111,6 +8204,14 @@ mod tests {
             format!("cd {d} || cd /tmp; echo x > settings.json"),
             format!("cd {d}; cd /nonexistent-s180 && cd /tmp; echo x > settings.json"),
             format!("cd {d} && false && cd /tmp; echo x > settings.json"),
+            // Brace alternatives containing `/` must be expanded across the whole word.
+            "tee {zz/settings.json,q}".to_string(),
+            "rm {zz/settings.json,q}".to_string(),
+            "tee {zz/,q}settings.json".to_string(),
+            "tee z{z/settings.json,q}".to_string(),
+            "rm -f {q,{x,zz/settings.json}}".to_string(),
+            // Too many brace alternatives: fail closed.
+            "touch {a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}".to_string(),
         ];
         for cmd in &blocked_bash {
             let res = run("Bash", json!({ "command": cmd }), ws.clone()).await;
@@ -8141,6 +8242,9 @@ mod tests {
             "cd ops && ln -s ../app app2".to_string(),
             "X=out.txt; sort -o $X in.txt".to_string(),
             "cd ~+/ops && touch t".to_string(),
+            "ls {src,tests}/lib.rs".to_string(),
+            "touch ops/{a,sub/b}.txt".to_string(),
+            "mkdir -p {src/x,tests}/{y,z}".to_string(),
         ];
         for cmd in &allowed {
             let res = run("Bash", json!({ "command": cmd }), ws.clone()).await;
@@ -8156,5 +8260,26 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brace_expand_word_expands_whole_word() {
+        let ex = |s: &str| brace_expand_word(s).unwrap();
+        assert_eq!(ex("{zz/settings.json,q}"), ["zz/settings.json", "q"]);
+        assert_eq!(ex("{zz/,q}settings.json"), ["zz/settings.json", "qsettings.json"]);
+        assert_eq!(ex("z{z/settings.json,q}"), ["zz/settings.json", "zq"]);
+        assert_eq!(ex("{src,tests}/lib.rs"), ["src/lib.rs", "tests/lib.rs"]);
+        assert_eq!(ex("a{b,{c,d}e}f"), ["abf", "acef", "adef"]);
+        assert_eq!(ex("{a{b,c}}"), ["{ab}", "{ac}"]);
+        assert_eq!(ex("x{a,}"), ["xa", "x"]);
+        // Not comma groups: left literal.
+        assert_eq!(ex("{1..3}/x"), ["{1..3}/x"]);
+        assert_eq!(ex("{a}"), ["{a}"]);
+        assert_eq!(ex("${HOME}/x"), ["${HOME}/x"]);
+        assert_eq!(ex("\\{a,b}"), ["\\{a,b}"]);
+        assert_eq!(ex("{a,b"), ["{a,b"]);
+        // Overflow fails closed.
+        assert!(brace_expand_word(&"{a,b}".repeat(9)).is_none());
+        assert_eq!(brace_expand_word(&"{a,b}".repeat(8)).unwrap().len(), 256);
     }
 }
