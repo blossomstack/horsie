@@ -811,7 +811,18 @@ async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
     assert!(!anthropic.api_key_set && !anthropic.active);
 
     let set_key = |key: &str| {
-        UpdateProviderConfigRequest::new(None, None, Some(key.to_string()), None, None, None, None)
+        UpdateProviderConfigRequest::new(
+            None,
+            None,
+            Some(key.to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     };
     let anthropic = client
         .update_provider_config("anthropic", &set_key("sk-secret"))
@@ -852,7 +863,7 @@ async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
     assert!(live.models[0].context_window > 0);
 
     // Custom endpoint: created unconfigured, active once it has a base URL.
-    let custom = client.create_custom_provider(None).await.unwrap();
+    let custom = client.create_custom_provider(None, None).await.unwrap();
     assert_eq!(custom.id, "openai-custom-2");
     assert_eq!(custom.kind, ProviderKind::CustomOpenAi);
     assert!(!custom.active);
@@ -868,6 +879,9 @@ async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
                 None,
                 None,
                 Some(vec!["m-1".to_string()]),
+                None,
+                None,
+                None,
             ),
         )
         .await
@@ -898,6 +912,393 @@ async fn client_provider_configs_mask_keys_and_edit_through_the_server() {
     assert!(client.get_provider_config("nope").await.is_err());
 
     handle.shutdown().await.expect("shutdown");
+}
+
+/// A mock Anthropic-compatible service: `GET /v1/models` lists `model`, any `POST` streams a
+/// reply naming `tag`. Records each request's (request line, x-api-key, authorization, body).
+async fn spawn_anthropic_endpoint(
+    tag: &'static str,
+    model: &'static str,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, Option<String>, String)>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let seen = seen_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 16384];
+                let (head, body) = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let head = text[..end].to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break (head, String::from_utf8_lossy(&buf[end + 4..]).to_string());
+                    }
+                };
+                let header = |name: &str| {
+                    head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                };
+                let line = head.lines().next().unwrap_or("").to_string();
+                seen.lock().unwrap().push((
+                    line.clone(),
+                    header("x-api-key"),
+                    header("authorization"),
+                    body,
+                ));
+                let (ctype, payload) = if line.starts_with("GET /v1/models") {
+                    (
+                        "application/json",
+                        format!(r#"{{"data":[{{"id":"{model}"}}],"has_more":false}}"#),
+                    )
+                } else {
+                    let events = [
+                        r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#.to_string(),
+                        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#.to_string(),
+                        format!(r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"reply-from-{tag}"}}}}"#),
+                        r#"{"type":"content_block_stop","index":0}"#.to_string(),
+                        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#.to_string(),
+                        r#"{"type":"message_stop"}"#.to_string(),
+                    ];
+                    (
+                        "text/event-stream",
+                        events.iter().map(|e| format!("data: {e}\n\n")).collect(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+async fn wait_for_reply(client: &TiClient, session_id: &str, needle: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let msgs = client.list_messages(session_id, false, None).await.unwrap();
+            if serde_json::to_string(&msgs).unwrap().contains(needle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no reply containing {needle} in {session_id}"));
+}
+
+#[tokio::test]
+async fn client_custom_anthropic_providers_run_side_by_side() {
+    use horsie_api::settings::{
+        AnthropicAuthStyle, AnthropicThinkingMode, CustomProviderKind, ProviderKind,
+        UpdateProviderConfigRequest,
+    };
+
+    let dir = TempDir::new("ti-client-custom-anthropic");
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"anthropic":{"base_url":"https://api.anthropic.com","api_key":"sk-builtin","models":["claude-opus-5-5"]}}"#,
+    )
+    .unwrap();
+    let token = "client-test-token".to_string();
+    let handle = start_server(ServerConfig::local_ephemeral(dir.path(), Some(token.clone())))
+        .await
+        .expect("start server");
+    let client = TiClient::new(handle.base_url(), Some(token.clone())).unwrap();
+
+    let (kimi_url, kimi_seen) = spawn_anthropic_endpoint("kimi", "kimi-k2").await;
+    let (glm_url, glm_seen) = spawn_anthropic_endpoint("glm", "glm-4.6").await;
+
+    let kimi = client
+        .create_custom_provider(Some("Kimi".into()), Some(CustomProviderKind::Anthropic))
+        .await
+        .unwrap();
+    let glm = client
+        .create_custom_provider(Some("GLM".into()), Some(CustomProviderKind::Anthropic))
+        .await
+        .unwrap();
+    // An OpenAI-compatible one alongside: ids stay unique across kinds.
+    let openai = client.create_custom_provider(None, None).await.unwrap();
+    assert_eq!(kimi.id, "anthropic-custom-2");
+    assert_eq!(glm.id, "anthropic-custom-3");
+    // One counter for both kinds.
+    assert_eq!(openai.id, "openai-custom-4");
+    assert_eq!(kimi.kind, ProviderKind::CustomAnthropic);
+    assert_eq!(openai.kind, ProviderKind::CustomOpenAi);
+    // Safe defaults: x-api-key, no thinking, no caching; inactive until it has a URL.
+    assert_eq!(kimi.auth_style, Some(AnthropicAuthStyle::ApiKey));
+    assert_eq!(kimi.thinking_mode, Some(AnthropicThinkingMode::Off));
+    assert_eq!(kimi.prompt_caching, Some(false));
+    assert!(!kimi.active);
+
+    let configure = |url: &str, key: &str, style: AnthropicAuthStyle| {
+        let mut req = UpdateProviderConfigRequest::new(
+            None,
+            Some(url.to_string()),
+            Some(key.to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        req.auth_style = Some(style);
+        req
+    };
+    let kimi = client
+        .update_provider_config(&kimi.id, &configure(&kimi_url, "sk-kimi-secret", AnthropicAuthStyle::Bearer))
+        .await
+        .unwrap();
+    let glm = client
+        .update_provider_config(&glm.id, &configure(&glm_url, "sk-glm-secret", AnthropicAuthStyle::ApiKey))
+        .await
+        .unwrap();
+    assert!(kimi.active && kimi.api_key_set);
+    assert_eq!(kimi.auth_style, Some(AnthropicAuthStyle::Bearer));
+    assert!(glm.active && glm.api_key_set);
+
+    // Keys are write-only: never in any provider response.
+    for path in ["provider-configs", "providers"] {
+        let raw = reqwest::Client::new()
+            .get(format!("{}/api/v1/{path}", handle.base_url()))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for secret in ["sk-kimi-secret", "sk-glm-secret", "sk-builtin"] {
+            assert!(!raw.contains(secret), "API key leaked in /{path}: {raw}");
+        }
+    }
+
+    // Discovery (Anthropic models list) and the connection test, with each auth style.
+    assert_eq!(
+        client.discover_provider_models(&kimi.id, None, None).await.unwrap(),
+        vec!["kimi-k2"]
+    );
+    assert_eq!(
+        client.discover_provider_models(&glm.id, None, None).await.unwrap(),
+        vec!["glm-4.6"]
+    );
+    let test = client.test_provider_auth(&glm.id).await.unwrap();
+    assert!(test.ok, "{}", test.message);
+    client.add_provider_model(&kimi.id, "kimi-k2").await.unwrap();
+    client.add_provider_model(&glm.id, "glm-4.6").await.unwrap();
+
+    // Both are registered for turns, next to the built-in Anthropic.
+    let catalog = client.list_providers().await.unwrap();
+    for id in [kimi.id.as_str(), glm.id.as_str(), "anthropic"] {
+        assert!(catalog.iter().any(|p| p.id == id), "{id} not registered");
+    }
+    let names: Vec<&str> = catalog.iter().map(|p| p.name.as_str()).collect();
+    assert!(names.contains(&"Kimi") && names.contains(&"GLM"));
+
+    // A session runs on one, a bot on the other.
+    let space = client
+        .create_space(&CreateSpaceRequest::new("Compat".into(), None))
+        .await
+        .unwrap();
+    let session = client
+        .create_session(&CreateSessionRequest::new(
+            space.id.clone(),
+            Some("On Kimi".into()),
+            Some(AgentTarget::Native(NativeAgentTarget::new(kimi.id.clone(), "kimi-k2".into()))),
+        ))
+        .await
+        .unwrap();
+    client
+        .send_message(
+            &session.id,
+            &horsie_api::sessions::SendMessageRequest::new("hello".into(), None, None, None),
+        )
+        .await
+        .unwrap();
+    wait_for_reply(&client, &session.id, "reply-from-kimi").await;
+
+    let bot = client
+        .create_bot(&CreateBotRequest::new(
+            space.id.clone(),
+            "GLM Bot".into(),
+            None,
+            Some(AgentTarget::Native(NativeAgentTarget::new(glm.id.clone(), "glm-4.6".into()))),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    client
+        .send_message(
+            &bot.session_id,
+            &horsie_api::sessions::SendMessageRequest::new("hello".into(), None, None, None),
+        )
+        .await
+        .unwrap();
+    wait_for_reply(&client, &bot.session_id, "reply-from-glm").await;
+
+    // Each service saw only its own key, in its own style, with no thinking or cache fields.
+    let kimi_turns: Vec<_> = kimi_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0.starts_with("POST /v1/messages"))
+        .cloned()
+        .collect();
+    assert!(!kimi_turns.is_empty());
+    for (_, x_api_key, auth, body) in &kimi_turns {
+        assert_eq!(auth.as_deref(), Some("Bearer sk-kimi-secret"));
+        assert_eq!(x_api_key, &None);
+        assert!(body.contains("\"model\":\"kimi-k2\""));
+        assert!(!body.contains("cache_control") && !body.contains("\"thinking\":{"), "{body}");
+    }
+    let glm_turns: Vec<_> = glm_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.0.starts_with("POST /v1/messages"))
+        .cloned()
+        .collect();
+    assert!(!glm_turns.is_empty());
+    for (_, x_api_key, auth, body) in &glm_turns {
+        assert_eq!(x_api_key.as_deref(), Some("sk-glm-secret"));
+        assert_eq!(auth, &None);
+        assert!(body.contains("\"model\":\"glm-4.6\""));
+    }
+
+    // Turning caching and budget thinking on changes the next request.
+    let mut req = UpdateProviderConfigRequest::new(None, None, None, None, None, None, None, None, None, None);
+    req.thinking_mode = Some(AnthropicThinkingMode::Budget);
+    req.prompt_caching = Some(true);
+    let kimi = client.update_provider_config(&kimi.id, &req).await.unwrap();
+    assert_eq!(kimi.thinking_mode, Some(AnthropicThinkingMode::Budget));
+    assert_eq!(kimi.prompt_caching, Some(true));
+    let before = kimi_seen.lock().unwrap().len();
+    client
+        .send_message(
+            &session.id,
+            &horsie_api::sessions::SendMessageRequest::new("again".into(), None, None, None),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let hit = kimi_seen.lock().unwrap()[before..].iter().any(|r| {
+                r.0.starts_with("POST /v1/messages")
+                    && r.3.contains("\"budget_tokens\"")
+                    && r.3.contains("cache_control")
+            });
+            if hit {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("request with thinking and caching");
+
+    // Settings persist across a restart; delete removes and unregisters.
+    let stored = handle
+        .state
+        .store
+        .get_server_setting("app_settings")
+        .unwrap()
+        .expect("settings row");
+    assert!(stored.contains("\"custom_anthropic\""));
+    client.delete_custom_provider(&glm.id).await.unwrap();
+    assert!(!client.list_providers().await.unwrap().iter().any(|p| p.id == glm.id));
+    assert!(client.list_providers().await.unwrap().iter().any(|p| p.id == kimi.id));
+    // A deleted id is never handed out again.
+    let next = client
+        .create_custom_provider(None, Some(CustomProviderKind::Anthropic))
+        .await
+        .unwrap();
+    assert_eq!(next.id, "anthropic-custom-5");
+
+    // Moving a provider to another host drops its saved key, for every kind, so the key is
+    // never sent to the new host by a turn, a test or a discovery.
+    let url_only = |url: &str| {
+        let mut req = UpdateProviderConfigRequest::new(
+            None, None, None, None, None, None, None, None, None, None,
+        );
+        req.base_url = Some(url.to_string());
+        req
+    };
+    let set_key = |url: &str, key: &str| {
+        let mut req = url_only(url);
+        req.api_key = Some(key.to_string());
+        req
+    };
+    let openai = client
+        .update_provider_config(&openai.id, &set_key("http://127.0.0.1:9/v1", "sk-openai-secret"))
+        .await
+        .unwrap();
+    assert!(openai.api_key_set);
+    for id in [kimi.id.as_str(), "anthropic", openai.id.as_str()] {
+        let before = client.get_provider_config(id).await.unwrap();
+        assert!(before.api_key_set, "{id} should start with a key");
+        // Same host, other path: kept.
+        let same = format!("{}/other", origin_of(&before.base_url));
+        assert!(client.update_provider_config(id, &url_only(&same)).await.unwrap().api_key_set);
+        // Another host: cleared.
+        let moved = client
+            .update_provider_config(id, &url_only("https://other-host.example/anthropic"))
+            .await
+            .unwrap();
+        assert!(!moved.api_key_set, "{id} kept its key on a new host");
+        // A key sent with the new URL is kept.
+        let rekeyed = client
+            .update_provider_config(id, &set_key("https://third.example", "sk-new"))
+            .await
+            .unwrap();
+        assert!(rekeyed.api_key_set);
+    }
+    // The cleared kimi key no longer reaches anyone: discovery against the old mock sends none.
+    let kimi_now = client
+        .update_provider_config(&kimi.id, &url_only(&kimi_url))
+        .await
+        .unwrap();
+    assert!(!kimi_now.api_key_set);
+    let before = kimi_seen.lock().unwrap().len();
+    client.discover_provider_models(&kimi.id, None, None).await.unwrap();
+    let last = kimi_seen.lock().unwrap()[before..].last().cloned().unwrap();
+    assert_eq!((last.1, last.2), (None, None));
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+fn origin_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap();
+    format!("{scheme}://{}", rest.split('/').next().unwrap())
 }
 
 #[tokio::test]

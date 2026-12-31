@@ -58,7 +58,8 @@ impl OpenAiCompatibleProvider {
             id,
             name,
             config: RwLock::new(config),
-            client: reqwest::Client::new(),
+            // Sends the key as a bearer token: never follow a redirect with it.
+            client: crate::anthropic::no_redirect_client(),
         }
     }
 
@@ -548,7 +549,7 @@ fn openai_context_window(model: &str) -> usize {
     }
 }
 
-fn extract_error_detail(text: &str) -> String {
+pub(crate) fn extract_error_detail(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();

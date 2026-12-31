@@ -178,6 +178,32 @@ enum ProviderKind {
     OpenAi,
     Anthropic,
     CustomOpenAi,
+    /// An added Anthropic-compatible (Messages API) endpoint.
+    CustomAnthropic,
+}
+
+/// How an Anthropic-compatible provider sends its API key.
+enum AnthropicAuthStyle {
+    /// `x-api-key` header (Anthropic's default).
+    ApiKey,
+    /// `Authorization: Bearer` header.
+    Bearer,
+}
+
+/// Which extended-thinking request shape an Anthropic-compatible provider accepts.
+enum AnthropicThinkingMode {
+    /// `thinking: {type: "adaptive"}` + effort (current Claude models).
+    Adaptive,
+    /// `thinking: {type: "enabled", budget_tokens}` (older models, most compatible services).
+    Budget,
+    /// No thinking fields.
+    Off,
+}
+
+/// Which API an added provider speaks.
+enum CustomProviderKind {
+    OpenAi,
+    Anthropic,
 }
 
 /// A model provider's editable configuration. API keys are write-only: only whether one is set is returned.
@@ -199,6 +225,15 @@ struct ProviderConfig {
     include_thoughts: Option<bool>,
     #[skip_if_none]
     adc_status: Option<String>,
+    /// Anthropic-compatible providers only.
+    #[skip_if_none]
+    auth_style: Option<AnthropicAuthStyle>,
+    /// Anthropic-compatible providers only.
+    #[skip_if_none]
+    thinking_mode: Option<AnthropicThinkingMode>,
+    /// Anthropic-compatible providers only: send `cache_control` breakpoints.
+    #[skip_if_none]
+    prompt_caching: Option<bool>,
 }
 
 struct ProviderConfigListResponse {
@@ -222,25 +257,41 @@ struct UpdateProviderConfigRequest {
     include_thoughts: Option<bool>,
     #[skip_if_none]
     models: Option<Vec<String>>,
+    /// Anthropic-compatible providers only.
+    #[skip_if_none]
+    auth_style: Option<AnthropicAuthStyle>,
+    /// Anthropic-compatible providers only.
+    #[skip_if_none]
+    thinking_mode: Option<AnthropicThinkingMode>,
+    /// Anthropic-compatible providers only.
+    #[skip_if_none]
+    prompt_caching: Option<bool>,
 }
 
 struct ProviderModelRequest {
     model_id: String,
 }
 
-/// Adds another OpenAI-compatible endpoint; the server picks its id.
+/// Adds another OpenAI- or Anthropic-compatible endpoint; the server picks its id.
 struct CreateCustomProviderRequest {
     #[skip_if_none]
     name: Option<String>,
+    /// Defaults to `OpenAi`.
+    #[skip_if_none]
+    kind: Option<CustomProviderKind>,
 }
 
 /// Lists the models an endpoint offers. Unset fields fall back to the saved config;
-/// an empty `api_key` means none.
+/// an empty `api_key` means none. The saved key is only sent to the saved endpoint's origin:
+/// a `base_url` on another host needs its own `api_key`.
 struct DiscoverModelsRequest {
     #[skip_if_none]
     base_url: Option<String>,
     #[skip_if_none]
     api_key: Option<String>,
+    /// Anthropic-compatible providers only; unset uses the saved style.
+    #[skip_if_none]
+    auth_style: Option<AnthropicAuthStyle>,
 }
 
 struct DiscoverModelsResponse {

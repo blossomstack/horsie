@@ -856,7 +856,18 @@ impl TiApp {
                     cx.notify();
                     return;
                 }
-                UpdateProviderConfigRequest::new(None, None, Some(api_key), None, None, None, None)
+                UpdateProviderConfigRequest::new(
+                    None,
+                    None,
+                    Some(api_key),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             }
             ByokProvider::OpenAi => {
                 let effective_url = if base_url.is_empty() {
@@ -869,6 +880,9 @@ impl TiApp {
                     None,
                     Some(effective_url),
                     key_opt,
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -888,6 +902,9 @@ impl TiApp {
                     None,
                     Some(project_id),
                     Some("global".to_string()),
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                 )
@@ -2122,6 +2139,9 @@ mod tests {
             location: None,
             include_thoughts: None,
             adc_status: None,
+            auth_style: None,
+            thinking_mode: None,
+            prompt_caching: None,
         }
     }
 
