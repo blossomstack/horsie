@@ -115,7 +115,11 @@ impl PathRef {
     pub fn literal(canonical: PathBuf) -> Self {
         // Windows: callers may hand in raw paths (`\\?\C:\...`, mixed case); compare them in
         // the same normalised form as every resolved root. Identity on Unix.
-        let canonical = crate::native_path::comparable(&canonical);
+        Self::literal_comparable(crate::native_path::comparable(&canonical))
+    }
+
+    /// [`Self::literal`] for a path already in `native_path::comparable` form.
+    fn literal_comparable(canonical: PathBuf) -> Self {
         if crate::native_path::is_unresolvable(&canonical) {
             return Self::unresolvable(canonical);
         }
@@ -147,7 +151,7 @@ impl PathRef {
             return Self::unresolvable(canonical);
         }
         if !may_have_glob_or_brace || first_unresolved_glob_component(&canonical).is_none() {
-            return Self::literal(canonical);
+            return Self::literal_comparable(canonical);
         }
         let mut expansions = Vec::new();
         let mut budget = MAX_GLOB_EXPANSIONS;
@@ -901,8 +905,13 @@ fn is_windows_catastrophic_rm_target(target: &str) -> bool {
     if !cfg!(windows) {
         return false;
     }
-    let t = target.trim_end_matches(['*', '/', '\\']);
-    if matches!(t, "" | ".." | "~" | "$home" | "${home}" | "$userprofile" | "${userprofile}") {
+    // `X/*` empties directory X (like `rm -rf /*`); a bare `*` is relative and not catastrophic.
+    let t = target
+        .strip_suffix("/*")
+        .or_else(|| target.strip_suffix("\\*"))
+        .unwrap_or(target);
+    let t = if t.len() > 1 { t.trim_end_matches(['/', '\\']) } else { t };
+    if matches!(t, "" | "/" | "\\" | ".." | "~" | "$home" | "${home}" | "$userprofile" | "${userprofile}") {
         return true;
     }
     let native = crate::native_path::to_native(Path::new(""), t, crate::native_path::PathSyntax::ShellWord);
@@ -2639,29 +2648,14 @@ fn canonicalize_best_effort_mode(path: &Path, depth: usize, patterns: bool) -> P
     if !cfg!(windows) {
         return canonicalize_components(path, depth, patterns);
     }
-    use crate::native_path::{
-        fold_windows_component, is_unresolvable, native_from_os, unresolvable_marker,
-        windows_case_key,
-    };
-    let native = native_from_os(path);
-    if is_unresolvable(&native) {
-        return native;
+    use crate::native_path::{comparable, is_unresolvable};
+    // Fold aliases first (NTFS is case-insensitive, so the lower-cased form still resolves),
+    // then normalise what canonicalize returned (real-case, maybe `\\?\` or UNC).
+    let folded = comparable(path);
+    if is_unresolvable(&folded) {
+        return folded;
     }
-    let mut folded = PathBuf::new();
-    for comp in native.components() {
-        match comp {
-            Component::Normal(seg) => match fold_windows_component(&seg.to_string_lossy()) {
-                Some(f) => folded.push(f),
-                None => return unresolvable_marker(&path.to_string_lossy()),
-            },
-            other => folded.push(other.as_os_str()),
-        }
-    }
-    let resolved = native_from_os(&canonicalize_components(&folded, depth, patterns));
-    if is_unresolvable(&resolved) {
-        return resolved;
-    }
-    PathBuf::from(windows_case_key(&resolved.to_string_lossy()))
+    comparable(&canonicalize_components(&folded, depth, patterns))
 }
 
 fn canonicalize_components(path: &Path, depth: usize, patterns: bool) -> PathBuf {
@@ -3292,7 +3286,12 @@ pub fn is_within_any_ti_plugins(
 /// Windows system and autostart locations, as canonical (lower-cased) roots: the Windows dir,
 /// Program Files, ProgramData, Git for Windows' `/etc` and `/usr`, the user's Startup folder and
 /// PowerShell profile dirs.
-fn windows_sensitive_roots() -> Vec<PathBuf> {
+fn windows_sensitive_roots() -> &'static [PathBuf] {
+    static ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(compute_windows_sensitive_roots)
+}
+
+fn compute_windows_sensitive_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for var in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
         if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
@@ -3308,9 +3307,16 @@ fn windows_sensitive_roots() -> Vec<PathBuf> {
             PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
         );
     }
-    if let Some(home) = home_dir() {
-        roots.push(home.join(r"Documents\WindowsPowerShell"));
-        roots.push(home.join(r"Documents\PowerShell"));
+    // PowerShell profiles live in Documents, which OneDrive folder backup commonly redirects.
+    let mut documents: Vec<PathBuf> = home_dir().map(|h| h.join("Documents")).into_iter().collect();
+    for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            documents.push(PathBuf::from(v).join("Documents"));
+        }
+    }
+    for docs in documents {
+        roots.push(docs.join("WindowsPowerShell"));
+        roots.push(docs.join("PowerShell"));
     }
     roots.iter().map(|r| canonicalize_best_effort(r)).collect()
 }

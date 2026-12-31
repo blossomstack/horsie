@@ -488,6 +488,7 @@ async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::C
             .await;
     }
 
+    horsie_core::git_bash::kill_process_tree(pid).await;
     let _ = child.kill().await;
 }
 

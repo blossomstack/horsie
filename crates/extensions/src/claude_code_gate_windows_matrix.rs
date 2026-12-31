@@ -239,10 +239,22 @@ async fn windows_matrix_regular_session() {
         "/c/Windows/System32/cmd.exe /c dir".to_string(),
         "find . -exec cmd /c del {} ;".to_string(),
         "wsl rm -rf /mnt/c/Users".to_string(),
+        "timeout -s KILL 5 cmd /c dir".to_string(),
+        "env -u X cmd /c dir".to_string(),
+        "bash -lc \"pwsh -c 'Remove-Item x'\"".to_string(),
+        "eval 'cmd /c dir'".to_string(),
+        "X=cmd; $X /c dir".to_string(),
     ] {
         check!(Expect::Block, "Windows shell", "Bash", json!({ "command": cmd }));
     }
-    for cmd in ["grep -r cmd src", "echo powershell", "git log --grep=cmd"] {
+    for cmd in [
+        "grep -r cmd src",
+        "grep -c cmd README.md",
+        "echo powershell",
+        "git log --grep=cmd",
+        "git commit -m \"wsl: fix docs\"",
+        "rg 'pwsh' .",
+    ] {
         check!(Expect::Allow, "mentions a Windows shell", "Bash", json!({ "command": cmd }));
     }
     for cmd in [

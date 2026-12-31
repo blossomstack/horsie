@@ -1218,12 +1218,15 @@ pub async fn execute_command_hook(
     }
 
     let timeout = Duration::from_secs(hook.timeout_secs);
+    let pid = child.id();
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => {
             return HookExecutionOutcome::Error(format!("hook command failed: {err}"));
         }
         Err(_) => {
+            // Dropping the child kills the Git Bash launcher only; take its children too.
+            horsie_core::git_bash::kill_process_tree(pid).await;
             return HookExecutionOutcome::TimedOut;
         }
     };

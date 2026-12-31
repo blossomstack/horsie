@@ -427,67 +427,77 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
     ))
 }
 
-/// Commands that run their arguments as another command (`env cmd /c`, `xargs pwsh`, `find
-/// -exec cmd`): the word after them is in command position too.
+/// Commands that run (some of) their arguments as another command (`env cmd /c`, `xargs pwsh`,
+/// `timeout -s KILL 5 cmd`, `find -exec cmd`). After one, every later word of the stage is
+/// treated as being in command position, since their options can take arguments.
 const COMMAND_WRAPPERS: &[&str] = &[
     "env", "nohup", "exec", "command", "builtin", "nice", "timeout", "xargs", "sudo", "start",
-    "winpty", "eval", "watch", "stdbuf", "setsid", "time", "then", "do", "else", "if", "while",
-    "until", "!", "{", "-exec", "-execdir", "-ok", "-okdir",
+    "winpty", "watch", "stdbuf", "setsid", "time", "parallel",
 ];
 
-/// Windows: the first word of `stage` in command position (after assignments and wrappers,
-/// with tracked variables expanded) that names an unparsed Windows shell.
+/// Windows: the first word of `stage` (tracked variables expanded) that would run an unparsed
+/// Windows shell: the command word, any word after a wrapper, or a mention inside a script
+/// another shell runs (`sh -c '...'`, `eval '...'`).
 fn windows_unparsed_shell_in_stage(
     stage: &ParsedStage,
     vars: &HashMap<String, Vec<String>>,
     home: &str,
     data_dir_str: &str,
 ) -> Option<String> {
+    const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "busybox"];
     let mut command_position = true;
+    // After a wrapper every word may be the command (its options can take arguments).
+    let mut wrapper_seen = false;
+    // A POSIX shell was invoked: the word after its `-c` / `-lc` / ... flag is a script.
+    let mut shell_seen = false;
+    let mut next_is_script = false;
+    // `eval`: all later words form a script.
+    let mut eval_seen = false;
     for word in &stage.words {
         let expansions = expand_shell_vars(&word.text, vars, home, data_dir_str);
-        if command_position
-            && expansions.iter().any(|t| {
-                t.split_whitespace().next().is_some_and(is_windows_unparsed_shell)
-            })
+        let names_shell = expansions
+            .iter()
+            .any(|t| t.split_whitespace().next().is_some_and(is_windows_unparsed_shell));
+        let mentions_shell = || {
+            expansions
+                .iter()
+                .any(|t| windows_unparsed_shell_in_text(t).is_some())
+        };
+        if ((command_position || wrapper_seen) && names_shell)
+            || ((next_is_script || eval_seen) && mentions_shell())
         {
             return Some(word.text.clone());
         }
         let base = program_basename(&word.text);
-        command_position = if parse_var_assignment(word).is_some() {
-            command_position
-        } else if COMMAND_WRAPPERS.contains(&base.as_ref()) {
-            true
-        } else {
-            // Wrapper options and arguments (`timeout 5`, `env -i`, `nice -n 5`) keep the next
-            // word in command position.
-            command_position
-                && (word.text.starts_with('-') || word.text.chars().all(|c| c.is_ascii_digit()))
-        };
+        next_is_script = shell_seen
+            && word.text.starts_with('-')
+            && !word.text.starts_with("--")
+            && word.text.ends_with('c');
+        if command_position && parse_var_assignment(word).is_some() {
+            continue;
+        }
+        wrapper_seen |= matches!(word.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+        if command_position || wrapper_seen {
+            eval_seen |= base == "eval";
+            shell_seen |= POSIX_SHELLS.contains(&base.as_ref());
+            wrapper_seen |= COMMAND_WRAPPERS.contains(&base.as_ref());
+        }
+        command_position = false;
     }
     None
 }
 
-/// Windows: an unparsed Windows shell in command position anywhere in `raw`, including inside
-/// quoted strings run by another shell (`sh -c 'cmd /c ...'`). With `anywhere`, any whole-word
-/// mention counts (for statements the gate couldn't parse).
-fn windows_unparsed_shell_in_text(raw: &str, anywhere: bool) -> Option<String> {
-    static COMMAND_POSITION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+/// Windows: a whole-word mention of an unparsed Windows shell anywhere in `raw` (for scripts
+/// run by another shell, and statements the gate couldn't parse).
+fn windows_unparsed_shell_in_text(raw: &str) -> Option<String> {
     static ANYWHERE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    const NAMES: &str = r"(cmd|powershell|powershell_ise|pwsh|wsl|wscript|cscript|mshta|rundll32|regsvr32)(\.exe|\.com)?";
-    let re = if anywhere {
-        ANYWHERE.get_or_init(|| {
-            regex::Regex::new(&format!(r"(?i)(^|[^A-Za-z0-9_.-])(?:[^\s|;&]*[/\\])?{NAMES}($|[^A-Za-z0-9_.-])"))
-                .expect("valid regex")
-        })
-    } else {
-        COMMAND_POSITION.get_or_init(|| {
-            regex::Regex::new(&format!(
-                r#"(?i)(^|[|;&(){{}}`'"\n]|\b(?:env|nohup|exec|command|builtin|nice|timeout|xargs|sudo|start|winpty|eval|watch|time|then|do|-exec|-execdir|-c)\s|\S=\S*\s)\s*(?:[^\s|;&'"]*[/\\])?{NAMES}($|[\s'"`|;&)])"#
-            ))
-            .expect("valid regex")
-        })
-    };
+    let re = ANYWHERE.get_or_init(|| {
+        let names = horsie_core::native_path::WINDOWS_UNPARSED_SHELLS.join("|");
+        regex::Regex::new(&format!(
+            r"(?i)(^|[^A-Za-z0-9_.-])(?:[^\s|;&]*[/\\])?({names})(\.exe|\.com)?($|[^A-Za-z0-9_.-])"
+        ))
+        .expect("valid regex")
+    });
     re.captures(raw).map(|c| c.get(2).map_or("", |m| m.as_str()).to_string())
 }
 
@@ -1311,7 +1321,13 @@ fn evaluate_regular_session_bash_inner(
                 })
             });
             if let Some(program) =
-                parsed_hit.or_else(|| windows_unparsed_shell_in_text(&stmt.raw, analyzed_stages.is_none()))
+                parsed_hit.or_else(|| {
+                    // Statements the gate couldn't parse: any mention counts.
+                    analyzed_stages
+                        .is_none()
+                        .then(|| windows_unparsed_shell_in_text(&stmt.raw))
+                        .flatten()
+                })
             {
                 return windows_unparsed_shell_block(&program);
             }

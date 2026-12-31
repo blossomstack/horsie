@@ -106,25 +106,6 @@ pub fn git_bash() -> Option<&'static GitBash> {
         .as_ref()
 }
 
-/// Shell status for `/health`: on Unix `/bin/sh` is always there.
-pub fn shell_status() -> serde_json::Value {
-    if !cfg!(windows) {
-        return serde_json::json!({ "available": true, "kind": "sh" });
-    }
-    match git_bash() {
-        Some(g) => serde_json::json!({
-            "available": true,
-            "kind": "git-bash",
-            "path": g.bash.to_string_lossy(),
-        }),
-        None => serde_json::json!({
-            "available": false,
-            "kind": "git-bash",
-            "error": GIT_BASH_MISSING,
-        }),
-    }
-}
-
 /// A command that runs `script` with the platform shell: `/bin/sh -lc` (or `sh -c` for hooks)
 /// on Unix, Git Bash on Windows. `login` picks `-lc` over `-c`. Errors with [`GIT_BASH_MISSING`]
 /// on Windows without Git Bash.
@@ -146,6 +127,25 @@ pub fn shell_command(script: &str, login: bool) -> Result<std::process::Command,
         cmd.env("CHERE_INVOKING", "1").env("MSYS2_PATH_TYPE", "inherit");
     }
     Ok(cmd)
+}
+
+/// Windows: kills `pid` and every process it started (`taskkill /F /T`). Killing only the Git
+/// Bash launcher would leave the real shell and its children running. A stopgap until Job
+/// Objects (track C of #HorsieDev/211). No-op elsewhere.
+pub async fn kill_process_tree(pid: Option<u32>) {
+    if !cfg!(windows) {
+        return;
+    }
+    let Some(pid) = pid else {
+        return;
+    };
+    let _ = tokio::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
 }
 
 #[cfg(test)]
@@ -219,11 +219,9 @@ mod tests {
             if git_bash().is_none() {
                 let err = shell_command("true", true).unwrap_err();
                 assert!(err.contains("Git for Windows"), "{err}");
-                assert_eq!(shell_status()["available"], false);
             }
         } else {
             assert!(git_bash().is_none());
-            assert_eq!(shell_status()["available"], true);
             let cmd = shell_command("true", true).unwrap();
             assert_eq!(cmd.get_program(), "/bin/sh");
         }

@@ -226,6 +226,11 @@ pub fn to_native(working_dir: &Path, raw: &str, syntax: PathSyntax) -> PathBuf {
                 working_dir.join(p)
             }
         }
+        // A tool's `C:foo` is resolved by the process doing the I/O against ITS current
+        // directory on drive C (Horsie's own for native tools), not the session's.
+        WinPath::DriveRelative { drive, rest } if syntax == PathSyntax::Literal => {
+            unresolvable_marker(&format!("{drive}:{rest}"))
+        }
         WinPath::DriveRelative { drive, rest } => {
             let wd = working_dir.to_string_lossy();
             let same_drive = wd
@@ -577,8 +582,9 @@ mod tests {
         assert!(is_windows_unparsed_shell("PowerShell.exe") && is_windows_unparsed_shell("pwsh"));
         assert!(is_unresolvable(&unresolvable_marker(r"\\server\share")));
         let wd = Path::new(r"C:\ws");
-        assert_eq!(to_native(wd, "C:x", PathSyntax::Literal), PathBuf::from(r"C:\ws\x"));
-        assert!(is_unresolvable(&to_native(wd, "D:x", PathSyntax::Literal)));
+        assert_eq!(to_native(wd, "C:x", PathSyntax::ShellWord), PathBuf::from(r"C:\ws\x"));
+        assert!(is_unresolvable(&to_native(wd, "C:x", PathSyntax::Literal)));
+        assert!(is_unresolvable(&to_native(wd, "D:x", PathSyntax::ShellWord)));
         assert!(is_unresolvable(&to_native(wd, "/c/x", PathSyntax::Literal)));
         assert_eq!(to_native(wd, "/c/x", PathSyntax::ShellWord), PathBuf::from(r"C:\x"));
         assert_eq!(native_from_os(Path::new(r"\\?\C:\x")), PathBuf::from(r"C:\x"));

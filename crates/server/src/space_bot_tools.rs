@@ -2232,6 +2232,7 @@ mod tests {
             .join("\n")
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: windows_matrix_maintainer, windows_matrix_readonly_bin_manifest (#HorsieDev/214)
     #[tokio::test]
     async fn gate_hook_enforces_readonly_workspace_and_space_isolation() {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("gate");
