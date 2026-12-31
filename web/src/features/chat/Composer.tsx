@@ -270,7 +270,7 @@ export function Composer({
             rows={1}
             placeholder={computedPlaceholder}
             aria-label="Message composer"
-            className="max-h-[12.5rem] min-h-[40px] flex-1 resize-none border-0 bg-transparent py-2 text-[0.84375rem] leading-[1.45] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            className="max-h-[12.5rem] min-h-[2.5rem] flex-1 resize-none border-0 bg-transparent py-2 text-[0.84375rem] leading-[1.45] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
 
           {/* Unified Send <-> Stop button */}

@@ -28,8 +28,8 @@ export function LabelPill({
 
   const sizeClasses =
     size === "xs"
-      ? "h-[20px] gap-1.5 px-2 text-[0.6875rem] font-medium"
-      : "h-[24px] gap-1.5 px-2.5 text-[0.75rem] font-medium";
+      ? "h-[1.25rem] gap-1.5 px-2 text-[0.6875rem] font-medium"
+      : "h-[1.5rem] gap-1.5 px-2.5 text-[0.75rem] font-medium";
 
   const content = (
     <>

@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { listCommsFeed, type CommsFeedItem } from "../../api/comms";
+import { ViewHeader } from "../../components/ViewHeader";
 import { useAppStore, useRouter } from "../../state";
 import { CommsComposer } from "./CommsComposer";
 import { CommsMessageBubble } from "./CommsMessageBubble";
@@ -245,49 +246,36 @@ export function CommsView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
-      {/* Header bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
-            <MessagesSquare className="h-4 w-4" />
-          </span>
-          <div>
-            <h1 className="m-0 text-[0.90625rem] font-semibold leading-tight text-[var(--text-primary)]">
-              Comms
-            </h1>
-            <p className="m-0 text-[0.71875rem] text-[var(--text-muted)]">
-              Unified cross-space group chat
-            </p>
-          </div>
-        </div>
+      <ViewHeader
+        actions={
+          <>
+            <select
+              aria-label="Filter by space"
+              value={spaceFilter}
+              onChange={(e) => setSpaceFilter(e.target.value)}
+              className="h-7 max-w-[9rem] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 @2xl:max-w-[14rem] text-[0.78125rem] text-[var(--text-primary)] focus:border-[var(--accent)]"
+            >
+              <option value="">All Spaces</option>
+              {sortedSpaces.map((space) => (
+                <option key={space.id} value={space.id}>
+                  {space.isRoot ? `${space.name} (HQ)` : space.name}
+                </option>
+              ))}
+            </select>
 
-        <div className="flex items-center gap-2">
-          <select
-            aria-label="Filter by space"
-            value={spaceFilter}
-            onChange={(e) => setSpaceFilter(e.target.value)}
-            className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[0.78125rem] text-[var(--text-primary)] focus:border-[var(--accent)]"
-          >
-            <option value="">All Spaces</option>
-            {sortedSpaces.map((space) => (
-              <option key={space.id} value={space.id}>
-                {space.isRoot ? `${space.name} (HQ)` : space.name}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => void fetchFeed({ silent: true })}
-            disabled={loading || refreshing}
-            title="Refresh feed"
-            aria-label="Refresh feed"
-            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => void fetchFeed({ silent: true })}
+              disabled={loading || refreshing}
+              title="Refresh feed"
+              aria-label="Refresh feed"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            </button>
+          </>
+        }
+      />
 
       {/* Active thread filter bar */}
       {threadFilter && (

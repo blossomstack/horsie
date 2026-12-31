@@ -4,7 +4,6 @@ import {
   Check,
   CheckCircle2,
   ExternalLink,
-  Inbox,
   Loader2,
   MessageSquarePlus,
   RefreshCw,
@@ -18,6 +17,7 @@ import {
   resolveUserInboxItem,
 } from "../../api/inbox";
 import { BotAvatar } from "../../components/BotAvatar";
+import { ViewHeader, ViewTitle } from "../../components/ViewHeader";
 import { useAppStore, useRouter } from "../../state";
 import { formatRelativeTimestamp } from "../comms/commsUtils";
 import {
@@ -305,93 +305,86 @@ export function InboxView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
-      {/* Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
-            <Inbox className="h-4 w-4" />
-          </span>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="m-0 text-[0.90625rem] font-semibold leading-tight text-[var(--text-primary)]">
-                For Me
-              </h1>
-              {tabCounts.open > 0 && (
-                <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[0.6875rem] font-semibold text-[var(--accent-text)] tabular-nums">
-                  {tabCounts.open} open
-                </span>
-              )}
-            </div>
-            <p className="m-0 text-[0.71875rem] text-[var(--text-muted)]">
-              Approvals, questions, and action items waiting on you
-            </p>
+      <ViewHeader
+        title={
+          <div className="flex min-w-0 items-center gap-2">
+            <ViewTitle>Inbox</ViewTitle>
+            {tabCounts.open > 0 && (
+              <span className="hidden shrink-0 items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[0.6875rem] font-semibold text-[var(--accent-text)] tabular-nums @xl:inline-flex">
+                {tabCounts.open} open
+              </span>
+            )}
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Tabs */}
-          <div
-            role="tablist"
-            aria-label="Inbox status filter"
-            className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-0.5"
-          >
-            {tabs.map((t) => {
-              const active = tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setTab(t.id)}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-[0.75rem] font-medium transition-colors ${
-                    active
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <span>{t.label}</span>
-                  <span
-                    className={`rounded-full px-1.5 text-[0.65625rem] tabular-nums ${
+        }
+        actions={
+          <>
+            {/* Tabs */}
+            <div
+              role="tablist"
+              aria-label="Inbox status filter"
+              className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-0.5"
+            >
+              {tabs.map((t) => {
+                const active = tab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setTab(t.id)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 @xl:px-2.5 text-[0.75rem] font-medium transition-colors ${
                       active
-                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)]"
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {t.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                    <span>{t.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 text-[0.65625rem] tabular-nums ${
+                        active
+                          ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {t.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        }
+        overflowActions={
+          <>
+            {/* Space filter */}
+            <select
+              aria-label="Filter by space"
+              value={spaceFilter}
+              onChange={(e) => setSpaceFilter(e.target.value)}
+              className="h-7 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 @3xl:max-w-[14rem] text-[0.78125rem] text-[var(--text-primary)] focus:border-[var(--accent)]"
+            >
+              <option value="">All Spaces</option>
+              {sortedSpaces.map((space) => (
+                <option key={space.id} value={space.id}>
+                  {space.isRoot ? `${space.name} (HQ)` : space.name}
+                </option>
+              ))}
+            </select>
 
-          {/* Space filter */}
-          <select
-            aria-label="Filter by space"
-            value={spaceFilter}
-            onChange={(e) => setSpaceFilter(e.target.value)}
-            className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[0.78125rem] text-[var(--text-primary)] focus:border-[var(--accent)]"
-          >
-            <option value="">All Spaces</option>
-            {sortedSpaces.map((space) => (
-              <option key={space.id} value={space.id}>
-                {space.isRoot ? `${space.name} (HQ)` : space.name}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => void fetchInbox({ silent: true })}
-            disabled={loading || refreshing}
-            title="Refresh inbox"
-            aria-label="Refresh inbox"
-            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => void fetchInbox({ silent: true })}
+              disabled={loading || refreshing}
+              title="Refresh inbox"
+              aria-label="Refresh inbox"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            </button>
+          </>
+        }
+      />
 
       {/* Content */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">

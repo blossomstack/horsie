@@ -24,7 +24,7 @@ import type {
   ThinkingLevel,
 } from "../../api";
 import type { RuntimeProbeInfo } from "../../api/chat";
-import { BotAvatar } from "../../components";
+import { BotAvatar, ViewHeader, ViewTitle } from "../../components";
 import { formatTargetLabel, formatTokenCount } from "./state";
 import type { ChatMode } from "./types";
 
@@ -170,63 +170,68 @@ export function SessionHeader({
 
   return (
     <>
-      <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
-        {/* Left: Title / Bot identity */}
-        <div className="flex min-w-0 items-center gap-2.5">
-          {bot && <BotAvatar bot={bot} size={24} />}
-          {editingTitle ? (
-            <div className="flex items-center gap-1">
-              <input
-                type="text"
-                value={titleInput}
-                autoFocus
-                onChange={(e) => setTitleInput(e.target.value)}
-                onBlur={() => void saveTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void saveTitle();
-                  } else if (e.key === "Escape") {
-                    setTitleInput(title);
-                    setEditingTitle(false);
-                  }
-                }}
-                aria-label="Session title"
-                className="w-56 rounded-md border border-[var(--accent)] bg-[var(--bg-input)] px-2 py-0.5 text-[0.84375rem] font-semibold text-[var(--text-primary)]"
-              />
-            </div>
-          ) : (
-            <div className="flex min-w-0 items-center gap-1.5">
-              <h1 className="truncate text-[0.875rem] font-semibold tracking-tight text-[var(--text-primary)]">
-                {title}
-              </h1>
-              {canEditTitle && (
-                <button
-                  type="button"
-                  onClick={() => setEditingTitle(true)}
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  title="Rename session"
-                  aria-label="Rename session"
-                >
-                  <Pencil className="h-3 w-3" />
-                </button>
-              )}
-              {isRunning && (
-                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--status-running)]/12 px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--status-running)]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-running)] animate-pulse-dot" />
-                  <span>Running</span>
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Right: Runtime/Model, Permission Mode, Context Usage, Actions, Subagent Inspector */}
-        <div className="flex shrink-0 items-center gap-1.5">
+      <ViewHeader
+        title={
+          <div className="flex min-w-0 items-center gap-2">
+            {bot && (
+              <span className="hidden shrink-0 @xl:inline-flex">
+                <BotAvatar bot={bot} size={20} />
+              </span>
+            )}
+            {editingTitle ? (
+              <div className="flex min-w-0 items-center gap-1">
+                <input
+                  type="text"
+                  value={titleInput}
+                  autoFocus
+                  onChange={(e) => setTitleInput(e.target.value)}
+                  onBlur={() => void saveTitle()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void saveTitle();
+                    } else if (e.key === "Escape") {
+                      setTitleInput(title);
+                      setEditingTitle(false);
+                    }
+                  }}
+                  aria-label="Session title"
+                  className="w-56 max-w-full rounded-md border border-[var(--accent)] bg-[var(--bg-input)] px-2 py-0.5 text-[0.84375rem] font-semibold text-[var(--text-primary)]"
+                />
+              </div>
+            ) : (
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ViewTitle title={title}>{title}</ViewTitle>
+                {canEditTitle && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingTitle(true)}
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title="Rename session"
+                    aria-label="Rename session"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                )}
+                {isRunning && (
+                  <span
+                    title="Running"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--status-running)]/12 px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--status-running)]"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-running)] animate-pulse-dot" />
+                    <span className="hidden @xl:inline">Running</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        }
+        actions={
+        <>
           {/* Context usage pill */}
           {usage && usage.contextUsed > 0 && (
             <div
-              className="hidden items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-1 text-[0.6875rem] tabular-nums text-[var(--text-muted)] lg:inline-flex"
+              className="hidden items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-1 text-[0.6875rem] tabular-nums text-[var(--text-muted)] @4xl:inline-flex"
               title={`Context used: ${usage.contextUsed.toLocaleString()} tokens${
                 usage.contextWindow ? ` / ${usage.contextWindow.toLocaleString()}` : ""
               }`}
@@ -258,17 +263,18 @@ export function SessionHeader({
                 setPermOpen(false);
                 setMenuOpen(false);
               }}
-              className="inline-flex h-7 max-w-[11.875rem] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[0.75rem] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 max-w-[12rem] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[0.75rem] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               aria-label="Select model and thinking level"
+              title={targetLabel}
               aria-expanded={modelOpen}
             >
               <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              <span className="truncate font-medium">{targetLabel}</span>
+              <span className="hidden truncate font-medium @2xl:inline">{targetLabel}</span>
               <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
             </button>
 
             {modelOpen && (
-              <div className="absolute right-0 top-9 z-40 w-72 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-lg)]">
+              <div className="absolute right-0 top-9 z-40 w-72 max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-lg)]">
                 {/* Thinking level */}
                 <div className="border-b border-[var(--border-subtle)] p-2.5">
                   <div className="mb-1.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -419,7 +425,7 @@ export function SessionHeader({
           </div>
 
           {/* Permission mode selector */}
-          <div className="relative hidden sm:block" ref={permPopoverRef}>
+          <div className="relative hidden @2xl:block" ref={permPopoverRef}>
             <button
               type="button"
               onClick={() => {
@@ -527,6 +533,31 @@ export function SessionHeader({
                     <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                     <span>Compact history</span>
                   </button>
+                  {/* The permission selector is hidden in a narrow title bar; offer it here instead. */}
+                  <div className="@2xl:hidden" role="group" aria-label="Permission mode (menu)">
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <div className="px-2.5 pt-1 pb-0.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Permission mode
+                    </div>
+                    {PERMISSION_MODES.map((pm) => (
+                      <button
+                        key={pm.id}
+                        type="button"
+                        onClick={() => {
+                          void onChangePermissionMode(pm.id);
+                          setMenuOpen(false);
+                        }}
+                        aria-pressed={permissionMode === pm.id}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Shield className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                          {pm.label}
+                        </span>
+                        {permissionMode === pm.id && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
+                      </button>
+                    ))}
+                  </div>
                   {isCodingSession && (
                     <>
                       <div className="my-1 border-t border-[var(--border-subtle)]" />
@@ -557,8 +588,9 @@ export function SessionHeader({
               )}
             </div>
           )}
-        </div>
-      </header>
+        </>
+        }
+      />
 
       {/* Delete Confirmation Modal */}
       {confirmDeleteOpen && (

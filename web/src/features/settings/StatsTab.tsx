@@ -57,7 +57,7 @@ function BarList({
               style={{ width: `${Math.max(b.ratio * 100, b.value > 0 ? 1.5 : 0)}%` }}
             />
           </span>
-          <span className="w-[72px] shrink-0 text-right text-[0.75rem] tabular-nums text-[var(--text-primary)]">
+          <span className="w-[4.5rem] shrink-0 text-right text-[0.75rem] tabular-nums text-[var(--text-primary)]">
             {format(b.value)}
           </span>
         </li>

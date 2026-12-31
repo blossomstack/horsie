@@ -228,6 +228,20 @@ describe("AppShell & AuthGate", () => {
     expect(screen.queryByRole("button", { name: /expand sidebar/i })).not.toBeInTheDocument();
   });
 
+  it("has no Sign Out in the sidebar and one title bar holding the view's title", async () => {
+    render(<Harness authenticated={true} />);
+    const nav = await screen.findByRole("complementary", { name: "Global navigation" });
+    await screen.findByText("HorsieDev");
+    // Auth is on, but Sign Out lives in Settings → General only.
+    expect(within(nav).queryByRole("button", { name: /sign out/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /sign out/i })).not.toBeInTheDocument();
+
+    const header = screen.getByTestId("view-header");
+    expect(within(header).getByRole("heading", { level: 1, name: "Horsie" })).toBeInTheDocument();
+    expect(within(header).getByRole("button", { name: "Open navigation" })).toBeInTheDocument();
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  });
+
   it("opens Quick Switcher on Cmd+K", async () => {
     render(<Harness authenticated={true} />);
     await screen.findByText("HorsieDev");

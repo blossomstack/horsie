@@ -440,7 +440,7 @@ export function CommsComposer({
                 {candidate.bot ? (
                   <BotAvatar bot={candidate.bot} fallbackLabel={candidate.label} size={22} />
                 ) : (
-                  <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.8125rem]">
+                  <span className="inline-flex h-[1.375rem] w-[1.375rem] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.8125rem]">
                     {candidate.icon}
                   </span>
                 )}
@@ -615,7 +615,7 @@ export function CommsComposer({
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          className="max-h-40 min-h-[32px] flex-1 resize-none border-0 bg-transparent py-1 text-[0.84375rem] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
+          className="max-h-40 min-h-[2rem] flex-1 resize-none border-0 bg-transparent py-1 text-[0.84375rem] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
         />
 
         <button

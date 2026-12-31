@@ -1043,7 +1043,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
         {/* Floating "Jump to latest" pill when scrolled up */}
         {showJumpToLatest && (
-          <div className="pointer-events-none absolute bottom-[118px] left-1/2 z-20 -translate-x-1/2">
+          <div className="pointer-events-none absolute bottom-[7.375rem] left-1/2 z-20 -translate-x-1/2">
             <button
               type="button"
               onClick={() => scrollToBottom("smooth")}

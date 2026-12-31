@@ -83,7 +83,7 @@ export function KanbanColumn({
         </div>
         <span
           data-testid={`kanban-col-count-${column.status}`}
-          className="inline-flex h-5 min-w-[22px] items-center justify-center rounded-full bg-[var(--bg-hover)] px-1.5 text-[0.6875rem] font-medium tabular-nums text-[var(--text-secondary)]"
+          className="inline-flex h-5 min-w-[1.375rem] items-center justify-center rounded-full bg-[var(--bg-hover)] px-1.5 text-[0.6875rem] font-medium tabular-nums text-[var(--text-secondary)]"
         >
           {items.length}
         </span>

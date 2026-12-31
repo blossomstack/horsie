@@ -137,7 +137,7 @@ export function SubagentInspector({
       className="flex h-full w-[22.5rem] max-w-[45vw] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-rail-space)]"
     >
       {/* Header */}
-      <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5">
         <div className="flex items-center gap-2">
           <Bot className="h-4 w-4 text-[var(--accent-text)]" />
           <span className="text-[0.8125rem] font-semibold text-[var(--text-primary)]">

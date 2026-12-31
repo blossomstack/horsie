@@ -6,6 +6,8 @@ export function HorsieLogo({ size = 28 }: { size?: number }) {
       viewBox="0 0 64 64"
       fill="none"
       aria-hidden="true"
+      // rem so the logo follows the UI text size (size is px at the default size).
+      style={{ width: `${size / 16}rem`, height: `${size / 16}rem` }}
       className="shrink-0"
     >
       <rect width="64" height="64" rx="16" fill="currentColor" className="text-[var(--text-primary)]" />

@@ -6,7 +6,13 @@ import {
   type FullSettings,
   type UpdateSettingsRequest,
 } from "../../api/settings";
-import { useAppStore, useTheme, type ThemePreference } from "../../state";
+import {
+  FONT_SIZE_OPTIONS,
+  useAppStore,
+  useFontSize,
+  useTheme,
+  type ThemePreference,
+} from "../../state";
 import { useReportDirty } from "./dirtyState";
 import {
   BTN_SECONDARY,
@@ -49,6 +55,7 @@ export function GeneralTab({
 }: GeneralTabProps) {
   const { api, authRequired, signOut } = useAppStore();
   const { preference, setPreference } = useTheme();
+  const [fontSize, setFontSize] = useFontSize();
 
   const [defaultTarget, setDefaultTarget] = useState<AgentTarget | undefined>(
     settings.defaultTarget,
@@ -163,6 +170,47 @@ export function GeneralTab({
               </button>
             );
           })}
+        </div>
+
+        <div className="mt-4 space-y-1.5">
+          <div
+            id="ui-text-size-label"
+            className="text-[0.78125rem] font-medium text-[var(--text-primary)]"
+          >
+            Text size
+          </div>
+          <div
+            role="radiogroup"
+            aria-labelledby="ui-text-size-label"
+            className="inline-flex flex-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-global)] p-1"
+          >
+            {FONT_SIZE_OPTIONS.map(({ value, label, rootPx }) => {
+              const active = fontSize === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => setFontSize(value)}
+                  className={`inline-flex items-baseline gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {/* Previews body text at that size, independent of the current setting. */}
+                  <span style={{ fontSize: `${rootPx * 0.84375}px` }} aria-hidden="true">
+                    Aa
+                  </span>
+                  <span className="text-[0.78125rem]">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[0.75rem] text-[var(--text-muted)]">
+            Scales all text in this browser. Saved in this browser only.
+          </p>
         </div>
       </SettingsCard>
 

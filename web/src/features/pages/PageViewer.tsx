@@ -27,6 +27,7 @@ import {
   type PageBlockResponse,
   type PageStatus,
 } from "../../api/pages";
+import { ViewHeader, ViewTitle } from "../../components/ViewHeader";
 import { useAppStore, useRouter } from "../../state";
 import { PageBlockRenderer } from "./PageBlocks";
 import { PageImageLightbox, type PageLightboxImage } from "./PageImageLightbox";
@@ -417,96 +418,98 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
-      {/* Top Header Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 sm:px-5">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <button
-            type="button"
-            onClick={handleBack}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[0.78125rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Back</span>
-          </button>
-
-          <span className="h-4 w-px shrink-0 bg-[var(--border-subtle)]" aria-hidden="true" />
-
-          <div className="flex min-w-0 items-center gap-2">
-            <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-            <h1 className="truncate text-[0.90625rem] font-semibold tracking-tight text-[var(--text-primary)]">
-              {page.title}
-            </h1>
+      <ViewHeader
+        title={
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label="Back"
+              title="Back"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+            <FileText className="hidden h-4 w-4 shrink-0 text-[var(--accent)] @xl:block" aria-hidden="true" />
+            <ViewTitle title={page.title}>{page.title}</ViewTitle>
             {page.version > 1 && (
-              <span className="shrink-0 rounded-md bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.6875rem] font-medium text-[var(--text-muted)] tabular-nums">
+              <span className="hidden shrink-0 rounded-md bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.6875rem] font-medium text-[var(--text-muted)] tabular-nums @xl:inline">
                 v{page.version}
               </span>
             )}
-            <StatusBadge status={page.status} />
+            <span className="hidden shrink-0 @lg:inline-flex">
+              <StatusBadge status={page.status} />
+            </span>
           </div>
-        </div>
+        }
+        actions={
+          <>
+            {page.sections.length > 1 && (
+              <button
+                type="button"
+                onClick={toggleToc}
+                aria-pressed={!tocCollapsed}
+                title={tocCollapsed ? "Show section outline" : "Hide section outline"}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition-colors ${
+                  !tocCollapsed
+                    ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+                <span className="hidden @2xl:inline">Outline</span>
+              </button>
+            )}
 
-        {/* Header actions */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {page.sections.length > 1 && (
             <button
               type="button"
-              onClick={toggleToc}
-              aria-pressed={!tocCollapsed}
-              title={tocCollapsed ? "Show section outline" : "Hide section outline"}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[0.75rem] font-medium transition-colors ${
-                !tocCollapsed
-                  ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+              onClick={() => setQaOpen((prev) => !prev)}
+              aria-pressed={qaOpen}
+              aria-label="Ask Q&A"
+              title="Ask Q&A"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition-colors ${
+                qaOpen
+                  ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <PanelLeft className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Outline</span>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden @md:inline">Ask Q&amp;A</span>
             </button>
-          )}
+          </>
+        }
+        overflowActions={
+          <>
+            {page.status !== "Open" && (
+              <button
+                type="button"
+                disabled={reopening}
+                onClick={() => void handleReopen()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {reopening ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                <span>Reopen</span>
+              </button>
+            )}
 
-          <button
-            type="button"
-            onClick={() => setQaOpen((prev) => !prev)}
-            aria-pressed={qaOpen}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[0.75rem] font-medium transition-colors ${
-              qaOpen
-                ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>Ask Q&amp;A</span>
-          </button>
-
-          {page.status !== "Open" && (
-            <button
-              type="button"
-              disabled={reopening}
-              onClick={() => void handleReopen()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-            >
-              {reopening ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RotateCcw className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden sm:inline">Reopen</span>
-            </button>
-          )}
-
-          {page.status !== "Archived" && (
-          <button
-            type="button"
-            onClick={() => setArchiveConfirmOpen(true)}
-            title="Archive page"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger-border)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-text)]"
-          >
-            <Archive className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Archive</span>
-          </button>
-          )}
-        </div>
-      </header>
+            {page.status !== "Archived" && (
+              <button
+                type="button"
+                onClick={() => setArchiveConfirmOpen(true)}
+                title="Archive page"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger-border)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-text)]"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>Archive</span>
+              </button>
+            )}
+          </>
+        }
+      />
 
       {/* Optional live-update or deleted banners */}
       {deletedNotice && (

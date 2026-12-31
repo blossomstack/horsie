@@ -539,7 +539,7 @@ export function IssueDetailDrawer({
                   <button
                     type="button"
                     onClick={() => setLabelPickerOpen((open) => !open)}
-                    className="inline-flex h-[24px] items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 text-[0.71875rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
+                    className="inline-flex h-[1.5rem] items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 text-[0.71875rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
                   >
                     <Tag className="h-3 w-3" />
                     <span>{issueLabels.length === 0 ? "Add label" : "Edit labels"}</span>
@@ -786,7 +786,7 @@ export function IssueDetailDrawer({
                           key={`${path}-${idx}`}
                           type="button"
                           onClick={() => setLightboxIndex(idx)}
-                          className="group relative flex h-[92px] w-[7.75rem] flex-col items-center justify-center overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] transition-all hover:border-[var(--accent)]"
+                          className="group relative flex h-[5.75rem] w-[7.75rem] flex-col items-center justify-center overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] transition-all hover:border-[var(--accent)]"
                           title={path}
                         >
                           {canRenderImg ? (
