@@ -2170,7 +2170,6 @@ mod tests {
     use super::*;
     use crate::session_store::SessionStoreExtension;
     use horsie_core::{ClassifierConfig, ProviderRegistry, ToolRegistry};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     #[test]
@@ -2201,7 +2200,9 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     fn write_executable_script(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write script");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -2273,6 +2274,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_streams_ndjson_persists_external_id_and_resumes() {
         let dir = make_temp_dir("ti-cc-stream");
@@ -2417,6 +2419,7 @@ def log(name, text):
 log("pids.log", str(os.getpid()))
 "#;
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     fn write_fake_cli(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
         write_executable_script(dir, name, &format!("{FAKE_CLI_PRELUDE}{body}"))
     }
@@ -2505,6 +2508,7 @@ log("pids.log", str(os.getpid()))
             .expect("turn succeeds")
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_keeps_cli_with_background_task_and_resumes_on_wakeup() {
         let dir = make_temp_dir("ti-cc-bg");
@@ -2563,6 +2567,7 @@ log("exit.log", "clean")
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_stops_cli_idle_past_background_task_timeout() {
         let dir = make_temp_dir("ti-cc-bg-cap");
@@ -2617,6 +2622,7 @@ time.sleep(60)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_sends_user_message_to_kept_alive_cli_and_interrupt_kills_it() {
         let dir = make_temp_dir("ti-cc-bg-reuse");
@@ -2655,6 +2661,7 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_shutdown_kills_kept_alive_cli() {
         let dir = make_temp_dir("ti-cc-bg-shutdown");
@@ -2708,6 +2715,7 @@ while True:
     state("idle")
 "#;
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_empty_turn_leaves_a_cli_that_has_not_woken_parked() {
         let dir = make_temp_dir("ti-cc-no-turn");
@@ -2748,6 +2756,7 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_user_turn_takes_a_woken_cli_and_spends_the_wakeup() {
         let dir = make_temp_dir("ti-cc-woken-taken");
@@ -2777,6 +2786,7 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_kills_a_woken_cli_no_turn_takes() {
         let dir = make_temp_dir("ti-cc-woken-grace");
@@ -2815,6 +2825,7 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     /// R-3 (cancel-vs-park): the session is discarded while its turn is finishing (after the
     /// turn started, before it parks). The turn must not park the CLI afterwards: it would be an
     /// orphan the cancel never saw. It shuts the CLI down instead.
@@ -2875,6 +2886,7 @@ time.sleep(60)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_reports_a_parked_cli_that_exits() {
         for (code, notice) in [(3, true), (0, false)] {
@@ -2905,6 +2917,7 @@ time.sleep(60)
         }
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_ends_turn_when_idle_without_an_echo_too_long() {
         let dir = make_temp_dir("ti-cc-no-echo");
@@ -2953,6 +2966,7 @@ log("exit.log", "clean")
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_steers_queued_message_at_final_idle() {
         let dir = make_temp_dir("ti-cc-steer-idle");
@@ -2991,6 +3005,7 @@ log("exit.log", "clean")
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_waits_for_message_written_before_a_racing_idle() {
         let dir = make_temp_dir("ti-cc-steer-race");
@@ -3034,6 +3049,7 @@ for _ in sys.stdin:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_turn_with_any_error_result_is_an_error() {
         let dir = make_temp_dir("ti-cc-err-then-ok");
@@ -3062,6 +3078,7 @@ for _ in sys.stdin:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_without_state_events_ends_turn_at_first_result() {
         let dir = make_temp_dir("ti-cc-legacy");
@@ -3098,6 +3115,7 @@ log("exit.log", "clean")
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_bridges_ask_user_question_round_trip() {
         let dir = make_temp_dir("ti-cc-ask");
@@ -3185,6 +3203,7 @@ print(json.dumps({
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_cleanly_cancels_subprocess() {
         let dir = make_temp_dir("ti-cc-cancel");
@@ -3291,6 +3310,7 @@ time.sleep(30)
         );
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_runtime_passes_effort_flag_for_thinking_level() {
         let dir = make_temp_dir("ti-cc-effort");
@@ -3360,6 +3380,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-eff-1","
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn claude_code_ask_mode_pre_allows_ti_mcp_and_enforces_full_bridge_policy() {
         use std::sync::atomic::AtomicUsize;
@@ -3658,6 +3679,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-ask-1","
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn full_auto_pre_tool_use_gate_enforces_maintainer_readonly_and_ti_data_dir_protection() {
         let dir = make_temp_dir("ti-cc-full-auto-gate");
@@ -3843,6 +3865,7 @@ print(json.dumps({{"type":"result","subtype":"success","session_id":"cc-gate-1",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     #[tokio::test]
     async fn parked_cli_blocks_always_ask_calls_as_unattended_until_next_attended_turn() {
         use std::sync::atomic::AtomicUsize;

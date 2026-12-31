@@ -1,6 +1,9 @@
 //! A Claude Code CLI with background tasks stays alive past its turn: user messages go to that
 //! same process, and when a task finishes the server runs a new turn for what the CLI does.
 
+// Unix-only: every test here drives a fake agent CLI written as a shebang script (#HorsieDev/211).
+#![cfg(unix)]
+
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;

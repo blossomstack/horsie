@@ -2,6 +2,9 @@
 //! wake-ups must never be merged into a wake-up turn/envelope, and a real user turn ending with
 //! `"No response requested."` or an empty reply must be flagged clearly.
 
+// Unix-only: every test here drives a fake agent CLI written as a shebang script (#HorsieDev/211).
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

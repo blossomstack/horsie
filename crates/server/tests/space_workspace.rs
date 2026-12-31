@@ -4,7 +4,6 @@
 
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use horsie_api::{common, settings};
@@ -94,8 +93,10 @@ impl Api {
         self.data_dir.join("workspaces").join(space_id)
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     /// Points the Claude Code runtime at the fake `claude`, which records each turn to `turn_file`.
     async fn use_fake_claude(&self, scratch: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let bin_dir = scratch.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let bin = bin_dir.join("claude");
@@ -242,6 +243,7 @@ async fn native_session_runs_in_the_space_workspace() {
     api.handle.shutdown().await.expect("shutdown");
 }
 
+#[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
 #[tokio::test]
 async fn claude_code_session_spawns_in_the_space_workspace() {
     let data = TempDir::new("ti-ws-cc-session");
@@ -282,6 +284,7 @@ async fn claude_code_session_spawns_in_the_space_workspace() {
     api.handle.shutdown().await.expect("shutdown");
 }
 
+#[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
 #[tokio::test]
 async fn claude_code_bot_spawns_in_the_space_workspace() {
     let data = TempDir::new("ti-ws-cc-bot");
