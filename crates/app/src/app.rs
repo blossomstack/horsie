@@ -10610,7 +10610,8 @@ impl TiApp {
         let busy_item_id = self.user_inbox.busy_item_id.clone();
         let now_utc = chrono::Utc::now();
 
-        let header = div()
+        let header = self
+            .apply_macos_header_drag(div(), window)
             .pl(self.detail_header_pl(window))
             .pr_5()
             .py_3()
@@ -10675,6 +10676,7 @@ impl TiApp {
                     .items_center()
                     .gap_2()
                     .flex_wrap()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -12088,7 +12090,8 @@ impl TiApp {
         let is_loading = self.comms.loading;
         let is_sending = self.comms.sending;
 
-        let header = div()
+        let header = self
+            .apply_macos_header_drag(div(), window)
             .pl(self.detail_header_pl(window))
             .pr_5()
             .py_3()
@@ -12153,6 +12156,9 @@ impl TiApp {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .hover(|s| s.text_color(theme.foreground))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_comms_thread_filter(None, cx);
                                         }))
@@ -12166,6 +12172,7 @@ impl TiApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div().w(px(190.0)).child(
                             Select::new(&self.comms_space_select)
@@ -17573,6 +17580,9 @@ impl TiApp {
             cx.notify();
             return;
         }
+        if !can_toggle_main_sidebar(self.active_view) {
+            return;
+        }
         self.sidebar_collapsed = !self.sidebar_collapsed;
         let mut persisted = AppSettings::load(&self.data_dir);
         persisted.sidebar_collapsed = self.sidebar_collapsed;
@@ -17615,14 +17625,34 @@ impl TiApp {
             let tip = "Hide sidebar (Ctrl+B)";
             (gpui_kit::assets::IconName::PanelLeftClose, tip)
         };
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .icon(icon)
-            .tooltip(tooltip)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_sidebar(cx);
-            }))
+        div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new(id)
+                    .ghost()
+                    .xsmall()
+                    .icon(icon)
+                    .tooltip(tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_sidebar(cx);
+                    })),
+            )
+    }
+
+    /// Attaches macOS titlebar drag (`start_window_move`) and double-click zoom (`zoom_window`)
+    /// behavior to a detail view header container in windowed mode.
+    fn apply_macos_header_drag(&self, el: gpui::Div, window: &Window) -> gpui::Div {
+        let draggable = macos_header_drag_enabled(cfg!(target_os = "macos"), window.is_fullscreen());
+        el.when(draggable, |el| {
+            el.on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+        })
     }
 
     /// Leading traffic-light clearance (when collapsed on macOS windowed mode) + sidebar toggle button.
@@ -17648,14 +17678,7 @@ impl TiApp {
                         .id(drag_id)
                         .w(px(traffic_light_inset))
                         .h(px(28.0))
-                        .flex_shrink_0()
-                        .on_mouse_down(MouseButton::Left, |event, window, _cx| {
-                            if event.click_count == 2 {
-                                window.zoom_window();
-                            } else {
-                                window.start_window_move();
-                            }
-                        }),
+                        .flex_shrink_0(),
                 )
             })
             .child(self.render_sidebar_toggle_button(toggle_id, cx))
@@ -23675,7 +23698,7 @@ impl TiApp {
                 .flex()
                 .flex_col()
                 .child(
-                    div()
+                    self.apply_macos_header_drag(div(), window)
                         .flex_shrink_0()
                         .pl(self.detail_header_pl(window))
                         .pr_5()
@@ -23768,7 +23791,7 @@ impl TiApp {
             .flex_col()
             // Dedicated Bot Header Bar
             .child(
-                div()
+                self.apply_macos_header_drag(div(), window)
                     .flex_shrink_0()
                     .pl(self.detail_header_pl(window))
                     .pr_5()
@@ -23858,6 +23881,7 @@ impl TiApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(self.render_session_usage_pill(
                                 usage_provider_id,
                                 usage_model_id,
@@ -26818,7 +26842,7 @@ impl TiApp {
             .flex_col()
             // Top Kanban Toolbar
             .child(
-                div()
+                self.apply_macos_header_drag(div(), window)
                     .pl(self.detail_header_pl(window))
                     .pr_5()
                     .py_3()
@@ -26882,11 +26906,20 @@ impl TiApp {
                                         this.issue_labels_expanded = !this.issue_labels_expanded;
                                         cx.notify();
                                     }));
-                                el.child(if self.issue_labels_expanded || has_label_filter {
-                                    btn.outline()
-                                } else {
-                                    btn.ghost()
-                                })
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            if self.issue_labels_expanded || has_label_filter {
+                                                btn.outline()
+                                            } else {
+                                                btn.ghost()
+                                            },
+                                        ),
+                                )
                             }),
                     )
                     .child(
@@ -26897,6 +26930,7 @@ impl TiApp {
                             .w(px(260.0))
                             .flex_shrink(1.0)
                             .min_w(px(180.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .flex_1()
@@ -29640,7 +29674,7 @@ impl TiApp {
             .when(self.active_view != ActiveView::Bot, |el| {
                 el.child(
                 // Minimal Chat Top Bar
-                div()
+                self.apply_macos_header_drag(div(), window)
                     .pl(self.detail_header_pl(window))
                     .pr_5()
                     .py_3()
@@ -29742,6 +29776,9 @@ impl TiApp {
                                                 .group_hover("session-title-bar", |s| {
                                                     s.opacity(1.0)
                                                 })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
                                                 .child(
                                                     Button::new("copy-session-id-btn")
                                                         .ghost()
@@ -29775,6 +29812,7 @@ impl TiApp {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .when_some(session_usage, |el, (provider_id, model_id, u)| {
                                 el.child(self.render_session_usage_pill(
                                     provider_id,
@@ -34801,6 +34839,12 @@ fn should_show_global_rail(active_view: ActiveView, sidebar_collapsed: bool) -> 
     active_view != ActiveView::Settings && !sidebar_collapsed
 }
 
+/// Returns `true` when `ToggleSidebar` (`Cmd+B` / `Ctrl+B`) should toggle the main left sidebars.
+/// Ignored on `ActiveView::Settings`, which renders its own fixed settings sidebar.
+fn can_toggle_main_sidebar(active_view: ActiveView) -> bool {
+    active_view != ActiveView::Settings
+}
+
 /// Returns `true` when Column 2 (Space Elements Rail) should be visible:
 /// only when sidebars are expanded, a non-root space is selected, and viewing space-scoped content.
 fn should_show_space_rail(
@@ -34875,13 +34919,19 @@ fn macos_collapsed_header_left_inset(
     }
 }
 
+/// Returns `true` when detail view top headers should act as a draggable macOS titlebar region.
+fn macos_header_drag_enabled(is_macos: bool, is_fullscreen: bool) -> bool {
+    is_macos && !is_fullscreen
+}
+
 #[cfg(test)]
 mod shell_layout_tests {
     use super::{
         ActiveView, GLOBAL_RAIL_WIDTH, MACOS_TRAFFIC_LIGHT_INSET, MACOS_TRAFFIC_LIGHT_LEFT_INSET,
-        SETTINGS_SIDEBAR_WIDTH, SPACE_RAIL_WIDTH, active_left_rail_width,
-        macos_collapsed_header_left_inset, macos_top_drag_inset, normalize_root_bot_autonomy,
-        should_show_global_rail, should_show_space_rail, subagent_panel_is_visible,
+        SETTINGS_SIDEBAR_WIDTH, SPACE_RAIL_WIDTH, active_left_rail_width, can_toggle_main_sidebar,
+        macos_collapsed_header_left_inset, macos_header_drag_enabled, macos_top_drag_inset,
+        normalize_root_bot_autonomy, should_show_global_rail, should_show_space_rail,
+        subagent_panel_is_visible,
     };
 
     #[test]
@@ -35000,6 +35050,28 @@ mod shell_layout_tests {
         assert_eq!(macos_collapsed_header_left_inset(true, false, false), 0.0);
         assert_eq!(macos_collapsed_header_left_inset(true, true, true), 0.0);
         assert_eq!(macos_collapsed_header_left_inset(false, false, true), 0.0);
+    }
+
+    #[test]
+    fn macos_header_drag_enabled_only_in_macos_windowed_mode() {
+        assert!(macos_header_drag_enabled(true, false));
+        assert!(!macos_header_drag_enabled(true, true));
+        assert!(!macos_header_drag_enabled(false, false));
+        assert!(!macos_header_drag_enabled(false, true));
+    }
+
+    #[test]
+    fn toggle_sidebar_is_ignored_on_settings_view() {
+        assert!(!can_toggle_main_sidebar(ActiveView::Settings));
+        for view in [
+            ActiveView::Chat,
+            ActiveView::Bot,
+            ActiveView::Issues,
+            ActiveView::Comms,
+            ActiveView::UserInbox,
+        ] {
+            assert!(can_toggle_main_sidebar(view));
+        }
     }
 }
 
