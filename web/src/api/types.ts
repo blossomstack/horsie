@@ -36,6 +36,8 @@ export interface HealthResponse {
   shellError?: string | null;
   /** The Git Bash `bash.exe` used for shell tools and hooks (Windows only). */
   shellPath?: string | null;
+  /** Set when that Git Bash is a per-user install outside Program Files (weaker gate). */
+  shellWarning?: string | null;
 }
 
 export type ThinkingLevel = "Off" | "Low" | "Medium" | "High";

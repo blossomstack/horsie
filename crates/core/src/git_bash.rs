@@ -19,6 +19,8 @@ pub struct GitBash {
     pub bash: PathBuf,
     /// The install root, which Git Bash mounts as `/`.
     pub root: PathBuf,
+    /// Named by the user in the data dir's `git-bash-path` (may be outside Program Files).
+    pub user_configured: bool,
 }
 
 /// The Git for Windows root for a `bash.exe` path: `<root>\bin\bash.exe` or
@@ -53,7 +55,7 @@ pub fn discover(
             return None;
         }
         let root = root_for_bash(&bash, is_dir)?;
-        Some(GitBash { bash, root })
+        Some(GitBash { bash, root, user_configured: false })
     };
     if let Some(explicit) = env(GIT_BASH_PATH_ENV).filter(|v| !v.is_empty()) {
         // An explicit setting wins, and a wrong one is not silently replaced.
@@ -87,29 +89,133 @@ pub fn discover(
 
 /// The Git Bash this process uses (Windows only; `None` elsewhere or when missing). Found once.
 pub fn git_bash() -> Option<&'static GitBash> {
-    static CACHE: OnceLock<Option<GitBash>> = OnceLock::new();
     if !cfg!(windows) || SIMULATE_MISSING.with(std::cell::Cell::get) {
         return None;
     }
-    CACHE
-        .get_or_init(|| {
-            let data_dir = crate::paths::data_dir();
-            let found = discover(
-                &|k| std::env::var_os(k),
-                &|p| p.is_file(),
-                &|p| p.is_dir() && root_is_trusted(p, &data_dir),
-            )
-            .map(|g| GitBash {
-                bash: dunce::canonicalize(&g.bash).unwrap_or(g.bash),
-                root: dunce::canonicalize(&g.root).unwrap_or(g.root),
-            });
-            match &found {
-                Some(g) => tracing::info!(bash = %g.bash.display(), root = %g.root.display(), "using Git Bash"),
-                None => tracing::warn!("{GIT_BASH_MISSING}"),
-            }
-            found
-        })
-        .as_ref()
+    discovery().chosen.as_ref()
+}
+
+/// File in the data dir where the user names a Git Bash outside Program Files, one absolute
+/// `bash.exe` path. Agents can't write it without approval (the data dir is protected), unlike
+/// env vars, the registry or server settings (#HorsieDev/214 N2).
+pub const GIT_BASH_CONFIG_FILE: &str = "git-bash-path";
+
+/// What discovery chose, and a per-user install it refused (for the message).
+#[derive(Debug, Default)]
+struct Discovery {
+    chosen: Option<GitBash>,
+    refused: Option<PathBuf>,
+}
+
+fn discovery() -> &'static Discovery {
+    static CACHE: OnceLock<Discovery> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let data_dir = crate::paths::data_dir();
+        let env = |k: &str| std::env::var_os(k);
+        let canon = |g: GitBash| GitBash {
+            bash: dunce::canonicalize(&g.bash).unwrap_or(g.bash),
+            root: dunce::canonicalize(&g.root).unwrap_or(g.root),
+            user_configured: g.user_configured,
+        };
+        let configured = std::fs::read_to_string(data_dir.join(GIT_BASH_CONFIG_FILE))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let result = if let Some(path) = configured {
+            // The user's explicit choice: used even outside Program Files, never replaced.
+            let bash = PathBuf::from(&path);
+            let chosen = bash
+                .is_file()
+                .then(|| root_for_bash(&bash, &|p| p.is_dir() && root_is_trusted(p, &data_dir)))
+                .flatten()
+                .map(|root| canon(GitBash { bash, root, user_configured: true }));
+            Discovery { chosen, refused: None }
+        } else {
+            let system = system_roots(&env);
+            let chosen = discover(&env, &|p| p.is_file(), &|p| {
+                p.is_dir() && is_system_trusted(p, &data_dir, &system)
+            })
+            .map(canon);
+            // A per-user install we refused, so the message can say how to allow it.
+            let refused = chosen
+                .is_none()
+                .then(|| {
+                    discover(&env, &|p| p.is_file(), &|p| p.is_dir() && root_is_trusted(p, &data_dir))
+                })
+                .flatten()
+                .map(|g| g.bash);
+            Discovery { chosen, refused }
+        };
+        match (&result.chosen, &result.refused) {
+            (Some(g), _) => tracing::info!(
+                bash = %g.bash.display(),
+                root = %g.root.display(),
+                user_configured = g.user_configured,
+                "using Git Bash"
+            ),
+            (None, _) => tracing::warn!("{}", unavailable_reason_for(&result, &data_dir)),
+        }
+        result
+    })
+}
+
+/// A discovered (not user-configured) Git root is trusted only inside `system` (Program Files)
+/// and never inside the data dir.
+pub fn is_system_trusted(root: &Path, data_dir: &Path, system: &[PathBuf]) -> bool {
+    root_is_trusted(root, data_dir) && system.iter().any(|s| is_inside(root, s))
+}
+
+/// Where only administrators can write: `%ProgramFiles%` and `%ProgramW6432%`.
+fn system_roots(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramW6432"]
+        .iter()
+        .filter_map(|v| env(v).filter(|v| !v.is_empty()).map(PathBuf::from))
+        .collect()
+}
+
+fn unavailable_reason_for(d: &Discovery, data_dir: &Path) -> String {
+    match &d.refused {
+        Some(bash) => format!(
+            "{GIT_BASH_MISSING}. Found Git Bash at {}, but it is a per-user install outside Program Files, which programs running as you (including agents) could replace. To use it anyway, put its bash.exe path in {} and restart Horsie",
+            bash.display(),
+            data_dir.join(GIT_BASH_CONFIG_FILE).display()
+        ),
+        None => GIT_BASH_MISSING.to_string(),
+    }
+}
+
+/// Why shell commands can't run (Windows without a trusted Git Bash), or `None`.
+pub fn shell_unavailable_reason() -> Option<String> {
+    (cfg!(windows) && git_bash().is_none()).then(|| {
+        if SIMULATE_MISSING.with(std::cell::Cell::get) {
+            GIT_BASH_MISSING.to_string()
+        } else {
+            unavailable_reason_for(discovery(), &crate::paths::data_dir())
+        }
+    })
+}
+
+/// A warning for `/health` and the UI when the Git Bash in use is a user-configured install
+/// outside Program Files (#HorsieDev/214 N2).
+pub fn shell_warning() -> Option<String> {
+    let g = git_bash()?;
+    let system = system_roots(&|k| std::env::var_os(k));
+    let in_system = system.iter().any(|s| is_inside(&g.root, s));
+    (g.user_configured && !in_system).then(|| {
+        format!(
+            "Git Bash at {} is a per-user install outside Program Files (set in {}). Horsie blocks agent writes to it, but other programs running as you could still change it and so weaken the security gate. Installing Git for Windows for all users is safer.",
+            g.bash.display(),
+            GIT_BASH_CONFIG_FILE
+        )
+    })
+}
+
+/// The Git for Windows install Horsie runs shell commands and the gate hook through. Agents may
+/// not write, rename or delete anything in it (#HorsieDev/214 N2): replacing `bash.exe` or
+/// `curl.exe` would turn the gate off. Residual risk: a per-user install can still be changed by
+/// other programs running as the user, which Horsie can't stop (see `docs/windows-security.md`).
+pub fn protected_git_root() -> Option<&'static Path> {
+    git_bash().map(|g| g.root.as_path())
 }
 
 /// `false` when a candidate Git root lies inside the Horsie data dir, which holds every space
@@ -136,20 +242,39 @@ pub fn is_inside(path: &Path, dir: &Path) -> bool {
 pub fn trusted_curl(data_dir: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
-        if let Some(g) = git_bash() {
-            candidates.push(g.root.join("mingw64").join("bin").join("curl.exe"));
-        }
+        // System32 first: only administrators can replace it; a per-user Git can't be trusted
+        // as much (N2).
         if let Some(sys) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
             candidates.push(PathBuf::from(sys).join("System32").join("curl.exe"));
         }
+        if let Some(g) = git_bash() {
+            candidates.push(g.root.join("mingw64").join("bin").join("curl.exe"));
+        }
     } else {
-        for p in ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl", "/opt/homebrew/bin/curl"] {
+        // System locations only, owned by root (`/usr/local` and Homebrew are user-writable on
+        // many Macs).
+        for p in ["/usr/bin/curl", "/bin/curl"] {
             candidates.push(PathBuf::from(p));
         }
     }
     candidates
         .into_iter()
-        .find(|c| c.is_file() && !is_inside(c, data_dir))
+        .find(|c| c.is_file() && !is_inside(c, data_dir) && owned_by_root_or_not_unix(c))
+}
+
+/// Unix: the file (after symlinks) is owned by root. Windows: always `true` (ACLs aren't
+/// modelled here; System32 and Program Files are admin-only).
+fn owned_by_root_or_not_unix(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).is_ok_and(|m| m.uid() == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 thread_local! {
@@ -170,7 +295,7 @@ pub fn shell_command(script: &str, login: bool) -> Result<std::process::Command,
     let program: PathBuf = if cfg!(windows) {
         git_bash()
             .map(|g| g.bash.clone())
-            .ok_or_else(|| GIT_BASH_MISSING.to_string())?
+            .ok_or_else(|| shell_unavailable_reason().unwrap_or_else(|| GIT_BASH_MISSING.to_string()))?
     } else if login {
         PathBuf::from("/bin/sh")
     } else {
@@ -294,6 +419,40 @@ mod tests {
             assert_eq!(found, None, "{}", env.0);
         }
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn discovered_roots_must_be_in_program_files() {
+        let base = std::env::temp_dir().join(format!("gb-sys-{}", std::process::id()));
+        let pf = base.join("Program Files");
+        let user = base.join("AppData").join("Local").join("Programs");
+        let data = base.join("data");
+        for d in [&pf.join("Git"), &user.join("Git"), &data] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let system = vec![pf.clone()];
+        assert!(is_system_trusted(&pf.join("Git"), &data, &system));
+        assert!(!is_system_trusted(&user.join("Git"), &data, &system));
+        assert!(!is_system_trusted(&data.join("Git"), &data, &[data.clone()]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trusted_curl_is_a_system_binary() {
+        let curl = trusted_curl(&std::env::temp_dir().join("no-such-data-dir"));
+        if cfg!(unix) {
+            if let Some(c) = &curl {
+                assert!(c == Path::new("/usr/bin/curl") || c == Path::new("/bin/curl"), "{c:?}");
+            }
+        } else if let Some(c) = &curl {
+            // System32 is preferred over Git's own curl (N2).
+            if let Some(sys) = std::env::var_os("SystemRoot") {
+                let sys_curl = PathBuf::from(sys).join("System32").join("curl.exe");
+                if sys_curl.is_file() {
+                    assert_eq!(c, &sys_curl);
+                }
+            }
+        }
     }
 
     #[test]

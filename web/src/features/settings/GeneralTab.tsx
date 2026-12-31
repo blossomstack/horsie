@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { LogOut, Monitor, Moon, Sparkles, Sun } from "lucide-react";
 import type { AgentTarget, PermissionMode, ProviderInfo, ThinkingLevel } from "../../api";
 import {
@@ -40,6 +40,34 @@ const PERMISSION_MODES: Array<{ value: PermissionMode; label: string; descriptio
   { value: "Plan", label: "Plan", description: "Read-only planning mode" },
   { value: "FullAuto", label: "Full Auto", description: "Approve all tool calls automatically" },
 ];
+
+/**
+ * Shell status from `/health` (Windows): an error when shell tools can't run (no trusted Git
+ * Bash), a warning when the Git Bash in use is a per-user install that weakens the security gate.
+ */
+function ShellStatusBanners() {
+  const { api } = useAppStore();
+  const [status, setStatus] = useState<{ error?: string | null; warning?: string | null }>({});
+  useEffect(() => {
+    let cancelled = false;
+    // Deferred so a client without `getHealth` (test doubles) rejects instead of throwing.
+    Promise.resolve()
+      .then(() => api.getHealth())
+      .then((h) => {
+        if (!cancelled) setStatus({ error: h.shellError, warning: h.shellWarning });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  return (
+    <>
+      {status.error ? <InlineBanner tone="error" message={status.error} /> : null}
+      {status.warning ? <InlineBanner tone="warning" message={status.warning} /> : null}
+    </>
+  );
+}
 
 interface GeneralTabProps {
   settings: FullSettings;
@@ -140,6 +168,7 @@ export function GeneralTab({
         }
       />
 
+      <ShellStatusBanners />
       {error && <InlineBanner tone="error" message={error} onDismiss={() => setError(null)} />}
       {savedMsg && (
         <InlineBanner tone="success" message={savedMsg} onDismiss={() => setSavedMsg(null)} />

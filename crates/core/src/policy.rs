@@ -355,6 +355,11 @@ pub fn evaluate_deterministic_with_context(
     if call.name == "space_issues" {
         return evaluate_space_issues(mode, call, space_ctx.as_ref());
     }
+    // Windows, every mode (Full Auto too): the Git Bash install the shell and the Claude Code
+    // gate hook run through is never writable by tools (#HorsieDev/214 N2).
+    if let Some(outcome) = git_root_violation(call, working_dir) {
+        return outcome;
+    }
 
     match mode {
         PermissionMode::FullAuto => {
@@ -396,7 +401,8 @@ pub fn evaluate_deterministic_with_context(
     if call.name == "bash" && shell_unavailable() {
         return RuleOutcome::Deny(format!(
             "'bash' can't run: {}.",
-            crate::git_bash::GIT_BASH_MISSING
+            crate::git_bash::shell_unavailable_reason()
+                .unwrap_or_else(|| crate::git_bash::GIT_BASH_MISSING.to_string())
         ));
     }
     if risk == ToolRisk::ReadOnly {
@@ -461,6 +467,44 @@ pub fn evaluate_deterministic_with_context(
             "Tool '{}' requires safety review in Auto mode",
             call.name
         )),
+    }
+}
+
+/// Windows: denies `write`/`edit` into the protected Git root, and a `bash` command that names a
+/// path in it unless the command is strictly read-only. `None` elsewhere.
+fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome> {
+    let root = crate::git_bash::protected_git_root()?;
+    let canon_root = canonicalize_best_effort(root);
+    let reaches = |p: &Path| {
+        !crate::native_path::is_unresolvable(p) && PathRef::literal(p.to_path_buf()).could_reach(&canon_root)
+    };
+    let deny = || {
+        RuleOutcome::Deny(format!(
+            "'{}' would modify the Git Bash install Horsie runs shell commands and its security gate with ('{}'); that is not permitted.",
+            call.name,
+            root.display()
+        ))
+    };
+    match call.name.as_str() {
+        "write" | "edit" => {
+            let path = call.arguments.get("path").and_then(|v| v.as_str())?;
+            reaches(&resolve_literal_path(working_dir, path)).then(deny)
+        }
+        "bash" => {
+            let cmd = call.arguments.get("command").and_then(|v| v.as_str())?;
+            if is_read_only_bash_command(cmd, working_dir) {
+                return None;
+            }
+            let mut words = crate::native_path::shell_words(cmd, false);
+            words.extend(crate::native_path::shell_words(cmd, true));
+            words.extend(crate::native_path::scan_native_paths(cmd));
+            let hit = words.iter().any(|w| {
+                let w = w.split_once('=').map_or(w.as_str(), |(_, v)| v);
+                crate::native_path::word_has_separator(w) && reaches(&resolve_path(working_dir, w))
+            });
+            hit.then(deny)
+        }
+        _ => None,
     }
 }
 

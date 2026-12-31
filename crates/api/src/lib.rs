@@ -70,6 +70,7 @@ mod tests {
             common::ServerCapabilities::new(true, true, true, true, true, true, false, true),
             None,
             None,
+            None,
         );
         let json = serde_json::to_value(&health).expect("serialize health");
         assert_eq!(json["uptimeSecs"], 42);

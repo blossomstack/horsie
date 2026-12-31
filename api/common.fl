@@ -36,6 +36,9 @@ struct HealthResponse {
     shell_error: Option<String>,
     /// The Git Bash `bash.exe` Horsie runs shell commands and hooks with (Windows only).
     shell_path: Option<String>,
+    /// Set when that Git Bash is a user-configured install outside Program Files, which other
+    /// programs running as the user could change (weakens the security gate).
+    shell_warning: Option<String>,
 }
 
 enum ThinkingLevel {

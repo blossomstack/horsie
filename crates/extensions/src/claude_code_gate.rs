@@ -440,6 +440,19 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
     ))
 }
 
+/// Windows: blocks changes to the Git for Windows install Horsie runs the gate hook and shell
+/// with (#HorsieDev/214 N2): swapping `usr\bin\bash.exe` or `mingw64\bin\curl.exe` would turn
+/// the gate off. Unresolvable paths are left to the other checks (they already block).
+fn git_root_block(path: &Path) -> Option<GateDecision> {
+    let root = horsie_core::git_bash::protected_git_root()?;
+    (!is_unresolvable(path) && could_reach_dir(path, root)).then(|| {
+        GateDecision::Block(format!(
+            "Modifying the Git Bash install Horsie runs its security gate with ('{}') is not permitted.",
+            root.display()
+        ))
+    })
+}
+
 /// Windows: the block reason when `candidate` (from `token`) can't be pinned to one path, so
 /// the user sees why instead of a misleading "another bot's directory".
 fn unresolvable_block_reason(token: &str, candidate: &Path) -> Option<String> {
@@ -902,6 +915,9 @@ fn evaluate_regular_session_tool_call(
                 return GateDecision::Block(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
+            }
+            if let Some(block) = git_root_block(&resolved) {
+                return block;
             }
             if let Some(reason) =
                 check_protected_ti_data_path_ref(store, session_id, &PathRef::literal(resolved))
@@ -1815,6 +1831,9 @@ fn evaluate_regular_session_bash_inner(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
+            if let Some(block) = git_root_block(cwd) {
+                return block;
+            }
             if let Some(reason) = check_protected_ti_data_path(store, session_id, cwd) {
                 return GateDecision::RequireApproval(reason);
             }
@@ -1884,6 +1903,9 @@ fn evaluate_regular_session_bash_inner(
                         return GateDecision::Block(
                             "Modifying Horsie security gate files is not permitted.".to_string(),
                         );
+                    }
+                    if let Some(block) = git_root_block(&candidate) {
+                        return block;
                     }
                     if let Some(reason) =
                         check_protected_ti_data_path(store, session_id, &candidate)
