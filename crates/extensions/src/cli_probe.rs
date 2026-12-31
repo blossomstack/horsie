@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -54,6 +55,101 @@ pub fn common_cli_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
         "/Applications/Antigravity.app/Contents/Resources/app/bin",
     ));
     dirs
+}
+
+/// Returns Node.js runtime `bin` directories from common version managers, so CLIs shipped
+/// as `#!/usr/bin/env node` launchers (such as Pi) can find `node` even when the app was
+/// launched from a GUI with a minimal `PATH`.
+///
+/// Order: Pi's bundled node (`~/.local/share/pi-node/current/bin`), the newest nvm install,
+/// the newest mise install, the fnm default alias, then Volta's shim dir. Only existing
+/// directories are returned.
+pub fn node_runtime_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home_dir else {
+        return Vec::new();
+    };
+    let mut dirs = vec![home.join(".local/share/pi-node/current/bin")];
+    dirs.extend(newest_versioned_bin(&home.join(".nvm/versions/node")));
+    dirs.extend(newest_versioned_bin(
+        &home.join(".local/share/mise/installs/node"),
+    ));
+    dirs.push(home.join(".local/share/fnm/aliases/default/bin"));
+    dirs.push(home.join("Library/Application Support/fnm/aliases/default/bin"));
+    dirs.push(home.join(".fnm/aliases/default/bin"));
+    dirs.push(home.join(".volta/bin"));
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
+/// Picks `<parent>/<newest version>/bin` among version-named subdirectories
+/// (e.g. `v24.22.1`, `22.3.0`); non-version entries such as `latest` are ignored.
+fn newest_versioned_bin(parent: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let version = parse_version_dir(name.to_str()?)?;
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((version, bin))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, bin)| bin)
+}
+
+fn parse_version_dir(name: &str) -> Option<Vec<u64>> {
+    let trimmed = name.strip_prefix('v').unwrap_or(name);
+    let parts = trimmed
+        .split('.')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Builds the `PATH` used for spawned CLI children: the inherited `PATH` first (preserving
+/// its priority), then [`common_cli_search_dirs`] and [`node_runtime_dirs`] that exist,
+/// deduplicated. Returns `None` if the result cannot be joined (e.g. an entry contains the
+/// path separator), in which case callers should leave the inherited `PATH` untouched.
+pub fn enriched_cli_path() -> Option<OsString> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    enriched_cli_path_with(std::env::var_os("PATH").as_deref(), home.as_deref())
+}
+
+/// Deterministic helper for [`enriched_cli_path`].
+pub fn enriched_cli_path_with(
+    existing: Option<&OsStr>,
+    home_dir: Option<&Path>,
+) -> Option<OsString> {
+    let mut extra: Vec<PathBuf> = common_cli_search_dirs(home_dir)
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .collect();
+    extra.extend(node_runtime_dirs(home_dir));
+    merge_path_dirs(existing, &extra)
+}
+
+fn merge_path_dirs(existing: Option<&OsStr>, extra: &[PathBuf]) -> Option<OsString> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    let inherited = existing
+        .map(|raw| std::env::split_paths(raw).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for dir in inherited.into_iter().chain(extra.iter().cloned()) {
+        if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
+            continue;
+        }
+        merged.push(dir);
+    }
+    std::env::join_paths(merged).ok()
+}
+
+/// Formats a probe error for a CLI binary that was resolved on disk but whose
+/// `--version` check failed (e.g. a `#!/usr/bin/env node` launcher without `node`).
+pub fn version_check_failed_message(bin_name: &str, binary: &Path, err: &str) -> String {
+    format!(
+        "Found '{bin_name}' at {}, but `{bin_name} --version` failed: {err}",
+        binary.display()
+    )
 }
 
 /// Deterministic helper for [`resolve_cli_binary`] that accepts explicit search directories
@@ -147,12 +243,26 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Executes a CLI command with a hard timeout and returns its UTF-8 stdout on success.
+///
+/// The child runs with [`enriched_cli_path`] so script launchers can locate their interpreter.
 pub async fn run_cli_capture(
     binary: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> std::result::Result<String, String> {
+    run_cli_capture_with_path(binary, args, timeout, enriched_cli_path().as_deref()).await
+}
+
+async fn run_cli_capture_with_path(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    path_env: Option<&OsStr>,
+) -> std::result::Result<String, String> {
     let mut cmd = Command::new(binary);
+    if let Some(path) = path_env {
+        cmd.env("PATH", path);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -555,5 +665,169 @@ anthropic-vertex  claude-sonnet-4-6                               1M       128K 
         assert!(dirs.contains(&home.join(".antigravity/antigravity/bin")));
         assert!(dirs.contains(&home.join(".antigravity/bin")));
         assert!(dirs.contains(&home.join(".gemini/antigravity-cli/bin")));
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("write script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Fake `node` that prints a marker plus the launcher script path it was invoked with.
+    #[cfg(unix)]
+    fn write_fake_node(bin_dir: &Path, marker: &str) {
+        write_script(
+            &bin_dir.join("node"),
+            &format!("#!/bin/sh\necho \"{marker} $1\"\n"),
+        );
+    }
+
+    #[test]
+    fn parse_version_dir_handles_prefixes_and_rejects_aliases() {
+        assert_eq!(parse_version_dir("v24.22.1"), Some(vec![24, 22, 1]));
+        assert_eq!(parse_version_dir("22.3.0"), Some(vec![22, 3, 0]));
+        assert_eq!(parse_version_dir("latest"), None);
+        assert_eq!(parse_version_dir("lts-iron"), None);
+        assert_eq!(parse_version_dir(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_dirs_picks_pi_node_and_newest_nvm_and_skips_missing() {
+        let tmp = TempDir::new("node-dirs");
+        let home = tmp.path();
+        assert!(node_runtime_dirs(Some(home)).is_empty());
+        assert!(node_runtime_dirs(None).is_empty());
+
+        let nvm = home.join(".nvm/versions/node");
+        for v in ["v9.11.2", "v24.22.1", "v18.20.0"] {
+            std::fs::create_dir_all(nvm.join(v).join("bin")).expect("mkdir");
+        }
+        std::fs::create_dir_all(nvm.join("v99.0.0")).expect("mkdir without bin");
+        let pi_node = home.join(".local/share/pi-node/current/bin");
+        std::fs::create_dir_all(&pi_node).expect("mkdir");
+        let mise = home.join(".local/share/mise/installs/node");
+        std::fs::create_dir_all(mise.join("22.3.0/bin")).expect("mkdir");
+        std::fs::create_dir_all(mise.join("latest/bin")).expect("mkdir");
+
+        let dirs = node_runtime_dirs(Some(home));
+        assert_eq!(
+            dirs,
+            vec![pi_node, nvm.join("v24.22.1/bin"), mise.join("22.3.0/bin")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enriched_cli_path_preserves_existing_order_and_dedups() {
+        let tmp = TempDir::new("enriched");
+        let home = tmp.path();
+        let local_bin = home.join(".local/bin");
+        let nvm_bin = home.join(".nvm/versions/node/v24.0.0/bin");
+        std::fs::create_dir_all(&local_bin).expect("mkdir");
+        std::fs::create_dir_all(&nvm_bin).expect("mkdir");
+
+        let existing = std::env::join_paths([PathBuf::from("/custom/first"), local_bin.clone()])
+            .expect("join");
+        let merged = enriched_cli_path_with(Some(&existing), Some(home)).expect("merged");
+        let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+
+        assert_eq!(dirs[0], PathBuf::from("/custom/first"));
+        assert_eq!(dirs[1], local_bin);
+        assert_eq!(dirs.iter().filter(|d| **d == local_bin).count(), 1);
+        assert!(dirs.contains(&nvm_bin));
+        // Missing optional dirs are not appended.
+        assert!(!dirs.contains(&home.join(".bun/bin")));
+        assert!(!dirs.contains(&home.join(".local/share/pi-node/current/bin")));
+
+        // No inherited PATH still yields the discovered dirs.
+        let merged = enriched_cli_path_with(None, Some(home)).expect("merged");
+        assert!(std::env::split_paths(&merged).any(|d| d == nvm_bin));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_node_launcher_runs_with_node_only_under_nvm_or_pi_node() {
+        let tmp = TempDir::new("env-node");
+        let empty_path_dir = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_path_dir).expect("mkdir");
+        let launcher = tmp.path().join("app/bin/pi");
+        write_script(&launcher, "#!/usr/bin/env node\nconsole.log('1.12.0');\n");
+
+        // Without any node on PATH, `env` fails and the stderr is surfaced.
+        let err = run_cli_capture_with_path(
+            &launcher,
+            &["--version"],
+            CLI_PROBE_TIMEOUT,
+            Some(empty_path_dir.as_os_str()),
+        )
+        .await
+        .expect_err("node is not reachable");
+        assert!(err.contains("node"), "unexpected error: {err}");
+
+        // node only under nvm.
+        let nvm_home = tmp.path().join("home-nvm");
+        write_fake_node(
+            &nvm_home.join(".nvm/versions/node/v24.22.1/bin"),
+            "nvm-node",
+        );
+        let path = merge_path_dirs(
+            Some(empty_path_dir.as_os_str()),
+            &node_runtime_dirs(Some(&nvm_home)),
+        )
+        .expect("path");
+        let out =
+            run_cli_capture_with_path(&launcher, &["--version"], CLI_PROBE_TIMEOUT, Some(&path))
+                .await
+                .expect("launcher runs via nvm node");
+        assert!(out.starts_with("nvm-node "), "unexpected output: {out}");
+        assert!(out.contains(launcher.to_str().expect("utf8")));
+
+        // node only in Pi's bundled pi-node dir, which takes priority over nvm.
+        let pi_home = tmp.path().join("home-pi");
+        write_fake_node(&pi_home.join(".local/share/pi-node/current/bin"), "pi-node");
+        write_fake_node(&pi_home.join(".nvm/versions/node/v24.22.1/bin"), "nvm-node");
+        let path = merge_path_dirs(
+            Some(empty_path_dir.as_os_str()),
+            &node_runtime_dirs(Some(&pi_home)),
+        )
+        .expect("path");
+        let out =
+            run_cli_capture_with_path(&launcher, &["--version"], CLI_PROBE_TIMEOUT, Some(&path))
+                .await
+                .expect("launcher runs via pi-node");
+        assert!(out.starts_with("pi-node "), "unexpected output: {out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_node_launcher_version_failure_reports_path_and_stderr() {
+        let tmp = TempDir::new("env-node-fail");
+        let home = tmp.path().join("home");
+        let node_bin = home.join(".nvm/versions/node/v24.22.1/bin");
+        write_script(
+            &node_bin.join("node"),
+            "#!/bin/sh\necho 'SyntaxError: unsupported engine' >&2\nexit 1\n",
+        );
+        let launcher = tmp.path().join("app/bin/pi");
+        write_script(&launcher, "#!/usr/bin/env node\n");
+
+        let path = merge_path_dirs(None, &node_runtime_dirs(Some(&home))).expect("path");
+        let err =
+            run_cli_capture_with_path(&launcher, &["--version"], CLI_PROBE_TIMEOUT, Some(&path))
+                .await
+                .expect_err("version check fails");
+        assert_eq!(err, "SyntaxError: unsupported engine");
+
+        let msg = version_check_failed_message("pi", &launcher, &err);
+        assert_eq!(
+            msg,
+            format!(
+                "Found 'pi' at {}, but `pi --version` failed: SyntaxError: unsupported engine",
+                launcher.display()
+            )
+        );
     }
 }

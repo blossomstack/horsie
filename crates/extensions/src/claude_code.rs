@@ -1,7 +1,7 @@
 use crate::claude_code_gate::{ClaudeCodeGatePluginDir, ClaudeCodePreToolUseGate};
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, discover_local_claude_models, parse_claude_version, resolve_cli_binary,
-    run_cli_capture,
+    run_cli_capture, version_check_failed_message,
 };
 use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::plugins::{EphemeralPluginDir, materialize_ephemeral_plugins_for_session};
@@ -643,7 +643,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
                 version: None,
                 discovered_models,
                 default_model,
-                error: Some(err),
+                error: Some(version_check_failed_message("claude", &binary_path, &err)),
             },
         }
     }

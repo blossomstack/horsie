@@ -1,6 +1,7 @@
 use crate::claude_code::ExternalAgentConfigResolver;
 use crate::cli_probe::{
-    CLI_PROBE_TIMEOUT, parse_pi_list_models, parse_pi_version, resolve_cli_binary, run_cli_capture,
+    CLI_PROBE_TIMEOUT, enriched_cli_path, parse_pi_list_models, parse_pi_version,
+    resolve_cli_binary, run_cli_capture, version_check_failed_message,
 };
 use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
@@ -414,7 +415,7 @@ impl AgentRuntime for PiAgentRuntime {
                 version: None,
                 discovered_models,
                 default_model,
-                error: Some(err),
+                error: Some(version_check_failed_message("pi", &binary_path, &err)),
             },
         }
     }
@@ -523,6 +524,9 @@ impl AgentRuntime for PiAgentRuntime {
             .filter(|s| !s.trim().is_empty());
 
         let mut cmd = Command::new(&binary);
+        if let Some(path) = enriched_cli_path() {
+            cmd.env("PATH", path);
+        }
         cmd.current_dir(&config.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
