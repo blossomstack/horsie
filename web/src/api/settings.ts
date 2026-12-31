@@ -101,7 +101,14 @@ export interface UpdateSettingsRequest {
 
 // ---- Provider Configs ----
 
-export type ProviderKind = "Vertex" | "OpenAi" | "Anthropic" | "CustomOpenAi";
+export type ProviderKind = "Vertex" | "OpenAi" | "Anthropic" | "CustomOpenAi" | "CustomAnthropic";
+
+/** Which API an added provider speaks. */
+export type CustomProviderKind = "OpenAi" | "Anthropic";
+/** How an Anthropic-compatible provider sends its key: `x-api-key` or `Authorization: Bearer`. */
+export type AnthropicAuthStyle = "ApiKey" | "Bearer";
+/** Extended-thinking request shape an Anthropic-compatible provider accepts. */
+export type AnthropicThinkingMode = "Adaptive" | "Budget" | "Off";
 
 export interface ProviderConfig {
   id: string;
@@ -115,6 +122,10 @@ export interface ProviderConfig {
   location?: string;
   includeThoughts?: boolean;
   adcStatus?: string;
+  /** Anthropic-compatible providers only. */
+  authStyle?: AnthropicAuthStyle;
+  thinkingMode?: AnthropicThinkingMode;
+  promptCaching?: boolean;
 }
 
 export interface ProviderConfigListResponse {
@@ -129,6 +140,9 @@ export interface UpdateProviderConfigRequest {
   location?: string;
   includeThoughts?: boolean;
   models?: string[];
+  authStyle?: AnthropicAuthStyle;
+  thinkingMode?: AnthropicThinkingMode;
+  promptCaching?: boolean;
 }
 
 export interface DiscoverModelsResponse {
@@ -271,10 +285,11 @@ export function updateProviderConfig(
 export function createCustomProvider(
   api: HorsieApiClient,
   name?: string,
+  kind?: CustomProviderKind,
 ): Promise<ProviderConfig> {
   return api.request<ProviderConfig>("/api/v1/provider-configs", {
     method: "POST",
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, kind }),
   });
 }
 

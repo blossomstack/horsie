@@ -9,7 +9,11 @@ import {
   removeProviderModel,
   testProviderAuth,
   updateProviderConfig,
+  type AnthropicAuthStyle,
+  type AnthropicThinkingMode,
+  type CustomProviderKind,
   type ProviderConfig,
+  type ProviderKind,
   type UpdateProviderConfigRequest,
 } from "../../api/settings";
 import { useAppStore } from "../../state";
@@ -35,7 +39,20 @@ interface ProviderDraft {
   projectId: string;
   location: string;
   includeThoughts: boolean;
+  authStyle: AnthropicAuthStyle;
+  thinkingMode: AnthropicThinkingMode;
+  promptCaching: boolean;
 }
+
+const KIND_LABELS: Record<ProviderKind, string> = {
+  Vertex: "Google Vertex AI",
+  OpenAi: "OpenAI-compatible",
+  Anthropic: "Anthropic",
+  CustomOpenAi: "OpenAI-compatible",
+  CustomAnthropic: "Anthropic-compatible",
+};
+
+const isCustomKind = (kind: ProviderKind) => kind === "CustomOpenAi" || kind === "CustomAnthropic";
 
 export function createProviderDraft(p: ProviderConfig): ProviderDraft {
   return {
@@ -45,6 +62,9 @@ export function createProviderDraft(p: ProviderConfig): ProviderDraft {
     projectId: p.projectId ?? "",
     location: p.location ?? "",
     includeThoughts: p.includeThoughts ?? false,
+    authStyle: p.authStyle ?? "ApiKey",
+    thinkingMode: p.thinkingMode ?? "Off",
+    promptCaching: p.promptCaching ?? false,
   };
 }
 
@@ -68,6 +88,10 @@ export function rebaseProviderDraft(
     location: draft.location === base.location ? fresh.location : draft.location,
     includeThoughts:
       draft.includeThoughts === base.includeThoughts ? fresh.includeThoughts : draft.includeThoughts,
+    authStyle: draft.authStyle === base.authStyle ? fresh.authStyle : draft.authStyle,
+    thinkingMode: draft.thinkingMode === base.thinkingMode ? fresh.thinkingMode : draft.thinkingMode,
+    promptCaching:
+      draft.promptCaching === base.promptCaching ? fresh.promptCaching : draft.promptCaching,
   };
 }
 
@@ -77,7 +101,12 @@ export function buildProviderUpdate(
   d: ProviderDraft,
 ): UpdateProviderConfigRequest | null {
   const req: UpdateProviderConfigRequest = {};
-  if (p.kind === "CustomOpenAi" && d.name.trim() && d.name.trim() !== p.name) req.name = d.name.trim();
+  if (isCustomKind(p.kind) && d.name.trim() && d.name.trim() !== p.name) req.name = d.name.trim();
+  if (p.kind === "CustomAnthropic") {
+    if (d.authStyle !== (p.authStyle ?? "ApiKey")) req.authStyle = d.authStyle;
+    if (d.thinkingMode !== (p.thinkingMode ?? "Off")) req.thinkingMode = d.thinkingMode;
+    if (d.promptCaching !== (p.promptCaching ?? false)) req.promptCaching = d.promptCaching;
+  }
   if (d.baseUrl.trim() !== p.baseUrl) req.baseUrl = d.baseUrl.trim();
   if (d.apiKey.trim()) req.apiKey = d.apiKey.trim();
   if (p.kind === "Vertex") {
@@ -93,7 +122,7 @@ export function ProvidersTab({ onProvidersChanged }: { onProvidersChanged?: () =
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState<CustomProviderKind | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -117,17 +146,17 @@ export function ProvidersTab({ onProvidersChanged }: { onProvidersChanged?: () =
     onProvidersChanged?.();
   };
 
-  const onCreate = async () => {
-    setCreating(true);
+  const onCreate = async (kind: CustomProviderKind) => {
+    setCreating(kind);
     setError(null);
     try {
-      const created = await createCustomProvider(api);
+      const created = await createCustomProvider(api, undefined, kind);
       setProviders((prev) => [...prev, created]);
       onProvidersChanged?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to add provider");
     } finally {
-      setCreating(false);
+      setCreating(null);
     }
   };
 
@@ -142,9 +171,25 @@ export function ProvidersTab({ onProvidersChanged }: { onProvidersChanged?: () =
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh
             </button>
-            <button type="button" className={BTN_PRIMARY} onClick={() => void onCreate()} disabled={creating}>
+            <button
+              type="button"
+              className={BTN_PRIMARY}
+              onClick={() => void onCreate("OpenAi")}
+              disabled={creating !== null}
+              title="Add an OpenAI-compatible endpoint (Ollama, OpenRouter, vLLM…)"
+            >
               <Plus className="h-3.5 w-3.5" />
-              Custom Provider
+              OpenAI-compatible
+            </button>
+            <button
+              type="button"
+              className={BTN_PRIMARY}
+              onClick={() => void onCreate("Anthropic")}
+              disabled={creating !== null}
+              title="Add an Anthropic Messages API endpoint (Kimi, GLM, DeepSeek, LiteLLM…)"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Anthropic-compatible
             </button>
           </>
         }
@@ -245,7 +290,7 @@ function ProviderCard({
   return (
     <SettingsCard
       title={provider.name}
-      description={`${provider.kind}${provider.baseUrl ? ` · ${provider.baseUrl}` : ""}`}
+      description={`${KIND_LABELS[provider.kind] ?? provider.kind}${provider.baseUrl ? ` · ${provider.baseUrl}` : ""}`}
       badge={
         <>
           {provider.active ? (
@@ -278,7 +323,7 @@ function ProviderCard({
             {busy === "test" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
             Test
           </button>
-          {provider.kind === "CustomOpenAi" && (
+          {isCustomKind(provider.kind) && (
             <button
               type="button"
               className={BTN_DANGER}
@@ -303,7 +348,7 @@ function ProviderCard({
         {notice && <InlineBanner tone="success" message={notice} onDismiss={() => setNotice(null)} />}
 
         <div className="grid gap-3 sm:grid-cols-2">
-          {provider.kind === "CustomOpenAi" && (
+          {isCustomKind(provider.kind) && (
             <FieldLabel label="Name" htmlFor={`${idp}-name`}>
               <input
                 id={`${idp}-name`}
@@ -319,7 +364,11 @@ function ProviderCard({
                 id={`${idp}-url`}
                 className={INPUT_CLASS}
                 value={draft.baseUrl}
-                placeholder="https://api.example.com/v1"
+                placeholder={
+                  provider.kind === "CustomAnthropic"
+                    ? "https://api.example.com/anthropic (without /v1)"
+                    : "https://api.example.com/v1"
+                }
                 onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
               />
             </FieldLabel>
@@ -363,6 +412,48 @@ function ProviderCard({
             </>
           )}
         </div>
+
+        {provider.kind === "CustomAnthropic" && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FieldLabel label="Auth header" hint="How the API key is sent" htmlFor={`${idp}-auth`}>
+              <select
+                id={`${idp}-auth`}
+                className={INPUT_CLASS}
+                value={draft.authStyle}
+                onChange={(e) => setDraft({ ...draft, authStyle: e.target.value as AnthropicAuthStyle })}
+              >
+                <option value="ApiKey">x-api-key (Anthropic default)</option>
+                <option value="Bearer">Authorization: Bearer</option>
+              </select>
+            </FieldLabel>
+            <FieldLabel
+              label="Extended thinking"
+              hint="Only turn on what the service supports"
+              htmlFor={`${idp}-thinking`}
+            >
+              <select
+                id={`${idp}-thinking`}
+                className={INPUT_CLASS}
+                value={draft.thinkingMode}
+                onChange={(e) =>
+                  setDraft({ ...draft, thinkingMode: e.target.value as AnthropicThinkingMode })
+                }
+              >
+                <option value="Off">Off</option>
+                <option value="Budget">Budget (thinking.budget_tokens)</option>
+                <option value="Adaptive">Adaptive (current Claude models)</option>
+              </select>
+            </FieldLabel>
+            <label className="flex items-center gap-2.5 text-[0.78125rem] text-[var(--text-secondary)]">
+              <ToggleSwitch
+                ariaLabel={`Prompt caching for ${provider.name}`}
+                checked={draft.promptCaching}
+                onChange={(v) => setDraft({ ...draft, promptCaching: v })}
+              />
+              Prompt caching (send cache_control breakpoints)
+            </label>
+          </div>
+        )}
 
         {(provider.kind === "Vertex" || provider.includeThoughts !== undefined) && (
           <label className="flex items-center gap-2.5 text-[0.78125rem] text-[var(--text-secondary)]">
