@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import type { Session } from "../../api";
 import { createSpaceIssue, getSpaceBoard, type Issue } from "../../api/issues";
-import { listSpacePages, type PageSummary } from "../../api/settings";
+import { listSpacePages, type PageSummary } from "../../api/pages";
 import { BotAvatar } from "../../components/BotAvatar";
 import { getRouteSpaceId, useAppStore, useRouter } from "../../state";
 import { SETTINGS_TAB_META } from "../settings/settingsLogic";
@@ -76,7 +76,7 @@ export function QuickSwitcher() {
       ).then((lists) => lists.flat()),
       Promise.all(
         spaceIds.map((id) =>
-          listSpacePages(api, id)
+          listSpacePages(id, undefined, api)
             .then((r) => r.pages)
             .catch(() => [] as PageSummary[]),
         ),

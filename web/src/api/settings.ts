@@ -226,28 +226,6 @@ export interface SecretPolicyListResponse {
   policies: SecretPolicy[];
 }
 
-// ---- Pages summary (for Quick Switcher) ----
-
-export interface PageSummary {
-  id: string;
-  spaceId: string;
-  sessionId: string;
-  title: string;
-  summary: string;
-  status: "Open" | "Submitted" | "Archived";
-  version: number;
-  sectionCount: number;
-  choiceCount: number;
-  answeredCount: number;
-  submittedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface PageListResponse {
-  pages: PageSummary[];
-}
-
 // ---- API Helpers ----
 
 export function getSettings(api: HorsieApiClient): Promise<FullSettings> {
@@ -488,13 +466,4 @@ export function listSecretPolicies(
   api: HorsieApiClient,
 ): Promise<SecretPolicyListResponse> {
   return api.request<SecretPolicyListResponse>("/api/v1/secrets/policies");
-}
-
-export function listSpacePages(
-  api: HorsieApiClient,
-  spaceId: string,
-): Promise<PageListResponse> {
-  return api.request<PageListResponse>(
-    `/api/v1/spaces/${encodeURIComponent(spaceId)}/pages`,
-  );
 }
