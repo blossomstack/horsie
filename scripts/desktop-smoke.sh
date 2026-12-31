@@ -58,6 +58,10 @@ while :; do
 done
 echo "health: $body"
 
+# computer_control is macOS-only, so it must not be offered here.
+printf '%s' "$body" | grep -q '"computerControl"[[:space:]]*:[[:space:]]*false' \
+  || fail "computerControl should be false off macOS"
+
 # Unauthenticated requests must still be refused on the listener.
 code="$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)"
 [[ "$code" == "401" ]] || fail "expected 401 without a token, got $code"

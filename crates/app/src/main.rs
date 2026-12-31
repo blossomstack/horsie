@@ -607,6 +607,19 @@ fn build_local_server_starter(
     )
 }
 
+/// Desktop-only engine extensions. `computer_control` is macOS-only (#HorsieDev/211): on other
+/// OSes every action would fail, so the tool isn't offered and `/health` reports it unavailable.
+fn platform_extensions(store: &Arc<SessionStore>) -> Vec<Arc<dyn horsie_core::Extension>> {
+    #[cfg(target_os = "macos")]
+    return vec![Arc::new(ComputerControlExtension::new(store.clone()))];
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = store;
+        tracing::info!("computer_control is macOS-only; not registering it on this OS");
+        Vec::new()
+    }
+}
+
 /// The in-process engine behind Local mode's embedded server.
 struct LocalEngine {
     extensions: Arc<ExtensionHost>,
@@ -631,7 +644,7 @@ fn build_local_engine(
         store.clone(),
         metrics,
         admin_ctx.clone(),
-        vec![Arc::new(ComputerControlExtension::new(store.clone()))],
+        platform_extensions(&store),
     )
     .expect("failed to register engine extensions");
 
