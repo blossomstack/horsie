@@ -237,6 +237,16 @@ impl TiAdminContext {
             .expect("server_state rwlock poisoned") = Some(state);
     }
 
+    /// True only when `session_id` resolves to the built-in root bot (`CallerScope::RootAdmin`),
+    /// accepting both the canonical and legacy root session IDs.
+    pub fn is_root_admin_session(&self, session_id: &str) -> bool {
+        self.store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin())
+    }
+
     pub fn server_state(&self) -> Option<Arc<ServerState>> {
         self.server_state
             .read()

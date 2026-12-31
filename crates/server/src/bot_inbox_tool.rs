@@ -2915,16 +2915,13 @@ mod tests {
         // Bot backing sessions can no longer be archived (#HorsieDev/181 I-2), but legacy DBs may
         // still contain archived ones; simulate that state directly.
         assert!(store.archive_session(&bot.session_id).is_err());
-        let status = std::process::Command::new("sqlite3")
-            .arg(horsie_core::resolve_db_path(&dir))
-            .arg(format!(
-                "UPDATE sessions SET archived_at = '{}' WHERE id = '{}';",
-                Utc::now().to_rfc3339(),
-                bot.session_id
-            ))
-            .status()
-            .expect("run sqlite3");
-        assert!(status.success(), "sqlite3 update failed");
+        rusqlite::Connection::open(horsie_core::resolve_db_path(&dir))
+            .expect("open sqlite db")
+            .execute(
+                "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
+                rusqlite::params![Utc::now().to_rfc3339(), bot.session_id],
+            )
+            .expect("simulate archived bot session");
         assert!(
             claim_bot_inbox_wakeup(
                 &store,

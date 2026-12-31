@@ -1860,31 +1860,16 @@ impl McpManager {
 
     /// Resolves `(scope_id, plugins_dir)` for `session_id` with strict space vs. bot isolation.
     pub fn resolve_session_scope(&self, session_id: &str) -> Option<(String, PathBuf)> {
-        let identity = self.store.resolve_session_identity(session_id).ok().flatten()?;
-        match identity.role {
-            horsie_core::SessionRole::BuiltinRootBot { bot_id }
-            | horsie_core::SessionRole::SpaceMaintainer { bot_id, .. }
-            | horsie_core::SessionRole::LegacyBot { bot_id, .. } => Some((
+        Some(match self.store.session_plugin_profile_owner(session_id)? {
+            horsie_core::PluginProfileOwner::Bot { bot_id } => (
                 mcp_bot_scope_id(&bot_id),
                 self.store.bot_plugins_dir(&bot_id),
-            )),
-            horsie_core::SessionRole::CodingSession { space_id } => Some((
+            ),
+            horsie_core::PluginProfileOwner::Space { space_id } => (
                 mcp_space_scope_id(&space_id),
                 self.store.space_plugins_dir(&space_id),
-            )),
-            horsie_core::SessionRole::Subagent { parent_role, .. } => match parent_role {
-                horsie_core::ParentSessionRole::BuiltinRootBot { bot_id }
-                | horsie_core::ParentSessionRole::SpaceMaintainer { bot_id, .. }
-                | horsie_core::ParentSessionRole::LegacyBot { bot_id, .. } => Some((
-                    mcp_bot_scope_id(&bot_id),
-                    self.store.bot_plugins_dir(&bot_id),
-                )),
-                horsie_core::ParentSessionRole::CodingSession { space_id } => Some((
-                    mcp_space_scope_id(&space_id),
-                    self.store.space_plugins_dir(&space_id),
-                )),
-            },
-        }
+            ),
+        })
     }
 
     /// Ensures all enabled `.mcp.json` servers in `plugins_dir` are connected and cached,

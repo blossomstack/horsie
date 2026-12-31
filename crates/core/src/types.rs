@@ -1097,6 +1097,15 @@ pub enum CallerScope {
     LegacyBotOnly { space_id: String, bot_id: String },
 }
 
+/// Owner of the plugin profile (skills, agents, hooks, `.mcp.json`) a session loads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginProfileOwner {
+    /// `bot:<bot_id>` profile.
+    Bot { bot_id: String },
+    /// `space:<space_id>` profile.
+    Space { space_id: String },
+}
+
 /// Single DB-backed session identity resolved from `SessionStore`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIdentity {
@@ -1139,6 +1148,33 @@ impl SessionIdentity {
                     space_id: space_id.clone(),
                     bot_id: bot_id.clone(),
                 },
+            },
+        }
+    }
+
+    /// Plugin profile owner with strict bot vs. space isolation: bot backing sessions and
+    /// subagents of any bot load `bot:<bot_id>`; coding sessions and their subagents load
+    /// `space:<space_id>`. A legacy-bot subagent NEVER resolves to its row's (root) space.
+    pub fn plugin_profile_owner(&self) -> PluginProfileOwner {
+        match &self.role {
+            SessionRole::BuiltinRootBot { bot_id }
+            | SessionRole::SpaceMaintainer { bot_id, .. }
+            | SessionRole::LegacyBot { bot_id, .. }
+            | SessionRole::Subagent {
+                parent_role:
+                    ParentSessionRole::BuiltinRootBot { bot_id }
+                    | ParentSessionRole::SpaceMaintainer { bot_id, .. }
+                    | ParentSessionRole::LegacyBot { bot_id, .. },
+                ..
+            } => PluginProfileOwner::Bot {
+                bot_id: bot_id.clone(),
+            },
+            SessionRole::CodingSession { space_id }
+            | SessionRole::Subagent {
+                parent_role: ParentSessionRole::CodingSession { space_id },
+                ..
+            } => PluginProfileOwner::Space {
+                space_id: space_id.clone(),
             },
         }
     }

@@ -622,7 +622,7 @@ fn evaluate_regular_session_tool_call(
 
 /// Returns `Some(reason)` if `resolved` is a protected path inside Ti's `<data_dir>` that
 /// `session_id` is NOT allowed to mutate without explicit user approval.
-fn check_protected_ti_data_path(
+pub(crate) fn check_protected_ti_data_path(
     store: &SessionStore,
     session_id: &str,
     resolved: &Path,
@@ -661,9 +661,18 @@ fn check_protected_ti_data_path(
         ));
     }
 
-    // Regular coding session belonging to a space:
-    if let Ok(Some(meta)) = store.get_session(session_id) {
-        let own_custom = store.space_custom_plugins_dir(&meta.space_id);
+    // Regular coding session (or subagent) scoped to a space via its resolved identity. A
+    // legacy-bot subagent (`LegacyBotOnly`) never inherits its row's (root) space.
+    let coding_space_id = store
+        .resolve_session_identity(session_id)
+        .ok()
+        .flatten()
+        .and_then(|identity| match identity.caller_scope() {
+            horsie_core::CallerScope::SpaceCoding { space_id } => Some(space_id),
+            _ => None,
+        });
+    if let Some(space_id) = coding_space_id {
+        let own_custom = store.space_custom_plugins_dir(&space_id);
         if is_plugin_hooks_target(resolved, Some(&own_custom), store.data_dir()) {
             return Some(format!(
                 "Modifying plugin hooks in Horsie data directory requires approval: {}",
@@ -672,12 +681,12 @@ fn check_protected_ti_data_path(
         }
 
         // 1. Own workspace (<data_dir>/workspaces/<space_id>/...)
-        let own_workspace = store.workspace_dir(&meta.space_id);
+        let own_workspace = store.workspace_dir(&space_id);
         if is_within_dir(resolved, &own_workspace) {
             return None;
         }
         // 2. Own space memory (<data_dir>/spaces/<space_id>/memory/...)
-        let own_space_mem = store.space_memory_dir(&meta.space_id);
+        let own_space_mem = store.space_memory_dir(&space_id);
         if is_within_dir(resolved, &own_space_mem) {
             return None;
         }

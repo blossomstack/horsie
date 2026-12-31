@@ -21,7 +21,6 @@ use horsie_core::{
     Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use horsie_extensions::BUILTIN_TI_SESSION_ID;
 
 pub const TI_SERVER_STATUS_TOOL_NAME: &str = "horsie_server_status";
 pub const TI_SERVER_CONTROL_TOOL_NAME: &str = "horsie_server_control";
@@ -748,7 +747,7 @@ impl Tool for TiServerStatusTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        if ctx.session_id != BUILTIN_TI_SESSION_ID {
+        if !self.admin.is_root_admin_session(&ctx.session_id) {
             return Ok(ToolResult::error(&call.id, &call.name, ONLY_TI_BOT_MSG));
         }
         let Some(state) = self.admin.server_state() else {
@@ -863,7 +862,7 @@ impl Tool for TiServerControlTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        if ctx.session_id != BUILTIN_TI_SESSION_ID {
+        if !self.admin.is_root_admin_session(&ctx.session_id) {
             return Ok(ToolResult::error(&call.id, &call.name, ONLY_TI_BOT_MSG));
         }
         let Some(state) = self.admin.server_state() else {

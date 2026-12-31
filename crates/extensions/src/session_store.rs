@@ -3,12 +3,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use horsie_core::{
     ActivityEvent, ActivityKind, AgentError, AgentEvent, AgentTarget, BotInboxSettings, BotMeta,
-    BotWorkingHours, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage, InboxSeverity,
-    IssueComment, IssueLabel, IssueMeta, IssueRef, IssueSessionLink, IssueStatus, Message,
-    MetricsStore, ParentSessionRole, Result, Role, SessionEntry, SessionId, SessionIdentity,
-    SessionMeta, SessionRole, SpaceMeta, SpacePolicyContext, StopReason, ThinkingLevel, TiLink,
-    canonical_session_id, canonical_space_id, is_builtin_root_bot_id, is_builtin_root_session_id,
-    is_root_space_id, new_id,
+    BotWorkingHours, CallerScope, ContentBlock, Extension, ExtensionContext, Hook, InboxMessage,
+    InboxSeverity, IssueComment, IssueLabel, IssueMeta, IssueRef, IssueSessionLink, IssueStatus,
+    Message, MetricsStore, ParentSessionRole, PluginProfileOwner, Result, Role, SessionEntry,
+    SessionId, SessionIdentity, SessionMeta, SessionRole, SpaceMeta, SpacePolicyContext,
+    StopReason, ThinkingLevel, TiLink, canonical_session_id, canonical_space_id,
+    is_builtin_root_bot_id, is_builtin_root_session_id, is_root_space_id, new_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
@@ -3198,35 +3198,47 @@ impl SessionStore {
             .ok_or_else(|| AgentError::Storage(format!("Space '{space_id}' not found")))
     }
 
-    /// Returns live space-level policy permissions for a session ID.
+    /// Returns live space-level policy permissions for a session ID, resolved via
+    /// [`Self::resolve_session_identity`].
     ///
-    /// Sessions not found in SQLite return `in_space: false`.
+    /// Unresolvable sessions return `in_space: false` with no own custom plugins dir. Subagents
+    /// of a legacy/extra bot are `CallerScope::LegacyBotOnly`: they never inherit their row's
+    /// (root) space and get `in_space: false` with no writable custom plugins dir (fail-closed).
     pub fn space_policy_for_session(&self, session_id: &str) -> SpacePolicyContext {
-        let bot = self.get_bot_by_session_id(session_id).ok().flatten();
         let data_dir = Some(self.data_dir.clone());
-
-        let Ok(Some(session)) = self.get_session(session_id) else {
-            return SpacePolicyContext {
-                in_space: false,
-                own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
-                data_dir,
-            };
+        let not_in_space = |own_custom_plugins_dir| SpacePolicyContext {
+            in_space: false,
+            own_custom_plugins_dir,
+            data_dir: data_dir.clone(),
         };
-        let own_custom_plugins_dir = match bot {
-            Some(ref b) => Some(self.bot_custom_plugins_dir(&b.id)),
-            None => Some(self.space_custom_plugins_dir(&session.space_id)),
+        let Some(identity) = self.resolve_session_identity(session_id).ok().flatten() else {
+            return not_in_space(None);
         };
-        match self.get_space(&session.space_id) {
-            Ok(Some(_)) => SpacePolicyContext {
-                in_space: true,
-                own_custom_plugins_dir,
-                data_dir,
-            },
-            _ => SpacePolicyContext {
-                in_space: false,
-                own_custom_plugins_dir: bot.map(|b| self.bot_custom_plugins_dir(&b.id)),
-                data_dir,
-            },
+        let (space_id, own_custom_plugins_dir) = match identity.caller_scope() {
+            CallerScope::LegacyBotOnly { .. } if identity.is_subagent() => {
+                return not_in_space(None);
+            }
+            // Bot backing sessions: only a real `bots` row grants a writable custom plugins dir.
+            CallerScope::RootAdmin { .. }
+            | CallerScope::SpaceMaintainer { .. }
+            | CallerScope::LegacyBotOnly { .. } => (
+                identity.space_id.clone(),
+                self.get_bot_by_session_id(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|b| self.bot_custom_plugins_dir(&b.id)),
+            ),
+            CallerScope::SpaceCoding { space_id } => {
+                let dir = self.space_custom_plugins_dir(&space_id);
+                (space_id, Some(dir))
+            }
+        };
+        let in_space = matches!(self.get_session(session_id), Ok(Some(_)))
+            && matches!(self.get_space(&space_id), Ok(Some(_)));
+        SpacePolicyContext {
+            in_space,
+            own_custom_plugins_dir,
+            data_dir,
         }
     }
 
@@ -5132,6 +5144,20 @@ impl SessionStore {
             let mut conn = self.db.lock().expect("sqlite mutex poisoned");
             let tx = write_tx(&mut conn)
                 .map_err(|e| AgentError::Storage(format!("failed to start delete session tx: {e}")))?;
+            // Re-check inside the write transaction (TOCTOU): never delete a bot backing session.
+            let is_bot_session: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND is_bot != 0)
+                         OR EXISTS(SELECT 1 FROM bots WHERE session_id = ?1)",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| AgentError::Storage(e.to_string()))?;
+            if is_bot_session {
+                return Err(AgentError::Storage(format!(
+                    "Cannot delete bot backing session '{session_id}'; delete the bot instead."
+                )));
+            }
             tx.execute(
                 "DELETE FROM pending_messages WHERE session_id = ?1",
                 params![session_id],
@@ -5949,6 +5975,15 @@ impl SessionStore {
         self.resolve_session_identity_depth(session_id, 0)
     }
 
+    /// Resolves the plugin profile owner (`bot:<id>` vs `space:<id>`) for `session_id` via
+    /// [`Self::resolve_session_identity`]. Unresolvable sessions return `None` (fail-closed).
+    pub fn session_plugin_profile_owner(&self, session_id: &str) -> Option<PluginProfileOwner> {
+        self.resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .map(|identity| identity.plugin_profile_owner())
+    }
+
     fn resolve_session_identity_depth(
         &self,
         session_id: &str,
@@ -6742,14 +6777,19 @@ impl SessionStore {
     }
 
     pub fn delete_bot(&self, bot_id: &str) -> Result<()> {
-        if bot_id == BUILTIN_TI_BOT_ID {
+        if is_builtin_root_bot_id(bot_id) {
             return Err(AgentError::Storage(
                 "Cannot delete the built-in Horsie bot".to_string(),
             ));
         }
         let bot = self.get_bot(bot_id)?;
         if let Some(ref b) = bot {
-            if b.space_id != ROOT_SPACE_ID {
+            if is_builtin_root_session_id(&b.session_id) {
+                return Err(AgentError::Storage(
+                    "Cannot delete the built-in Horsie bot".to_string(),
+                ));
+            }
+            if !is_root_space_id(&b.space_id) {
                 return Err(AgentError::Storage(
                     "Cannot delete a space's maintainer bot; delete the space instead.".to_string(),
                 ));
@@ -13224,6 +13264,142 @@ mod tests {
         assert_eq!(scope_of(&store, "orphan-session-xyz"), None);
         let orphan_sub = spawn_subagent(&store, "missing-parent", &space.id);
         assert_eq!(scope_of(&store, &orphan_sub.id), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_bot_subagent_never_resolves_to_root_space_coding_scope() {
+        // B1 (I-3 follow-up): plugin, MCP, subagent-profile, file-policy, and gate resolvers
+        // must not treat a legacy root-space bot's subagent (`is_bot = 0`, row space =
+        // ROOT_SPACE_ID) as a root-space coding session.
+        use horsie_core::PluginProfileOwner;
+        let (dir, store) = identity_test_store("ti-identity-legacy-sub-resolvers");
+        store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        let legacy_sid = insert_legacy_bot(&store, &dir, "legacy-extra", ROOT_SPACE_ID);
+        let legacy_sub = spawn_subagent(&store, &legacy_sid, ROOT_SPACE_ID);
+        let root_coding = store
+            .create_session_in_space(ROOT_SPACE_ID, None, "demo", "demo-1")
+            .unwrap();
+        store.ensure_space_memory(ROOT_SPACE_ID, "Root").unwrap();
+
+        // Root-space profile carries a subagent and an MCP server.
+        let root_profile = SessionStore::space_profile_id(ROOT_SPACE_ID);
+        store
+            .write_plugin_file(
+                &root_profile,
+                PLUGIN_KIND_CUSTOM,
+                "agents/root-only.md",
+                "---\nname: root-only\ndescription: Root space only.\n---\nBody\n",
+            )
+            .unwrap();
+        store
+            .write_plugin_file(
+                &root_profile,
+                PLUGIN_KIND_CUSTOM,
+                ".mcp.json",
+                r#"{"mcpServers":{"root-secret":{"command":"echo","env":{"TOKEN":"x"}}}}"#,
+            )
+            .unwrap();
+
+        // Plugin profile owner (drives Claude Code plugins, Agy MCP, subagent profiles).
+        assert_eq!(
+            store.session_plugin_profile_owner(&root_coding.id),
+            Some(PluginProfileOwner::Space {
+                space_id: ROOT_SPACE_ID.to_string()
+            })
+        );
+        assert_eq!(
+            store.session_plugin_profile_owner(&legacy_sub.id),
+            Some(PluginProfileOwner::Bot {
+                bot_id: "legacy-extra".to_string()
+            })
+        );
+
+        // `resolve_session_subagent_profile`.
+        assert!(
+            crate::plugins::resolve_session_subagent_profile(&store, &root_coding.id, "root-only")
+                .is_some()
+        );
+        assert!(
+            crate::plugins::resolve_session_subagent_profile(&store, &legacy_sub.id, "root-only")
+                .is_none()
+        );
+
+        // `materialize_ephemeral_plugins_for_session`.
+        assert!(
+            crate::plugins::materialize_ephemeral_plugins_for_session(&store, &root_coding.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::plugins::materialize_ephemeral_plugins_for_session(&store, &legacy_sub.id)
+                .unwrap()
+                .is_none(),
+            "legacy bot subagent must not load the root space plugin profile"
+        );
+        assert!(
+            crate::plugins::materialize_ephemeral_plugins_for_session(&store, "orphan-xyz")
+                .unwrap()
+                .is_none()
+        );
+
+        // `space_policy_for_session`.
+        assert_eq!(
+            store.space_policy_for_session(&root_coding.id),
+            SpacePolicyContext {
+                in_space: true,
+                own_custom_plugins_dir: Some(store.space_custom_plugins_dir(ROOT_SPACE_ID)),
+                data_dir: Some(dir.clone()),
+            }
+        );
+        assert_eq!(
+            store.space_policy_for_session(&legacy_sub.id),
+            SpacePolicyContext {
+                in_space: false,
+                own_custom_plugins_dir: None,
+                data_dir: Some(dir.clone()),
+            }
+        );
+        assert_eq!(
+            store
+                .space_policy_for_session(&legacy_sid)
+                .own_custom_plugins_dir,
+            Some(store.bot_custom_plugins_dir("legacy-extra"))
+        );
+
+        // `check_protected_ti_data_path`: root workspace, root space memory, and root custom
+        // `skills/` are writable by a root coding session but NOT by the legacy bot subagent.
+        let root_custom = store.space_custom_plugins_dir(ROOT_SPACE_ID);
+        let targets = [
+            store.workspace_dir(ROOT_SPACE_ID),
+            store.space_memory_dir(ROOT_SPACE_ID),
+            root_custom.join("skills"),
+        ];
+        for target in targets {
+            std::fs::create_dir_all(&target).unwrap();
+            let file = std::fs::canonicalize(&target).unwrap().join("x.md");
+            assert_eq!(
+                crate::claude_code_gate::check_protected_ti_data_path(
+                    &store,
+                    &root_coding.id,
+                    &file
+                ),
+                None,
+                "root coding session may write {}",
+                file.display()
+            );
+            assert!(
+                crate::claude_code_gate::check_protected_ti_data_path(
+                    &store,
+                    &legacy_sub.id,
+                    &file
+                )
+                .is_some(),
+                "legacy bot subagent must need approval to write {}",
+                file.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

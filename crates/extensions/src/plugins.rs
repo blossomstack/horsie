@@ -27,8 +27,8 @@ use crate::skills::{
 };
 use async_trait::async_trait;
 use horsie_core::{
-    AgentEvent, Extension, ExtensionContext, Hook, HookAction, Message, Result, Role, SessionMeta,
-    SubagentProfile, ToolCall, ToolResult,
+    AgentEvent, Extension, ExtensionContext, Hook, HookAction, Message, PluginProfileOwner, Result,
+    Role, SessionMeta, SubagentProfile, ToolCall, ToolResult,
 };
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -761,12 +761,14 @@ pub fn resolve_session_subagent_profile(
         return None;
     }
 
-    let subagents = if let Ok(Some(bot)) = store.get_bot_by_session_id(session_id) {
-        discover_bot_session_subagents_from_store(store, &bot.id)
-    } else if let Ok(Some(meta)) = store.get_session(session_id) {
-        discover_coding_session_subagents_from_store(store, &meta.space_id)
-    } else {
-        Vec::new()
+    let subagents = match store.session_plugin_profile_owner(session_id) {
+        Some(PluginProfileOwner::Bot { bot_id }) => {
+            discover_bot_session_subagents_from_store(store, &bot_id)
+        }
+        Some(PluginProfileOwner::Space { space_id }) => {
+            discover_coding_session_subagents_from_store(store, &space_id)
+        }
+        None => Vec::new(),
     };
 
     subagents
@@ -1324,34 +1326,18 @@ impl PluginHooksHook {
     fn resolve_session_scope(&self, session_id: &str) -> Option<(String, PathBuf, Option<PathBuf>)> {
         let identity = self.store.resolve_session_identity(session_id).ok().flatten()?;
         let working_dir = Some(self.store.workspace_dir(&identity.space_id));
-        match identity.role {
-            horsie_core::SessionRole::BuiltinRootBot { bot_id }
-            | horsie_core::SessionRole::SpaceMaintainer { bot_id, .. }
-            | horsie_core::SessionRole::LegacyBot { bot_id, .. } => Some((
+        Some(match identity.plugin_profile_owner() {
+            PluginProfileOwner::Bot { bot_id } => (
                 SessionStore::bot_profile_id(&bot_id),
                 self.store.bot_plugins_dir(&bot_id),
                 working_dir,
-            )),
-            horsie_core::SessionRole::CodingSession { space_id } => Some((
+            ),
+            PluginProfileOwner::Space { space_id } => (
                 SessionStore::space_profile_id(&space_id),
                 self.store.space_plugins_dir(&space_id),
                 working_dir,
-            )),
-            horsie_core::SessionRole::Subagent { parent_role, .. } => match parent_role {
-                horsie_core::ParentSessionRole::BuiltinRootBot { bot_id }
-                | horsie_core::ParentSessionRole::SpaceMaintainer { bot_id, .. }
-                | horsie_core::ParentSessionRole::LegacyBot { bot_id, .. } => Some((
-                    SessionStore::bot_profile_id(&bot_id),
-                    self.store.bot_plugins_dir(&bot_id),
-                    working_dir,
-                )),
-                horsie_core::ParentSessionRole::CodingSession { space_id } => Some((
-                    SessionStore::space_profile_id(&space_id),
-                    self.store.space_plugins_dir(&space_id),
-                    working_dir,
-                )),
-            },
-        }
+            ),
+        })
     }
 
     async fn run_hooks_for_event(
@@ -2347,13 +2333,12 @@ pub fn materialize_ephemeral_plugins_for_session(
     store: &SessionStore,
     session_id: &str,
 ) -> Result<Option<EphemeralPluginDir>> {
-    if let Ok(Some(bot)) = store.get_bot_by_session_id(session_id) {
-        return materialize_ephemeral_plugins(store, &SessionStore::bot_profile_id(&bot.id));
-    }
-    if let Ok(Some(meta)) = store.get_session(session_id) {
-        return materialize_ephemeral_plugins(store, &SessionStore::space_profile_id(&meta.space_id));
-    }
-    Ok(None)
+    let profile_id = match store.session_plugin_profile_owner(session_id) {
+        Some(PluginProfileOwner::Bot { bot_id }) => SessionStore::bot_profile_id(&bot_id),
+        Some(PluginProfileOwner::Space { space_id }) => SessionStore::space_profile_id(&space_id),
+        None => return Ok(None),
+    };
+    materialize_ephemeral_plugins(store, &profile_id)
 }
 
 // ============================================================================

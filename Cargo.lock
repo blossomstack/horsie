@@ -3540,6 +3540,7 @@ dependencies = [
  "horsie-providers",
  "reqwest",
  "ring",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
