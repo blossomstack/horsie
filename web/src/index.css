@@ -84,6 +84,21 @@
   box-sizing: border-box;
 }
 
+/* UI text size (Settings → General, state/fontSize.ts). Sizes in the app are rem-based, so the
+   root font-size scales the whole UI. Percentages keep the browser's own default size. */
+html {
+  font-size: 100%;
+}
+html[data-font-size="small"] {
+  font-size: 87.5%;
+}
+html[data-font-size="large"] {
+  font-size: 112.5%;
+}
+html[data-font-size="xlarge"] {
+  font-size: 125%;
+}
+
 html,
 body,
 #root {
@@ -95,7 +110,7 @@ body,
 body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto,
     sans-serif;
-  font-size: 13.5px;
+  font-size: 0.84375rem; /* 13.5px at the default size */
   line-height: 1.45;
   color: var(--text-primary);
   background-color: var(--bg-canvas);
@@ -104,7 +119,7 @@ body {
   overflow: hidden;
 }
 
-/* In the base layer so utilities (`text-[13px]`, `focus:outline-none`) can override them;
+/* In the base layer so utilities (`text-[0.8125rem]`, `focus:outline-none`) can override them;
    unlayered rules would beat every Tailwind utility. */
 @layer base {
   button,

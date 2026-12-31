@@ -40,14 +40,14 @@ export function PageImageLightbox({ image, onClose }: PageImageLightboxProps) {
         className="flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#121318] text-white shadow-2xl"
       >
         <div className="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-2.5">
-          <span className="truncate text-[13px] font-medium text-white/95">
+          <span className="truncate text-[0.8125rem] font-medium text-white/95">
             {image.caption || image.alt || "Image preview"}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             <a
               href={image.url}
               download
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium text-white/85 transition-colors hover:bg-white/10 hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[0.75rem] font-medium text-white/85 transition-colors hover:bg-white/10 hover:text-white"
             >
               <Download className="h-3.5 w-3.5" />
               Download
@@ -70,7 +70,7 @@ export function PageImageLightbox({ image, onClose }: PageImageLightboxProps) {
           />
         </div>
         {image.caption && (
-          <div className="border-t border-white/10 px-4 py-2.5 text-center text-[12.5px] text-white/75">
+          <div className="border-t border-white/10 px-4 py-2.5 text-center text-[0.78125rem] text-white/75">
             {image.caption}
           </div>
         )}

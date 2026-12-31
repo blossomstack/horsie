@@ -77,10 +77,10 @@ export function AskUserCard({ request, onSubmit }: AskUserCardProps) {
           <HelpCircle className="h-3.5 w-3.5" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--accent-text)]">
+          <div className="text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--accent-text)]">
             Question from agent
           </div>
-          <p className="mt-1 text-[13.5px] font-medium leading-[1.5] text-[var(--text-primary)] whitespace-pre-wrap">
+          <p className="mt-1 text-[0.84375rem] font-medium leading-[1.5] text-[var(--text-primary)] whitespace-pre-wrap">
             {request.prompt}
           </p>
         </div>
@@ -123,11 +123,11 @@ export function AskUserCard({ request, onSubmit }: AskUserCardProps) {
                   )}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                  <span className="block text-[0.8125rem] font-medium text-[var(--text-primary)]">
                     {opt.label}
                   </span>
                   {opt.description && (
-                    <span className="mt-0.5 block text-[12px] text-[var(--text-secondary)]">
+                    <span className="mt-0.5 block text-[0.75rem] text-[var(--text-secondary)]">
                       {opt.description}
                     </span>
                   )}
@@ -154,7 +154,7 @@ export function AskUserCard({ request, onSubmit }: AskUserCardProps) {
                 : "Type your answer…"
             }
             aria-label="Freeform answer"
-            className="w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+            className="w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[0.8125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
           />
         </div>
       )}
@@ -162,7 +162,7 @@ export function AskUserCard({ request, onSubmit }: AskUserCardProps) {
       {error && (
         <div
           role="alert"
-          className="mt-2.5 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12px] text-[var(--status-danger-text)]"
+          className="mt-2.5 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.75rem] text-[var(--status-danger-text)]"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span className="flex-1">{error}</span>
@@ -174,7 +174,7 @@ export function AskUserCard({ request, onSubmit }: AskUserCardProps) {
           type="button"
           disabled={submitting}
           onClick={() => void handleSubmit(true)}
-          className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           Decline
         </button>
@@ -182,7 +182,7 @@ export function AskUserCard({ request, onSubmit }: AskUserCardProps) {
           type="button"
           disabled={submitting || !canSubmit}
           onClick={() => void handleSubmit(false)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           <span>Submit</span>
@@ -256,34 +256,34 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--status-warning-text)]">
+            <span className="text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--status-warning-text)]">
               Approval Required
             </span>
-            <span className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+            <span className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[0.6875rem] font-medium text-[var(--text-primary)]">
               {formatToolDisplayName(request.toolName)}
             </span>
-            <span className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+            <span className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.65625rem] text-[var(--text-muted)]">
               {request.source}
             </span>
           </div>
           {request.reason && (
-            <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">{request.reason}</p>
+            <p className="mt-1 text-[0.78125rem] text-[var(--text-secondary)]">{request.reason}</p>
           )}
         </div>
       </div>
 
       {commandStr ? (
         <div className="mt-3 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[#111216] text-zinc-100">
-          <div className="flex items-center gap-1.5 border-b border-white/10 px-3 py-1 text-[11px] text-zinc-400">
+          <div className="flex items-center gap-1.5 border-b border-white/10 px-3 py-1 text-[0.6875rem] text-zinc-400">
             <Terminal className="h-3 w-3" />
             <span>Command</span>
           </div>
-          <pre className="m-0 max-h-48 overflow-auto p-3 font-mono text-[12px] leading-[1.5] whitespace-pre-wrap break-all">
+          <pre className="m-0 max-h-48 overflow-auto p-3 font-mono text-[0.75rem] leading-[1.5] whitespace-pre-wrap break-all">
             {commandStr}
           </pre>
         </div>
       ) : formattedArgs ? (
-        <pre className="mt-3 m-0 max-h-48 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-3 font-mono text-[12px] leading-[1.5] text-[var(--text-primary)]">
+        <pre className="mt-3 m-0 max-h-48 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-3 font-mono text-[0.75rem] leading-[1.5] text-[var(--text-primary)]">
           {formattedArgs}
         </pre>
       ) : null}
@@ -306,7 +306,7 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
                 });
               }
             }}
-            className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
           <button
             type="button"
@@ -317,7 +317,7 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
                 value: denyReason.trim() || "Denied by user",
               })
             }
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[12.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[0.78125rem] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             {submitting === "deny" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>Confirm Deny</span>
@@ -337,7 +337,7 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
       {error && (
         <div
           role="alert"
-          className="mt-2.5 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12px] text-[var(--status-danger-text)]"
+          className="mt-2.5 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.75rem] text-[var(--status-danger-text)]"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span className="flex-1">{error}</span>
@@ -350,7 +350,7 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
             type="button"
             disabled={Boolean(submitting)}
             onClick={() => setDenyReasonOpen(true)}
-            className="rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--status-danger-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--status-danger-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             Deny
           </button>
@@ -359,7 +359,7 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
           type="button"
           disabled={Boolean(submitting)}
           onClick={() => void handleDecision("session", { type: "AllowForSession" })}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
         >
           {submitting === "session" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           <span>Allow for Session</span>
@@ -368,7 +368,7 @@ export function ApprovalCard({ request, onDecide }: ApprovalCardProps) {
           type="button"
           disabled={Boolean(submitting)}
           onClick={() => void handleDecision("once", { type: "AllowOnce" })}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
         >
           {submitting === "once" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           <span>Allow</span>

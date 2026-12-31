@@ -55,14 +55,14 @@ class ViewErrorBoundary extends Component<{ children: ReactNode }, { error: Erro
         className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center"
       >
         <AlertTriangle className="h-5 w-5 text-[var(--status-danger-text)]" />
-        <p className="max-w-sm text-[13px] text-[var(--text-secondary)]">
+        <p className="max-w-sm text-[0.8125rem] text-[var(--text-secondary)]">
           This view couldn't be loaded. Horsie may have been updated; reload to get the latest
           version.
         </p>
         <button
           type="button"
           onClick={() => window.location.reload()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
         >
           <RefreshCw className="h-3.5 w-3.5" />
           Reload

@@ -304,13 +304,13 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   return (
     <div className="my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-rail-space)]">
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5">
-        <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+        <span className="font-mono text-[0.6875rem] font-medium uppercase tracking-wider text-[var(--text-muted)]">
           {lang || "code"}
         </span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.71875rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           {copied ? (
             <>
@@ -325,7 +325,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           )}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)]">
+      <pre className="overflow-x-auto p-3.5 font-mono text-[0.78125rem] leading-relaxed text-[var(--text-primary)]">
         <code>{code}</code>
       </pre>
     </div>
@@ -340,7 +340,7 @@ export function PageMarkdown({
   compact = false,
 }: PageMarkdownProps) {
   const blocks = parseMarkdownBlocks(content);
-  const textSize = compact ? "text-[12.5px] leading-relaxed" : "text-[14px] leading-[1.7]";
+  const textSize = compact ? "text-[0.78125rem] leading-relaxed" : "text-[0.875rem] leading-[1.7]";
 
   return (
     <div className={`space-y-3 text-[var(--text-primary)] ${textSize}`}>
@@ -350,12 +350,12 @@ export function PageMarkdown({
           case "heading": {
             const cls =
               block.level === 1
-                ? "mt-5 text-[19px] font-semibold tracking-tight text-[var(--text-primary)]"
+                ? "mt-5 text-[1.1875rem] font-semibold tracking-tight text-[var(--text-primary)]"
                 : block.level === 2
-                  ? "mt-4 text-[16px] font-semibold tracking-tight text-[var(--text-primary)]"
+                  ? "mt-4 text-[1rem] font-semibold tracking-tight text-[var(--text-primary)]"
                   : block.level === 3
-                    ? "mt-3 text-[14.5px] font-semibold text-[var(--text-primary)]"
-                    : "mt-2 text-[13.5px] font-semibold text-[var(--text-secondary)]";
+                    ? "mt-3 text-[0.90625rem] font-semibold text-[var(--text-primary)]"
+                    : "mt-2 text-[0.84375rem] font-semibold text-[var(--text-secondary)]";
             return (
               <div key={key} role="heading" aria-level={Math.min(block.level + 1, 6)} className={cls}>
                 {renderInline(block.text, spaces, fallbackSpaceId, onNavigate, key)}
@@ -390,7 +390,7 @@ export function PageMarkdown({
                     {item.checked !== undefined && (
                       <span
                         aria-hidden="true"
-                        className={`mt-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[10px] ${
+                        className={`mt-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[0.625rem] ${
                           item.checked
                             ? "border-[var(--accent)] bg-[var(--accent)] text-white"
                             : "border-[var(--border-strong)] bg-[var(--bg-input)]"
@@ -422,7 +422,7 @@ export function PageMarkdown({
                 key={key}
                 className="my-3 overflow-x-auto rounded-xl border border-[var(--border-subtle)]"
               >
-                <table className="w-full border-collapse text-left text-[13px]">
+                <table className="w-full border-collapse text-left text-[0.8125rem]">
                   <thead className="bg-[var(--bg-rail-space)]">
                     <tr>
                       {block.headers.map((header, hIdx) => (

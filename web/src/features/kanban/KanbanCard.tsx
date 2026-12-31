@@ -68,7 +68,7 @@ export function KanbanCard({
       >
         {/* Top metadata row: #N, optional comment count, and right-aligned quick-move arrows */}
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 text-[0.71875rem] text-[var(--text-muted)]">
             <span className="font-mono font-medium tabular-nums">#{issue.number}</span>
             {commentCount > 0 && (
               <span
@@ -117,7 +117,7 @@ export function KanbanCard({
         </div>
 
         {/* Crisp title */}
-        <div className="mt-1.5 line-clamp-3 text-[13.5px] font-medium leading-snug text-[var(--text-primary)]">
+        <div className="mt-1.5 line-clamp-3 text-[0.84375rem] font-medium leading-snug text-[var(--text-primary)]">
           {issue.title}
         </div>
 

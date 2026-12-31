@@ -139,7 +139,7 @@ function CalloutBlockView({
         </span>
         <div className="min-w-0 flex-1 space-y-1">
           {block.title && (
-            <div className={`text-[13.5px] font-semibold tracking-tight ${toneStyles.title}`}>
+            <div className={`text-[0.84375rem] font-semibold tracking-tight ${toneStyles.title}`}>
               {block.title}
             </div>
           )}
@@ -171,14 +171,14 @@ function MetricsBlockView({ block }: { block: MetricsBlock }) {
           key={`${block.id}-m-${idx}`}
           className="flex flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 shadow-[var(--shadow-sm)]"
         >
-          <div className="text-[11.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="text-[0.71875rem] font-medium uppercase tracking-wider text-[var(--text-muted)]">
             {item.label}
           </div>
-          <div className="mt-1.5 text-[22px] font-semibold tracking-tight text-[var(--text-primary)] tabular-nums">
+          <div className="mt-1.5 text-[1.375rem] font-semibold tracking-tight text-[var(--text-primary)] tabular-nums">
             {item.value}
           </div>
           {item.caption && (
-            <div className="mt-1 text-[12px] leading-snug text-[var(--text-secondary)]">
+            <div className="mt-1 text-[0.75rem] leading-snug text-[var(--text-secondary)]">
               {item.caption}
             </div>
           )}
@@ -205,11 +205,11 @@ function ImageBlockView({
         <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-active)] text-[var(--text-muted)]">
           <ImageOff className="h-4 w-4" />
         </div>
-        <p className="mt-2 text-[12.5px] text-[var(--text-secondary)]">
+        <p className="mt-2 text-[0.78125rem] text-[var(--text-secondary)]">
           {!safeUrl ? "Unsupported image URL" : "Image could not be loaded"}
         </p>
         {block.caption && (
-          <figcaption className="mt-1 text-[12px] text-[var(--text-muted)]">
+          <figcaption className="mt-1 text-[0.75rem] text-[var(--text-muted)]">
             {block.caption}
           </figcaption>
         )}
@@ -236,15 +236,15 @@ function ImageBlockView({
           alt={altText}
           loading="lazy"
           onError={() => setFailed(true)}
-          className="mx-auto max-h-[460px] w-full object-contain transition-transform duration-200 group-hover:scale-[1.008]"
+          className="mx-auto max-h-[28.75rem] w-full object-contain transition-transform duration-200 group-hover:scale-[1.008]"
         />
-        <span className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-1 rounded-full bg-black/65 px-2.5 py-1 text-[11.5px] font-medium text-white opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
+        <span className="pointer-events-none absolute right-3 top-3 inline-flex items-center gap-1 rounded-full bg-black/65 px-2.5 py-1 text-[0.71875rem] font-medium text-white opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
           <ZoomIn className="h-3.5 w-3.5" />
           Zoom
         </span>
       </button>
       {block.caption && (
-        <figcaption className="border-t border-[var(--border-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
+        <figcaption className="border-t border-[var(--border-subtle)] px-4 py-2.5 text-[0.78125rem] text-[var(--text-secondary)]">
           {block.caption}
         </figcaption>
       )}
@@ -333,21 +333,21 @@ function ChoiceBlockView({
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <h3 className="text-[0.90625rem] font-semibold tracking-tight text-[var(--text-primary)]">
               {block.title}
             </h3>
             {block.required ? (
-              <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--accent-text)]">
+              <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[0.65625rem] font-semibold uppercase tracking-wide text-[var(--accent-text)]">
                 Required
               </span>
             ) : (
-              <span className="inline-flex items-center rounded-full bg-[var(--bg-kbd)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+              <span className="inline-flex items-center rounded-full bg-[var(--bg-kbd)] px-2 py-0.5 text-[0.65625rem] font-medium text-[var(--text-muted)]">
                 Optional
               </span>
             )}
           </div>
           {block.description && (
-            <p className="mt-1 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+            <p className="mt-1 text-[0.8125rem] leading-relaxed text-[var(--text-secondary)]">
               {block.description}
             </p>
           )}
@@ -356,7 +356,7 @@ function ChoiceBlockView({
           type="button"
           onClick={() => onAskContext(`${sectionTitle} · ${block.title}`)}
           title="Ask a question about this choice"
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[0.71875rem] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <MessageSquarePlus className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">Ask</span>
@@ -395,17 +395,17 @@ function ChoiceBlockView({
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                      <span className="text-[0.84375rem] font-medium text-[var(--text-primary)]">
                         {opt.label}
                       </span>
                       {opt.default && (
-                        <span className="rounded-full bg-[var(--bg-kbd)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                        <span className="rounded-full bg-[var(--bg-kbd)] px-2 py-0.5 text-[0.65625rem] font-medium text-[var(--text-muted)]">
                           Default
                         </span>
                       )}
                     </div>
                     {opt.description && (
-                      <p className="mt-0.5 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                      <p className="mt-0.5 text-[0.78125rem] leading-relaxed text-[var(--text-secondary)]">
                         {opt.description}
                       </p>
                     )}
@@ -446,17 +446,17 @@ function ChoiceBlockView({
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                      <span className="text-[0.84375rem] font-medium text-[var(--text-primary)]">
                         {opt.label}
                       </span>
                       {opt.default && (
-                        <span className="rounded-full bg-[var(--bg-kbd)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                        <span className="rounded-full bg-[var(--bg-kbd)] px-2 py-0.5 text-[0.65625rem] font-medium text-[var(--text-muted)]">
                           Default
                         </span>
                       )}
                     </div>
                     {opt.description && (
-                      <p className="mt-0.5 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                      <p className="mt-0.5 text-[0.78125rem] leading-relaxed text-[var(--text-secondary)]">
                         {opt.description}
                       </p>
                     )}
@@ -475,7 +475,7 @@ function ChoiceBlockView({
               aria-checked={confirmed === true}
               disabled={readOnly}
               onClick={() => setConfirm(true)}
-              className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-[13.5px] font-medium transition-all ${
+              className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-[0.84375rem] font-medium transition-all ${
                 confirmed === true
                   ? "border-emerald-500 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 shadow-[var(--shadow-sm)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -490,7 +490,7 @@ function ChoiceBlockView({
               aria-checked={confirmed === false}
               disabled={readOnly}
               onClick={() => setConfirm(false)}
-              className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-[13.5px] font-medium transition-all ${
+              className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-[0.84375rem] font-medium transition-all ${
                 confirmed === false
                   ? "border-[var(--status-danger)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] shadow-[var(--shadow-sm)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -510,7 +510,7 @@ function ChoiceBlockView({
             onChange={(e) => setText(e.target.value)}
             rows={3}
             placeholder={readOnly ? "No response provided" : "Write your response…"}
-            className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] disabled:cursor-default disabled:opacity-80"
+            className="w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3.5 py-2.5 text-[0.84375rem] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] disabled:cursor-default disabled:opacity-80"
           />
         )}
       </div>
@@ -518,7 +518,7 @@ function ChoiceBlockView({
       {/* Optional note input */}
       {block.allowNote && (!readOnly || noteValue.trim().length > 0) && (
         <div className="mt-3.5 border-t border-[var(--border-subtle)] pt-3">
-          <label className="block text-[11.5px] font-medium text-[var(--text-muted)]">
+          <label className="block text-[0.71875rem] font-medium text-[var(--text-muted)]">
             Additional note (optional)
             <input
               type="text"
@@ -526,7 +526,7 @@ function ChoiceBlockView({
               disabled={readOnly}
               onChange={(e) => setNote(e.target.value)}
               placeholder="Add context, caveats, or follow-up instructions…"
-              className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-[13px] font-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] disabled:cursor-default disabled:opacity-80"
+              className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-[0.8125rem] font-normal text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] disabled:cursor-default disabled:opacity-80"
             />
           </label>
         </div>
@@ -536,7 +536,7 @@ function ChoiceBlockView({
       {validationError && (
         <div
           role="alert"
-          className="mt-3 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12.5px] font-medium text-[var(--status-danger-text)]"
+          className="mt-3 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.78125rem] font-medium text-[var(--status-danger-text)]"
         >
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>{validationError}</span>

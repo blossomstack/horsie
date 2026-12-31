@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { LogOut, Monitor, Moon, Sparkles, Sun } from "lucide-react";
 import type { AgentTarget, PermissionMode, ProviderInfo, ThinkingLevel } from "../../api";
 import {
@@ -6,12 +6,19 @@ import {
   type FullSettings,
   type UpdateSettingsRequest,
 } from "../../api/settings";
-import { useAppStore, useTheme, type ThemePreference } from "../../state";
+import {
+  FONT_SIZE_OPTIONS,
+  useAppStore,
+  useFontSize,
+  useTheme,
+  type ThemePreference,
+} from "../../state";
 import { useReportDirty } from "./dirtyState";
 import {
   BTN_SECONDARY,
   FieldLabel,
   InlineBanner,
+  radioGroupKeyDown,
   SaveBar,
   SELECT_CLASS,
   SettingsCard,
@@ -47,8 +54,7 @@ export function GeneralTab({
   onSettingsSaved,
   onOpenSetupWizard,
 }: GeneralTabProps) {
-  const { api, authRequired, signOut } = useAppStore();
-  const { preference, setPreference } = useTheme();
+  const { api } = useAppStore();
 
   const [defaultTarget, setDefaultTarget] = useState<AgentTarget | undefined>(
     settings.defaultTarget,
@@ -62,12 +68,17 @@ export function GeneralTab({
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
-  useEffect(() => {
+  // Reset the form when new settings arrive (e.g. after a save). Done during render, not in an
+  // effect: an effect also ran after mount and could wipe an edit made right after the first
+  // paint (#HorsieDev/212).
+  const [formSettings, setFormSettings] = useState(settings);
+  if (formSettings !== settings) {
+    setFormSettings(settings);
     setDefaultTarget(settings.defaultTarget);
     setThinkingLevel(settings.thinkingLevel);
     setPermissionMode(settings.permissionMode);
     setRootBotAutonomy(settings.rootBotAutonomy === "full" ? "full" : "confirm");
-  }, [settings]);
+  }
 
   const dirty =
     JSON.stringify(defaultTarget ?? null) !== JSON.stringify(settings.defaultTarget ?? null) ||
@@ -134,37 +145,7 @@ export function GeneralTab({
         <InlineBanner tone="success" message={savedMsg} onDismiss={() => setSavedMsg(null)} />
       )}
 
-      <SettingsCard
-        title="Appearance"
-        description="Choose how Horsie looks in this browser."
-      >
-        <div
-          role="radiogroup"
-          aria-label="Theme preference"
-          className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-global)] p-1"
-        >
-          {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
-            const active = preference === value;
-            return (
-              <button
-                key={value}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => setPreference(value)}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
-                  active
-                    ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </SettingsCard>
+      <AppearanceCard />
 
       <SettingsCard
         title="Global Default Runtime & Model"
@@ -221,10 +202,10 @@ export function GeneralTab({
       >
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
-            <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              Full autonomy mode (<code className="text-[12px]">root_bot_autonomy</code>)
+            <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
+              Full autonomy mode (<code className="text-[0.75rem]">root_bot_autonomy</code>)
             </div>
-            <p className="text-[12px] text-[var(--text-secondary)]">
+            <p className="text-[0.75rem] text-[var(--text-secondary)]">
               {rootBotAutonomy === "full"
                 ? "Full autonomy: Horsie can create spaces, configure bots, and manage fleet settings without asking for confirmation first."
                 : "Confirm first (recommended): Horsie will ask for your confirmation before making sensitive fleet or space-level changes."}
@@ -241,21 +222,114 @@ export function GeneralTab({
 
       <SaveBar dirty={dirty} saving={saving} onSave={() => void handleSave()} onRevert={handleRevert} />
 
-      {authRequired && (
-        <SettingsCard
-          title="Browser Session"
-          description="Clear the HttpOnly session cookie and return to the sign-in screen."
-        >
-          <button
-            type="button"
-            onClick={() => void signOut()}
-            className={BTN_SECONDARY}
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            Sign Out
-          </button>
-        </SettingsCard>
-      )}
+      <BrowserSessionCard />
     </div>
+  );
+}
+
+// Theme and text size: browser-only, so SettingsView also shows them while the server settings
+// load or after they fail to (e.g. to leave Extra large when Settings is broken).
+export function AppearanceCard() {
+  const { preference, setPreference } = useTheme();
+  const [fontSize, setFontSize] = useFontSize();
+  return (
+      <SettingsCard
+        title="Appearance"
+        description="Choose how Horsie looks in this browser."
+      >
+        <div
+          role="radiogroup"
+          aria-label="Theme preference"
+          onKeyDown={(e) =>
+            radioGroupKeyDown(e, THEME_OPTIONS.map((o) => o.value), preference, setPreference)
+          }
+          className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-global)] p-1"
+        >
+          {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
+            const active = preference === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                tabIndex={active ? 0 : -1}
+                onClick={() => setPreference(value)}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-4 space-y-1.5">
+          <div
+            id="ui-text-size-label"
+            className="text-[0.78125rem] font-medium text-[var(--text-primary)]"
+          >
+            Text size
+          </div>
+          <div
+            role="radiogroup"
+            aria-labelledby="ui-text-size-label"
+            onKeyDown={(e) =>
+              radioGroupKeyDown(e, FONT_SIZE_OPTIONS.map((o) => o.value), fontSize, setFontSize)
+            }
+            className="inline-flex flex-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-global)] p-1"
+          >
+            {FONT_SIZE_OPTIONS.map(({ value, label, rootPx }) => {
+              const active = fontSize === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  tabIndex={active ? 0 : -1}
+                  onClick={() => setFontSize(value)}
+                  className={`inline-flex items-baseline gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {/* Previews body text at that size, independent of the current setting. */}
+                  <span style={{ fontSize: `${rootPx * 0.84375}px` }} aria-hidden="true">
+                    Aa
+                  </span>
+                  <span className="text-[0.78125rem]">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[0.75rem] text-[var(--text-muted)]">
+            Scales all text in this browser. Saved in this browser only.
+          </p>
+        </div>
+      </SettingsCard>
+  );
+}
+
+// Sign Out (when auth is on): its only place in the UI, so SettingsView also shows it when the
+// settings themselves fail to load.
+export function BrowserSessionCard() {
+  const { authRequired, signOut } = useAppStore();
+  if (!authRequired) return null;
+  return (
+    <SettingsCard
+      title="Browser Session"
+      description="Clear the HttpOnly session cookie and return to the sign-in screen."
+    >
+      <button type="button" onClick={() => void signOut()} className={BTN_SECONDARY}>
+        <LogOut className="h-3.5 w-3.5" />
+        Sign Out
+      </button>
+    </SettingsCard>
   );
 }

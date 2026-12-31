@@ -34,13 +34,13 @@ export function LightboxModal({ image, onClose }: LightboxModalProps) {
         onClick={(e) => e.stopPropagation()}
         className="relative flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-white/15 bg-[#111216] shadow-2xl"
       >
-        <div className="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-2.5 text-[12.5px] text-zinc-200">
+        <div className="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-2.5 text-[0.78125rem] text-zinc-200">
           <span className="truncate font-medium">{image.filename ?? "Attachment"}</span>
           <div className="flex items-center gap-1.5">
             <a
               href={image.src}
               download={image.filename ?? "image"}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[0.75rem] text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
               title="Download image"
             >
               <Download className="h-3.5 w-3.5" />

@@ -295,14 +295,14 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
                 if (s.id !== selectedSpaceId && !confirmDiscard(dirty)) return;
                 setSelectedSpaceId(s.id);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
                 active
                   ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               <span>{s.name}</span>
-              {s.isRoot && <span className="text-[10px] opacity-75">HQ</span>}
+              {s.isRoot && <span className="text-[0.625rem] opacity-75">HQ</span>}
             </button>
           );
         })}
@@ -334,7 +334,7 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
 
               <FieldLabel label="Workspace Directory" hint="Read-only folder shared by sessions in this space">
                 <div className="flex items-center gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-1.5 text-[12.5px] font-mono text-[var(--text-secondary)]">
+                  <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-1.5 text-[0.78125rem] font-mono text-[var(--text-secondary)]">
                     <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                     <span className="truncate">{selectedSpace.workspaceDir}</span>
                   </div>
@@ -416,11 +416,11 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
             <div className="space-y-4">
               <div className="flex items-start justify-between gap-4">
                 <div className="space-y-1">
-                  <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
+                  <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium text-[var(--text-primary)]">
                     <Monitor className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                     Enable Computer Control
                   </div>
-                  <p className="text-[12px] text-[var(--text-secondary)]">
+                  <p className="text-[0.75rem] text-[var(--text-secondary)]">
                     Note: Applies to <strong>coding sessions</strong> in this space (does not grant
                     desktop control to background maintainer bots).
                   </p>
@@ -478,7 +478,7 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
                     borderColor: "var(--status-danger-border)",
                   }}
                 >
-                  <span className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--status-danger-text)]">
+                  <span className="flex items-center gap-2 text-[0.78125rem] font-medium text-[var(--status-danger-text)]">
                     <ShieldAlert className="h-4 w-4 shrink-0" />
                     Permanently delete “{selectedSpace.name}” and all its data?
                   </span>
@@ -505,7 +505,7 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
           )}
         </div>
       ) : (
-        <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-8 text-center text-[13px] text-[var(--text-muted)]">
+        <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-8 text-center text-[0.8125rem] text-[var(--text-muted)]">
           No spaces found. Create your first space above.
         </div>
       )}

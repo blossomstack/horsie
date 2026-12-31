@@ -136,10 +136,10 @@ export function BotsTab({
       <div className="flex flex-col gap-4 lg:flex-row">
         <nav
           aria-label="Bots"
-          className="flex shrink-0 flex-row gap-1 overflow-x-auto lg:w-[220px] lg:flex-col"
+          className="flex shrink-0 flex-row gap-1 overflow-x-auto lg:w-[13.75rem] lg:flex-col"
         >
           {loading && bots.length === 0 && (
-            <div className="flex items-center gap-2 px-2 py-2 text-[12.5px] text-[var(--text-muted)]">
+            <div className="flex items-center gap-2 px-2 py-2 text-[0.78125rem] text-[var(--text-muted)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading bots…
             </div>
           )}
@@ -156,7 +156,7 @@ export function BotsTab({
                   setSelectedBotId(bot.id);
                   setSubTab("general");
                 }}
-                className={`flex min-w-[180px] items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer lg:min-w-0 ${
+                className={`flex min-w-[11.25rem] items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer lg:min-w-0 ${
                   active
                     ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -164,10 +164,10 @@ export function BotsTab({
               >
                 <BotAvatar bot={bot} fallbackLabel={bot.name} size={24} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] font-medium text-[var(--text-primary)]">
+                  <span className="block truncate text-[0.8125rem] font-medium text-[var(--text-primary)]">
                     {bot.name}
                   </span>
-                  <span className="block truncate text-[11.5px] text-[var(--text-muted)]">
+                  <span className="block truncate text-[0.71875rem] text-[var(--text-muted)]">
                     {bot.spaceId === rootSpace?.id ? "HQ" : (spaceNames[bot.spaceId] ?? bot.spaceId)}
                   </span>
                 </span>
@@ -193,7 +193,7 @@ export function BotsTab({
                     role="tab"
                     aria-selected={active}
                     onClick={() => selectSubTab(t.id)}
-                    className={`-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                    className={`-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
                       active
                         ? "border-[var(--accent)] text-[var(--text-primary)]"
                         : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -227,7 +227,7 @@ export function BotsTab({
           </div>
         )}
         {!loading && sorted.length === 0 && !error && (
-          <div className="text-[12.5px] text-[var(--text-muted)]">No bots yet.</div>
+          <div className="text-[0.78125rem] text-[var(--text-muted)]">No bots yet.</div>
         )}
       </div>
     </div>

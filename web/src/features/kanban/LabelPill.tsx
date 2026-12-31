@@ -28,8 +28,8 @@ export function LabelPill({
 
   const sizeClasses =
     size === "xs"
-      ? "h-[20px] gap-1.5 px-2 text-[11px] font-medium"
-      : "h-[24px] gap-1.5 px-2.5 text-[12px] font-medium";
+      ? "h-[1.25rem] gap-1.5 px-2 text-[0.6875rem] font-medium"
+      : "h-[1.5rem] gap-1.5 px-2.5 text-[0.75rem] font-medium";
 
   const content = (
     <>
@@ -61,7 +61,7 @@ export function LabelPill({
         type="button"
         onClick={onClick}
         style={style}
-        className={`inline-flex max-w-[160px] items-center rounded-full border transition-all hover:brightness-95 dark:hover:brightness-110 ${sizeClasses} ${className}`}
+        className={`inline-flex max-w-[10rem] items-center rounded-full border transition-all hover:brightness-95 dark:hover:brightness-110 ${sizeClasses} ${className}`}
       >
         {content}
       </button>
@@ -71,7 +71,7 @@ export function LabelPill({
   return (
     <span
       style={style}
-      className={`inline-flex max-w-[160px] items-center rounded-full border ${sizeClasses} ${className}`}
+      className={`inline-flex max-w-[10rem] items-center rounded-full border ${sizeClasses} ${className}`}
     >
       {content}
     </span>

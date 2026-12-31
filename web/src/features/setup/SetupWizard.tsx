@@ -159,15 +159,15 @@ export function SetupWizard() {
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4 backdrop-blur-[2px]"
     >
       <div
-        className="flex max-h-[90vh] w-full max-w-[620px] flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]"
+        className="flex max-h-[90vh] w-full max-w-[38.75rem] flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]"
         style={{ boxShadow: "var(--shadow-lg)" }}
       >
-        <ol className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-5 py-3 text-[12px]">
+        <ol className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-5 py-3 text-[0.75rem]">
           {WIZARD_STEPS.map((s, i) => (
             <li key={s} className="flex items-center gap-2">
               <span
                 aria-current={s === step ? "step" : undefined}
-                className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold ${
+                className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[0.6875rem] font-semibold ${
                   i < stepIndex
                     ? "bg-[var(--accent)] text-white"
                     : i === stepIndex
@@ -195,8 +195,8 @@ export function SetupWizard() {
           {step === "welcome" && (
             <div className="flex flex-col items-center gap-3 py-6 text-center">
               <HorsieLogo size={48} />
-              <h2 className="text-[20px] font-semibold tracking-tight">Welcome to Horsie</h2>
-              <p className="max-w-[440px] text-[13px] text-[var(--text-secondary)]">
+              <h2 className="text-[1.25rem] font-semibold tracking-tight">Welcome to Horsie</h2>
+              <p className="max-w-[27.5rem] text-[0.8125rem] text-[var(--text-secondary)]">
                 Horsie runs coding agents across your spaces, with maintainer bots that triage
                 issues, schedule work, and keep you in the loop. Pick a runtime to get started —
                 you can change it any time in Settings.
@@ -233,10 +233,10 @@ export function SetupWizard() {
                     >
                       <Icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />
                       <span className="min-w-0">
-                        <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                        <span className="block text-[0.8125rem] font-medium text-[var(--text-primary)]">
                           {c.label}
                         </span>
-                        <span className="block text-[11.5px] text-[var(--text-muted)]">
+                        <span className="block text-[0.71875rem] text-[var(--text-muted)]">
                           {c.description}
                           {meta && probe !== null && (p?.available ? " · detected" : " · not found")}
                         </span>
@@ -335,11 +335,11 @@ export function SetupWizard() {
               <span className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-soft)]">
                 <Check className="h-5 w-5 text-[var(--accent)]" />
               </span>
-              <h2 className="text-[18px] font-semibold">You're all set</h2>
-              <p className="text-[13px] text-[var(--text-secondary)]">
+              <h2 className="text-[1.125rem] font-semibold">You're all set</h2>
+              <p className="text-[0.8125rem] text-[var(--text-secondary)]">
                 Default runtime: <span className="font-medium text-[var(--text-primary)]">{describeTarget(target)}</span>
               </p>
-              <p className="max-w-[420px] text-[12px] text-[var(--text-muted)]">
+              <p className="max-w-[26.25rem] text-[0.75rem] text-[var(--text-muted)]">
                 Press ⌘K / Ctrl+K anywhere to jump between spaces, sessions, and issues.
               </p>
             </div>

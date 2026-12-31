@@ -56,7 +56,11 @@ test("web UI smoke walkthrough", async ({ page }, testInfo) => {
     await expect(main.getByRole("textbox", { name: "Message composer" })).toBeVisible();
     await nav.getByRole("button", { name: /^API\b/ }).click();
     await expect(page.getByRole("complementary", { name: "API navigation" })).toBeVisible();
-    await expect(main.getByRole("heading", { name: "API Maintainer", level: 1 }).first()).toBeVisible();
+    // One title bar per view (views.spec.ts checks every view).
+    await expect(page.getByTestId("view-header")).toHaveCount(1);
+    await expect(
+      page.getByTestId("view-header").getByRole("heading", { name: "API Maintainer", level: 1 }),
+    ).toBeVisible();
     await snap("shell");
   });
 
@@ -71,7 +75,9 @@ test("web UI smoke walkthrough", async ({ page }, testInfo) => {
     await expect(rail).toBeVisible();
     await rail.getByRole("button", { name: "New session" }).click();
     await expect(rail.getByRole("button", { name: "New Session", exact: true })).toBeVisible();
-    await expect(main.getByRole("heading", { name: "New Session" }).first()).toBeVisible();
+    await expect(
+      page.getByTestId("view-header").getByRole("heading", { name: "New Session", level: 1 }),
+    ).toBeVisible();
   });
 
   await test.step("send a chat message to the demo provider", async () => {

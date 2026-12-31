@@ -6,7 +6,7 @@ import { useAppStore, useRouter, type SettingsTabId } from "../../state";
 import { AdvancedTab } from "./AdvancedTab";
 import { BotsTab } from "./BotsTab";
 import { ExternalAgentsTab } from "./ExternalAgentsTab";
-import { GeneralTab } from "./GeneralTab";
+import { AppearanceCard, BrowserSessionCard, GeneralTab } from "./GeneralTab";
 import { ProvidersTab } from "./ProvidersTab";
 import { resolveSettingsTab, SETTINGS_TAB_META } from "./settingsLogic";
 import { confirmDiscard, SettingsDirtyProvider, useAnySettingsDirty } from "./dirtyState";
@@ -90,19 +90,19 @@ function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsT
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <aside className="hidden w-[232px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-global)] md:flex">
+      <aside className="hidden w-[14.5rem] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-global)] md:flex">
         <div className="px-3 pb-2 pt-3">
           <button type="button" onClick={exitSettings} className={`${BTN_SECONDARY} w-full justify-start`}>
             <ArrowLeft className="h-3.5 w-3.5" />
             Back
-            <kbd className="ml-auto rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+            <kbd className="ml-auto rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.625rem] text-[var(--text-muted)]">
               ESC
             </kbd>
           </button>
         </div>
         <div className="flex items-center gap-2 px-4 pb-2 pt-2">
           <Settings className="h-4 w-4 text-[var(--accent)]" />
-          <span className="text-[13px] font-semibold">Settings</span>
+          <span className="text-[0.8125rem] font-semibold">Settings</span>
         </div>
         <nav aria-label="Settings sections" className="flex flex-col gap-0.5 px-2 pb-3">
           {SETTINGS_TAB_META.map((t) => {
@@ -119,8 +119,8 @@ function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsT
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                <span className="text-[13px] font-medium">{t.label}</span>
-                <span className="text-[11px] text-[var(--text-muted)]">{t.description}</span>
+                <span className="text-[0.8125rem] font-medium">{t.label}</span>
+                <span className="text-[0.6875rem] text-[var(--text-muted)]">{t.description}</span>
               </button>
             );
           })}
@@ -137,7 +137,7 @@ function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsT
             aria-label="Settings section"
             value={activeTab}
             onChange={(e) => selectTab(e.target.value as SettingsTabId)}
-            className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[13px]"
+            className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[0.8125rem]"
           >
             {SETTINGS_TAB_META.map((t) => (
               <option key={t.id} value={t.id}>
@@ -148,12 +148,15 @@ function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsT
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[960px] flex-col gap-5 px-5 py-6 md:px-8">
+          <div className="mx-auto flex max-w-[60rem] flex-col gap-5 px-5 py-6 md:px-8">
             {error && (
               <InlineBanner tone="error" message={error} onDismiss={() => void load()} />
             )}
+            {/* Browser-only General cards don't need the server settings. */}
+            {!settings && activeTab === "general" && <AppearanceCard />}
+            {error && !settings && activeTab === "general" && <BrowserSessionCard />}
             {!settings && !error && (
-              <div className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2 text-[0.8125rem] text-[var(--text-muted)]">
                 <Loader2 className="h-4 w-4 animate-spin" /> Loading settings…
               </div>
             )}

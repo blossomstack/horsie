@@ -4,7 +4,6 @@ import {
   Check,
   CheckCircle2,
   ExternalLink,
-  Inbox,
   Loader2,
   MessageSquarePlus,
   RefreshCw,
@@ -18,6 +17,7 @@ import {
   resolveUserInboxItem,
 } from "../../api/inbox";
 import { BotAvatar } from "../../components/BotAvatar";
+import { ViewHeader, ViewTitle } from "../../components/ViewHeader";
 import { useAppStore, useRouter } from "../../state";
 import { formatRelativeTimestamp } from "../comms/commsUtils";
 import {
@@ -93,7 +93,7 @@ function InboxItemAvatar({ item, bot }: { item: UserInboxItem; bot?: Bot }) {
   return (
     <span
       aria-hidden="true"
-      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[14px] ring-1 ring-[var(--border-subtle)] select-none"
+      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.875rem] ring-1 ring-[var(--border-subtle)] select-none"
     >
       {item.spaceIcon?.trim() || "🧭"}
     </span>
@@ -305,109 +305,103 @@ export function InboxView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
-      {/* Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
-            <Inbox className="h-4 w-4" />
-          </span>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="m-0 text-[14.5px] font-semibold leading-tight text-[var(--text-primary)]">
-                For Me
-              </h1>
-              {tabCounts.open > 0 && (
-                <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-text)] tabular-nums">
-                  {tabCounts.open} open
-                </span>
-              )}
-            </div>
-            <p className="m-0 text-[11.5px] text-[var(--text-muted)]">
-              Approvals, questions, and action items waiting on you
-            </p>
+      <ViewHeader
+        title={
+          <div className="flex min-w-0 items-center gap-2">
+            <ViewTitle>Inbox</ViewTitle>
+            {tabCounts.open > 0 && (
+              <span className="hidden shrink-0 items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[0.6875rem] font-semibold text-[var(--accent-text)] tabular-nums @xl:inline-flex">
+                {tabCounts.open} open
+              </span>
+            )}
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Tabs */}
-          <div
-            role="tablist"
-            aria-label="Inbox status filter"
-            className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-0.5"
-          >
-            {tabs.map((t) => {
-              const active = tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setTab(t.id)}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                    active
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <span>{t.label}</span>
-                  <span
-                    className={`rounded-full px-1.5 text-[10.5px] tabular-nums ${
+        }
+        actions={
+          <>
+            {/* Tabs */}
+            <div
+              role="tablist"
+              aria-label="Inbox status filter"
+              className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-0.5"
+            >
+              {tabs.map((t) => {
+                const active = tab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setTab(t.id)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 @xl:px-2.5 text-[0.75rem] font-medium transition-colors ${
                       active
-                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)]"
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {t.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                    <span>{t.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 text-[0.65625rem] tabular-nums ${
+                        active
+                          ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {t.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        }
+        overflowActions={
+          <>
+            {/* Space filter */}
+            <select
+              aria-label="Filter by space"
+              value={spaceFilter}
+              onChange={(e) => setSpaceFilter(e.target.value)}
+              className="h-7 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 @3xl:max-w-[14rem] text-[0.78125rem] text-[var(--text-primary)] focus:border-[var(--accent)]"
+            >
+              <option value="">All Spaces</option>
+              {sortedSpaces.map((space) => (
+                <option key={space.id} value={space.id}>
+                  {space.isRoot ? `${space.name} (HQ)` : space.name}
+                </option>
+              ))}
+            </select>
 
-          {/* Space filter */}
-          <select
-            aria-label="Filter by space"
-            value={spaceFilter}
-            onChange={(e) => setSpaceFilter(e.target.value)}
-            className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)]"
-          >
-            <option value="">All Spaces</option>
-            {sortedSpaces.map((space) => (
-              <option key={space.id} value={space.id}>
-                {space.isRoot ? `${space.name} (HQ)` : space.name}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => void fetchInbox({ silent: true })}
-            disabled={loading || refreshing}
-            title="Refresh inbox"
-            aria-label="Refresh inbox"
-            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => void fetchInbox({ silent: true })}
+              data-close-overflow
+              disabled={loading || refreshing}
+              title="Refresh inbox"
+              aria-label="Refresh inbox"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            </button>
+          </>
+        }
+      />
 
       {/* Content */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         {loading ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[var(--text-muted)]">
             <Loader2 className="h-5 w-5 animate-spin" />
-            <span className="text-[12.5px]">Loading your inbox…</span>
+            <span className="text-[0.78125rem]">Loading your inbox…</span>
           </div>
         ) : error ? (
           <div className="mx-auto my-8 max-w-md rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-center">
             <AlertCircle className="mx-auto mb-2 h-5 w-5 text-[var(--status-danger)]" />
-            <p className="m-0 text-[13px] font-medium text-[var(--status-danger-text)]">{error}</p>
+            <p className="m-0 text-[0.8125rem] font-medium text-[var(--status-danger-text)]">{error}</p>
             <button
               type="button"
               onClick={() => void fetchInbox()}
-              className="mt-3 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              className="mt-3 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
               Retry
             </button>
@@ -417,14 +411,14 @@ export function InboxView() {
             <div className="mb-3 inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
               <CheckCircle2 className="h-6 w-6" />
             </div>
-            <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
+            <h2 className="m-0 text-[0.9375rem] font-semibold text-[var(--text-primary)]">
               {tab === "open"
                 ? "All caught up"
                 : tab === "done"
                   ? "No completed items yet"
                   : "Your inbox is empty"}
             </h2>
-            <p className="mt-1.5 max-w-sm text-[12.5px] text-[var(--text-secondary)]">
+            <p className="mt-1.5 max-w-sm text-[0.78125rem] text-[var(--text-secondary)]">
               {tab === "open"
                 ? "Nothing is waiting on you right now. Tool approvals, questions, and reviews from your spaces will show up here."
                 : "Resolved and dismissed items will appear here for reference or reopening."}
@@ -460,12 +454,12 @@ export function InboxView() {
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <h2 className="m-0 text-[14px] font-semibold leading-snug text-[var(--text-primary)]">
+                        <h2 className="m-0 text-[0.875rem] font-semibold leading-snug text-[var(--text-primary)]">
                           {item.title}
                         </h2>
                       </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[0.71875rem]">
                         <span className="font-medium text-[var(--text-secondary)]">
                           {item.spaceName || "Space"}
                         </span>
@@ -475,7 +469,7 @@ export function InboxView() {
                         </span>
 
                         <span
-                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] leading-none ${urgencyBadgeClass(
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[0.65625rem] leading-none ${urgencyBadgeClass(
                             item.urgency,
                           )}`}
                         >
@@ -483,7 +477,7 @@ export function InboxView() {
                         </span>
 
                         <span
-                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] leading-none font-medium ${kindBadgeClass(
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[0.65625rem] leading-none font-medium ${kindBadgeClass(
                             item.kind,
                           )}`}
                         >
@@ -491,7 +485,7 @@ export function InboxView() {
                         </span>
 
                         {!isOpen && (
-                          <span className="inline-flex items-center rounded-full bg-[var(--bg-active)] px-2 py-0.5 text-[10.5px] leading-none font-medium text-[var(--text-secondary)]">
+                          <span className="inline-flex items-center rounded-full bg-[var(--bg-active)] px-2 py-0.5 text-[0.65625rem] leading-none font-medium text-[var(--text-secondary)]">
                             {statusLabel(item.status)}
                           </span>
                         )}
@@ -501,7 +495,7 @@ export function InboxView() {
 
                   {/* Summary */}
                   {item.summary.trim() && (
-                    <p className="mt-2.5 mb-0 whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                    <p className="mt-2.5 mb-0 whitespace-pre-wrap text-[0.8125rem] leading-relaxed text-[var(--text-secondary)]">
                       {item.summary}
                     </p>
                   )}
@@ -509,7 +503,7 @@ export function InboxView() {
                   {/* Resolution note */}
                   {!isOpen && item.resolutionNote?.trim() && (
                     <div
-                      className={`mt-2.5 rounded-lg border px-3 py-2 text-[12px] ${
+                      className={`mt-2.5 rounded-lg border px-3 py-2 text-[0.75rem] ${
                         isTimedOutNote(item.resolutionNote)
                           ? "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]/60 text-[var(--status-warning-text)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-rail-space)] text-[var(--text-secondary)]"
@@ -542,7 +536,7 @@ export function InboxView() {
                   {itemError && (
                     <div
                       role="alert"
-                      className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-[12px] text-[var(--status-danger-text)]"
+                      className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-[0.75rem] text-[var(--status-danger-text)]"
                     >
                       <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                       <span>{itemError}</span>
@@ -560,7 +554,7 @@ export function InboxView() {
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => void handleQuickResolve(item, "done")}
-                                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                               >
                                 {isBusy ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -574,7 +568,7 @@ export function InboxView() {
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => openNoteModal(item)}
-                                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                               >
                                 <MessageSquarePlus className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                                 {hasDraftNote ? "Done with Note (draft)" : "Done with Note"}
@@ -586,7 +580,7 @@ export function InboxView() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleQuickResolve(item, "dismissed")}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-transparent px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-transparent px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                           >
                             <X className="h-3.5 w-3.5" />
                             Dismiss
@@ -597,7 +591,7 @@ export function InboxView() {
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleReopen(item)}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         >
                           {isBusy ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -613,7 +607,7 @@ export function InboxView() {
                       <button
                         type="button"
                         onClick={() => handleOpenLink(item)}
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-semibold text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[0.75rem] font-semibold text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
                       >
                         <span>{linkButtonLabel(item.link)}</span>
                         <ExternalLink className="h-3.5 w-3.5" />

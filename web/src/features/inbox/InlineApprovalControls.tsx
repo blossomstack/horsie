@@ -62,17 +62,17 @@ export function InlineApprovalControls({
   return (
     <div className="mt-3 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]/55 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+        <div className="flex items-center gap-1.5 text-[0.75rem] font-semibold text-[var(--text-primary)]">
           <ShieldAlert className="h-3.5 w-3.5 text-[var(--status-warning)]" />
           <span>Tool approval required:</span>
-          <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)] ring-1 ring-[var(--border-subtle)]">
+          <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[0.71875rem] text-[var(--text-primary)] ring-1 ring-[var(--border-subtle)]">
             {approval.toolName}
           </code>
         </div>
 
         {countdown && (
           <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[0.6875rem] font-medium tabular-nums ${
               timedOut
                 ? "bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]"
                 : "bg-[var(--bg-surface)] text-[var(--status-warning-text)] ring-1 ring-[var(--status-warning-border)]"
@@ -85,19 +85,19 @@ export function InlineApprovalControls({
       </div>
 
       {approval.reason && (
-        <p className="mt-1.5 mb-0 text-[12px] text-[var(--text-secondary)]">{approval.reason}</p>
+        <p className="mt-1.5 mb-0 text-[0.75rem] text-[var(--text-secondary)]">{approval.reason}</p>
       )}
 
       {fullPreview && (
         <div className="mt-2">
-          <pre className="m-0 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-primary)]">
+          <pre className="m-0 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[0.71875rem] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-primary)]">
             {expanded ? fullPreview : preview.text}
           </pre>
           {preview.truncated && (
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="mt-1 inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
+              className="mt-1 inline-flex cursor-pointer items-center gap-1 text-[0.71875rem] font-medium text-[var(--accent-text)] hover:underline"
             >
               {expanded ? (
                 <>
@@ -116,7 +116,7 @@ export function InlineApprovalControls({
       {error && (
         <div
           role="alert"
-          className="mt-2 flex items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-[12px] text-[var(--status-danger-text)]"
+          className="mt-2 flex items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-[0.75rem] text-[var(--status-danger-text)]"
         >
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>{error}</span>
@@ -128,7 +128,7 @@ export function InlineApprovalControls({
           type="button"
           disabled={Boolean(submitting) || timedOut}
           onClick={() => void handleDecision("once", { type: "AllowOnce" })}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitting === "once" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -142,7 +142,7 @@ export function InlineApprovalControls({
           type="button"
           disabled={Boolean(submitting) || timedOut}
           onClick={() => void handleDecision("session", { type: "AllowForSession" })}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitting === "session" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -158,7 +158,7 @@ export function InlineApprovalControls({
           onClick={() =>
             void handleDecision("deny", { type: "Deny", value: "User denied" })
           }
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--status-danger-text)] transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--status-danger-text)] transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitting === "deny" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

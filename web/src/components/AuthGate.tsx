@@ -49,15 +49,15 @@ export function AuthGate() {
       </button>
 
       <div
-        className="w-full max-w-[390px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-7"
+        className="w-full max-w-[24.375rem] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-7"
         style={{ boxShadow: "var(--shadow-lg)" }}
       >
         <div className="flex flex-col items-center text-center">
           <HorsieLogo size={44} />
-          <h1 className="mt-4 text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <h1 className="mt-4 text-[1.125rem] font-semibold tracking-tight text-[var(--text-primary)]">
             Sign in to Horsie
           </h1>
-          <p className="mt-1.5 text-[13px] text-[var(--text-secondary)]">
+          <p className="mt-1.5 text-[0.8125rem] text-[var(--text-secondary)]">
             Enter your server access token to start a secure browser session.
           </p>
         </div>
@@ -66,7 +66,7 @@ export function AuthGate() {
           <div>
             <label
               htmlFor="horsie-token-input"
-              className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
+              className="mb-1.5 flex items-center gap-1.5 text-[0.75rem] font-medium text-[var(--text-secondary)]"
             >
               <Lock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               Server Token
@@ -85,7 +85,7 @@ export function AuthGate() {
                 }}
                 placeholder="ti_..."
                 disabled={submitting}
-                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] py-2 pl-3 pr-9 font-mono text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] transition-colors"
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] py-2 pl-3 pr-9 font-mono text-[0.8125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] transition-colors"
               />
               <button
                 type="button"
@@ -101,7 +101,7 @@ export function AuthGate() {
           {error && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border px-3 py-2 text-[12.5px]"
+              className="flex items-start gap-2 rounded-lg border px-3 py-2 text-[0.78125rem]"
               style={{
                 backgroundColor: "var(--status-danger-bg)",
                 borderColor: "var(--status-danger-border)",
@@ -116,7 +116,7 @@ export function AuthGate() {
           <button
             type="submit"
             disabled={submitting}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-[13.5px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors cursor-pointer"
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-[0.84375rem] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors cursor-pointer"
           >
             {submitting ? (
               <>
@@ -132,7 +132,7 @@ export function AuthGate() {
           </button>
         </form>
 
-        <p className="mt-5 text-center text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+        <p className="mt-5 text-center text-[0.71875rem] leading-relaxed text-[var(--text-muted)]">
           Stored in an <code className="rounded bg-[var(--bg-kbd)] px-1 py-0.5">HttpOnly</code>{" "}
           cookie — your token never appears in URLs. Find your local token in{" "}
           <code className="rounded bg-[var(--bg-kbd)] px-1 py-0.5">server.token</code>.

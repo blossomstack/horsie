@@ -42,11 +42,11 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       >
         <div className="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-2.5">
           <div className="min-w-0 flex items-center gap-2">
-            <span className="truncate text-[13px] font-medium text-white/95">
+            <span className="truncate text-[0.8125rem] font-medium text-white/95">
               {image.filename}
             </span>
             {image.sizeBytes != null && (
-              <span className="shrink-0 text-[11.5px] text-white/60 tabular-nums">
+              <span className="shrink-0 text-[0.71875rem] text-white/60 tabular-nums">
                 {formatAttachmentSize(image.sizeBytes)}
               </span>
             )}
@@ -55,7 +55,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
             <a
               href={image.url}
               download={image.filename}
-              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium text-white/85 transition-colors hover:bg-white/10 hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[0.75rem] font-medium text-white/85 transition-colors hover:bg-white/10 hover:text-white"
             >
               <Download className="h-3.5 w-3.5" />
               Download

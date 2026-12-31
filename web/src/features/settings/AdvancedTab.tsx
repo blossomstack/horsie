@@ -98,9 +98,14 @@ export function AdvancedTab({
   const [notice, setNotice] = useState<string | null>(null);
   const [secrets, setSecrets] = useState<SecretPolicy[] | null>(null);
 
-  useEffect(() => {
+  // Reset the draft when new settings arrive (e.g. after a save). Done during render, not in an
+  // effect: an effect also ran after mount and could wipe an edit made right after the first
+  // paint (#HorsieDev/212).
+  const [draftSettings, setDraftSettings] = useState(settings);
+  if (draftSettings !== settings) {
+    setDraftSettings(settings);
     setDraft(createAdvancedDraft(settings));
-  }, [settings]);
+  }
 
   useEffect(() => {
     listSecretPolicies(api)
@@ -161,7 +166,7 @@ export function AdvancedTab({
             <input
               id="classifier-timeout"
               inputMode="numeric"
-              className={`${INPUT_CLASS} max-w-[160px]`}
+              className={`${INPUT_CLASS} max-w-[10rem]`}
               value={draft.classifierTimeoutSecs}
               onChange={(e) => setDraft({ ...draft, classifierTimeoutSecs: e.target.value })}
             />
@@ -216,7 +221,7 @@ export function AdvancedTab({
       >
         <textarea
           aria-label="Fleet maintainer instructions"
-          className={`${INPUT_CLASS} min-h-[160px] font-mono text-[12.5px]`}
+          className={`${INPUT_CLASS} min-h-[10rem] font-mono text-[0.78125rem]`}
           value={draft.fleetMaintainerInstructionsMd}
           onChange={(e) => setDraft({ ...draft, fleetMaintainerInstructionsMd: e.target.value })}
         />
@@ -235,12 +240,12 @@ export function AdvancedTab({
         badge={<Lock className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
       >
         {secrets === null ? (
-          <div className="text-[12.5px] text-[var(--text-muted)]">Loading…</div>
+          <div className="text-[0.78125rem] text-[var(--text-muted)]">Loading…</div>
         ) : secrets.length === 0 ? (
-          <div className="text-[12.5px] text-[var(--text-muted)]">No secrets configured.</div>
+          <div className="text-[0.78125rem] text-[var(--text-muted)]">No secrets configured.</div>
         ) : (
-          <table className="w-full text-left text-[12.5px]">
-            <thead className="text-[11.5px] text-[var(--text-muted)]">
+          <table className="w-full text-left text-[0.78125rem]">
+            <thead className="text-[0.71875rem] text-[var(--text-muted)]">
               <tr>
                 <th className="py-1 pr-3 font-medium">Alias</th>
                 <th className="py-1 pr-3 font-medium">Backend</th>
@@ -254,7 +259,7 @@ export function AdvancedTab({
                   <td className="py-1.5 pr-3">
                     <div className="font-mono text-[var(--text-primary)]">{s.alias}</div>
                     {s.description && (
-                      <div className="text-[11.5px] text-[var(--text-muted)]">{s.description}</div>
+                      <div className="text-[0.71875rem] text-[var(--text-muted)]">{s.description}</div>
                     )}
                   </td>
                   <td className="py-1.5 pr-3">

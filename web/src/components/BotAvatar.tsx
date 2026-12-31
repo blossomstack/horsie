@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Bot } from "../api";
+import { pxToRem } from "../utils/rem";
 
 interface BotAvatarProps {
   bot?: Bot;
@@ -27,7 +28,7 @@ export function BotAvatar({ bot, fallbackLabel, size = 20, className = "" }: Bot
         width={size}
         height={size}
         onError={() => setImgFailed(true)}
-        style={{ width: size, height: size }}
+        style={{ width: pxToRem(size), height: pxToRem(size) }}
         className={`shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)] ${className}`}
       />
     );
@@ -39,7 +40,11 @@ export function BotAvatar({ bot, fallbackLabel, size = 20, className = "" }: Bot
   return (
     <span
       aria-hidden="true"
-      style={{ width: size, height: size, fontSize: Math.max(10, Math.round(size * 0.56)) }}
+      style={{
+        width: pxToRem(size),
+        height: pxToRem(size),
+        fontSize: pxToRem(Math.max(10, Math.round(size * 0.56))),
+      }}
       className={`inline-flex shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[var(--text-secondary)] font-medium select-none ${className}`}
     >
       {emoji || initial}

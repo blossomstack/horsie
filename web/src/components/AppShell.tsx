@@ -6,7 +6,6 @@ import {
   Inbox,
   Kanban,
   Loader2,
-  LogOut,
   Menu,
   MessageSquare,
   Moon,
@@ -35,10 +34,11 @@ import { BotAvatar } from "./BotAvatar";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { CreateSpaceModal } from "./CreateSpaceModal";
 import { HorsieLogo } from "./HorsieLogo";
+import { useViewHeaderSlots, ViewHeaderContext, ViewTitle } from "./ViewHeader";
 import { yieldsToEditable } from "../utils/keyboard";
 
 function navItemClass(active: boolean): string {
-  return `group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[13px] transition-colors cursor-pointer ${
+  return `group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[0.8125rem] transition-colors cursor-pointer ${
     active
       ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -47,7 +47,6 @@ function navItemClass(active: boolean): string {
 
 export function AppShell() {
   const {
-    authRequired,
     spaces,
     rootSpace,
     userSpaces,
@@ -61,7 +60,6 @@ export function AppShell() {
     sseAttempt,
     sidebarCollapsed,
     mobileDrawerOpen,
-    signOut,
     refreshAll,
     createSession,
     archiveSession,
@@ -74,6 +72,8 @@ export function AppShell() {
   const { route, navigate } = useRouter();
   const { resolvedTheme, toggleTheme } = useTheme();
   useStartupOnboarding();
+  const { slots: headerSlots, setTitleSlot, setActionsSlot, titleOverridden } =
+    useViewHeaderSlots();
 
   const [sessionsExpanded, setSessionsExpanded] = useState(true);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -226,21 +226,21 @@ export function AppShell() {
   const globalRail = (
     <aside
       aria-label="Global navigation"
-      className="flex h-full w-[200px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-global)] select-none"
+      className="flex h-full w-[12.5rem] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-global)] select-none"
     >
       {/* Top: Jump… + Collapse Sidebar */}
       <div className="flex items-center gap-1.5 px-2.5 pt-2.5 pb-2">
         <button
           type="button"
           onClick={() => setQuickSwitcherOpen(true)}
-          className="flex flex-1 items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          className="flex flex-1 items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[0.78125rem] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           style={{ boxShadow: "var(--shadow-sm)" }}
         >
           <span className="flex items-center gap-1.5 truncate">
             <Search className="h-3.5 w-3.5 shrink-0" />
             <span>Jump…</span>
           </span>
-          <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+          <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 text-[0.625rem] font-medium text-[var(--text-muted)]">
             ⌘K
           </kbd>
         </button>
@@ -260,7 +260,7 @@ export function AppShell() {
       <div className="flex-1 overflow-y-auto px-2 pb-2">
         {/* HQ section */}
         <div className="mt-1">
-          <div className="px-2 pb-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+          <div className="px-2 pb-1 text-[0.65625rem] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
             HQ
           </div>
           <nav className="space-y-0.5">
@@ -299,7 +299,7 @@ export function AppShell() {
               {userInboxOpenCount > 0 && (
                 <span
                   data-testid="inbox-badge"
-                  className="rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold leading-none tabular-nums"
+                  className="rounded-full px-1.5 py-0.5 text-[0.65625rem] font-semibold leading-none tabular-nums"
                   style={
                     userInboxUrgentCount > 0
                       ? {
@@ -334,7 +334,7 @@ export function AppShell() {
         {/* Spaces section */}
         <div className="mt-4">
           <div className="flex items-center justify-between px-2 pb-1">
-            <span className="text-[10.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            <span className="text-[0.65625rem] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
               Spaces
             </span>
             <button
@@ -353,7 +353,7 @@ export function AppShell() {
               <button
                 type="button"
                 onClick={() => setCreateSpaceOpen(true)}
-                className="flex w-full items-center gap-2 rounded-lg border border-dashed border-[var(--border-strong)] px-2.5 py-2 text-[12px] text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                className="flex w-full items-center gap-2 rounded-lg border border-dashed border-[var(--border-strong)] px-2.5 py-2 text-[0.75rem] text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Create a space</span>
@@ -403,7 +403,7 @@ export function AppShell() {
               <Settings className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
               <span>Settings</span>
             </span>
-            <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 text-[10px] text-[var(--text-muted)]">
+            <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 text-[0.625rem] text-[var(--text-muted)]">
               ⌘,
             </kbd>
           </button>
@@ -423,16 +423,6 @@ export function AppShell() {
           </button>
         </div>
 
-        {authRequired && (
-          <button
-            type="button"
-            onClick={() => void signOut()}
-            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-[12.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-          >
-            <LogOut className="h-3.5 w-3.5 shrink-0" />
-            <span>Sign Out</span>
-          </button>
-        )}
       </div>
     </aside>
   );
@@ -440,12 +430,12 @@ export function AppShell() {
   const spaceRail = showSpaceRail && activeSpace ? (
     <aside
       aria-label={`${activeSpace.name} navigation`}
-      className="flex h-full w-[230px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-space)] select-none"
+      className="flex h-full w-[14.375rem] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-space)] select-none"
     >
       {/* Space header */}
-      <div className="flex h-[44px] items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
+      <div className="flex h-11 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
         <div className="min-w-0">
-          <div className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]">
+          <div className="truncate text-[0.84375rem] font-semibold text-[var(--text-primary)]">
             {activeSpace.name}
           </div>
         </div>
@@ -486,7 +476,7 @@ export function AppShell() {
             </span>
             <span className="flex shrink-0 items-center gap-1.5">
               {(spaceMaintainerSummary?.unreadInboxCount ?? 0) > 0 && (
-                <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-[var(--accent-text)] tabular-nums">
+                <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[0.65625rem] font-semibold leading-none text-[var(--accent-text)] tabular-nums">
                   {spaceMaintainerSummary?.unreadInboxCount}
                 </span>
               )}
@@ -510,7 +500,7 @@ export function AppShell() {
               <span className="truncate">Issues</span>
             </span>
             {openIssueCount > 0 && (
-              <span className="rounded-full bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-[var(--text-secondary)] tabular-nums">
+              <span className="rounded-full bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.65625rem] font-medium leading-none text-[var(--text-secondary)] tabular-nums">
                 {openIssueCount}
               </span>
             )}
@@ -523,7 +513,7 @@ export function AppShell() {
             <button
               type="button"
               onClick={() => setSessionsExpanded((v) => !v)}
-              className="flex items-center gap-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase hover:text-[var(--text-primary)] cursor-pointer"
+              className="flex items-center gap-1 text-[0.65625rem] font-semibold tracking-wider text-[var(--text-muted)] uppercase hover:text-[var(--text-primary)] cursor-pointer"
             >
               {sessionsExpanded ? (
                 <ChevronDown className="h-3 w-3" />
@@ -556,7 +546,7 @@ export function AppShell() {
 
           {sessionError && (
             <div
-              className="mb-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]"
+              className="mb-2 rounded-lg border px-2.5 py-1.5 text-[0.71875rem]"
               style={{
                 backgroundColor: "var(--status-danger-bg)",
                 borderColor: "var(--status-danger-border)",
@@ -570,11 +560,11 @@ export function AppShell() {
           {sessionsExpanded && (
             <div className="space-y-0.5">
               {activeSpaceLoading && visibleSessions.length === 0 ? (
-                <div className="px-2 py-2 text-[12px] text-[var(--text-muted)]">
+                <div className="px-2 py-2 text-[0.75rem] text-[var(--text-muted)]">
                   Loading sessions…
                 </div>
               ) : visibleSessions.length === 0 ? (
-                <div className="px-2 py-2 text-[12px] text-[var(--text-muted)]">
+                <div className="px-2 py-2 text-[0.75rem] text-[var(--text-muted)]">
                   No active sessions yet.
                 </div>
               ) : (
@@ -600,7 +590,7 @@ export function AppShell() {
                             sessionId: session.id,
                           })
                         }
-                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[13px] cursor-pointer"
+                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[0.8125rem] cursor-pointer"
                       >
                         <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                         <span className="truncate font-normal">
@@ -706,49 +696,55 @@ export function AppShell() {
       )}
 
       {/* Column 3: Detail Canvas */}
-      <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-        {/* Persistent slim detail header */}
-        <header className="flex h-[44px] shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-3.5">
-          <div className="flex min-w-0 items-center gap-2">
-            {/* Mobile drawer button */}
-            <button
-              type="button"
-              onClick={() => setMobileDrawerOpen(true)}
-              aria-label="Open navigation"
-              className="inline-flex md:hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-
-            {/* Desktop re-expand sidebar button (always visible when collapsed!) */}
-            {sidebarCollapsed && (
+      <ViewHeaderContext.Provider value={headerSlots}>
+        <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+          {/* The view's single title bar: nav buttons, breadcrumb, then the view's own title and
+              actions, which views portal in through <ViewHeader>. */}
+          <header
+            data-testid="view-header"
+            className="@container relative flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 sm:px-3.5"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              {/* Mobile drawer button */}
               <button
                 type="button"
-                onClick={toggleSidebar}
-                title="Expand sidebar (⌘B)"
-                aria-label="Expand sidebar"
-                className="hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                onClick={() => setMobileDrawerOpen(true)}
+                aria-label="Open navigation"
+                className="inline-flex md:hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                <PanelLeftOpen className="h-4 w-4" />
+                <Menu className="h-4 w-4" />
               </button>
-            )}
 
-            <div className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
-              {headerTitle.parent && (
-                <>
-                  <span className="truncate text-[var(--text-muted)]">
-                    {headerTitle.parent}
-                  </span>
-                  <span className="text-[var(--text-muted)]">/</span>
-                </>
+              {/* Desktop re-expand sidebar button (always visible when collapsed!) */}
+              {sidebarCollapsed && (
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  title="Expand sidebar (⌘B)"
+                  aria-label="Expand sidebar"
+                  className="hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <PanelLeftOpen className="h-4 w-4" />
+                </button>
               )}
-              <h1 className="truncate font-semibold text-[var(--text-primary)]">
-                {headerTitle.primary}
-              </h1>
-            </div>
-          </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+              <nav
+                aria-label="Breadcrumb"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-[0.84375rem]"
+              >
+                {headerTitle.parent && (
+                  <span className="hidden min-w-0 max-w-[40%] shrink items-center gap-1.5 @xl:flex">
+                    <span className="truncate text-[var(--text-muted)]">{headerTitle.parent}</span>
+                    <span className="text-[var(--text-muted)]">/</span>
+                  </span>
+                )}
+                {!titleOverridden && <ViewTitle>{headerTitle.primary}</ViewTitle>}
+                <div ref={setTitleSlot} className="contents" />
+              </nav>
+            </div>
+
+            <div ref={setActionsSlot} className="flex shrink-0 items-center" />
+
             <span
               title={
                 sseStatus === "connected"
@@ -757,7 +753,7 @@ export function AppShell() {
                     ? "Offline"
                     : "Connecting…"
               }
-              className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)]"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-1 py-0.5 text-[0.6875rem] text-[var(--text-muted)]"
             >
               <span
                 className="h-2 w-2 rounded-full"
@@ -770,7 +766,8 @@ export function AppShell() {
                         : "var(--status-warning)",
                 }}
               />
-              <span className="hidden sm:inline">
+              {/* Always in the accessibility tree; visible once the bar is 48rem wide. */}
+              <span data-testid="live-status" className="sr-only @3xl:not-sr-only">
                 {sseStatus === "connected"
                   ? "Live"
                   : sseStatus === "offline"
@@ -778,19 +775,19 @@ export function AppShell() {
                     : "Syncing"}
               </span>
             </span>
+          </header>
+
+          <ConnectionBanner
+            status={sseStatus}
+            attempt={sseAttempt}
+            onRetry={() => void refreshAll().catch(() => {})}
+          />
+
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <FeatureView route={route} />
           </div>
-        </header>
-
-        <ConnectionBanner
-          status={sseStatus}
-          attempt={sseAttempt}
-          onRetry={() => void refreshAll().catch(() => {})}
-        />
-
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <FeatureView route={route} />
-        </div>
-      </main>
+        </main>
+      </ViewHeaderContext.Provider>
 
       <CreateSpaceModal />
       <QuickSwitcher />

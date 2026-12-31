@@ -151,12 +151,12 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 
   return (
     <div className="my-2.5 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)]">
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-rail-global)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-rail-global)] px-3 py-1.5 text-[0.6875rem] text-[var(--text-muted)]">
         <span className="font-mono uppercase tracking-wider">{language || "code"}</span>
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.6875rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           aria-label="Copy code"
         >
           {copied ? (
@@ -172,7 +172,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           )}
         </button>
       </div>
-      <pre className="m-0 overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.55] text-[var(--text-primary)]">
+      <pre className="m-0 overflow-x-auto p-3 font-mono text-[0.78125rem] leading-[1.55] text-[var(--text-primary)]">
         <code>
           {highlightedLines
             ? highlightedLines.map((tokens, lineIdx) => (
@@ -221,7 +221,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   );
 
   return (
-    <div className={`horsie-markdown min-w-0 break-words text-[13.5px] leading-[1.6] ${className}`}>
+    <div className={`horsie-markdown min-w-0 break-words text-[0.84375rem] leading-[1.6] ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         urlTransform={markdownUrlTransform}
@@ -231,21 +231,21 @@ export const MarkdownContent = memo(function MarkdownContent({
           },
           h1({ children }) {
             return (
-              <h1 className="mb-2 mt-4 border-b border-[var(--border-subtle)] pb-1 text-[17px] font-semibold tracking-tight text-[var(--text-primary)] first:mt-0">
+              <h1 className="mb-2 mt-4 border-b border-[var(--border-subtle)] pb-1 text-[1.0625rem] font-semibold tracking-tight text-[var(--text-primary)] first:mt-0">
                 {children}
               </h1>
             );
           },
           h2({ children }) {
             return (
-              <h2 className="mb-1.5 mt-3.5 text-[15px] font-semibold tracking-tight text-[var(--text-primary)] first:mt-0">
+              <h2 className="mb-1.5 mt-3.5 text-[0.9375rem] font-semibold tracking-tight text-[var(--text-primary)] first:mt-0">
                 {children}
               </h2>
             );
           },
           h3({ children }) {
             return (
-              <h3 className="mb-1 mt-3 text-[13.5px] font-semibold text-[var(--text-primary)] first:mt-0">
+              <h3 className="mb-1 mt-3 text-[0.84375rem] font-semibold text-[var(--text-primary)] first:mt-0">
                 {children}
               </h3>
             );
@@ -274,13 +274,13 @@ export const MarkdownContent = memo(function MarkdownContent({
           table({ children }) {
             return (
               <div className="my-2.5 overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
-                <table className="w-full border-collapse text-left text-[12.5px]">{children}</table>
+                <table className="w-full border-collapse text-left text-[0.78125rem]">{children}</table>
               </div>
             );
           },
           thead({ children }) {
             return (
-              <thead className="border-b border-[var(--border-subtle)] bg-[var(--bg-rail-global)] text-[11.5px] font-semibold text-[var(--text-secondary)]">
+              <thead className="border-b border-[var(--border-subtle)] bg-[var(--bg-rail-global)] text-[0.71875rem] font-semibold text-[var(--text-secondary)]">
                 {children}
               </thead>
             );
@@ -303,7 +303,7 @@ export const MarkdownContent = memo(function MarkdownContent({
                 <a
                   href={href}
                   onClick={(e) => handleLinkClick(e, href)}
-                  className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--accent-text)] no-underline transition-opacity hover:opacity-85"
+                  className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[0.78125rem] font-medium text-[var(--accent-text)] no-underline transition-opacity hover:opacity-85"
                 >
                   <FileText className="h-3 w-3 shrink-0" />
                   <span>{children}</span>
@@ -335,7 +335,7 @@ export const MarkdownContent = memo(function MarkdownContent({
               return <CodeBlock language={match?.[1] ?? ""} code={raw} />;
             }
             return (
-              <code className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--text-primary)]">
+              <code className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[0.75rem] text-[var(--text-primary)]">
                 {children}
               </code>
             );

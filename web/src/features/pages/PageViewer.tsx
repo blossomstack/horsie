@@ -27,6 +27,7 @@ import {
   type PageBlockResponse,
   type PageStatus,
 } from "../../api/pages";
+import { ViewHeader, ViewTitle } from "../../components/ViewHeader";
 import { useAppStore, useRouter } from "../../state";
 import { PageBlockRenderer } from "./PageBlocks";
 import { PageImageLightbox, type PageLightboxImage } from "./PageImageLightbox";
@@ -67,7 +68,7 @@ function StatusBadge({ status }: { status: PageStatus }) {
 
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide ${styles}`}
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[0.6875rem] font-semibold tracking-wide ${styles}`}
     >
       <span
         aria-hidden="true"
@@ -368,7 +369,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-[var(--text-muted)]">
         <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
-        <span className="text-[13px]">Loading page…</span>
+        <span className="text-[0.8125rem]">Loading page…</span>
       </div>
     );
   }
@@ -381,17 +382,17 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
           <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--status-danger-bg)] text-[var(--status-danger)]">
             <AlertCircle className="h-5 w-5" />
           </div>
-          <h2 className="mt-3.5 text-[16px] font-semibold text-[var(--text-primary)]">
+          <h2 className="mt-3.5 text-[1rem] font-semibold text-[var(--text-primary)]">
             Couldn&apos;t open page
           </h2>
-          <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+          <p className="mt-1.5 text-[0.8125rem] leading-relaxed text-[var(--text-secondary)]">
             {loadError || "This page could not be found."}
           </p>
           <div className="mt-5 flex items-center justify-center gap-2">
             <button
               type="button"
               onClick={handleBack}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[0.8125rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back
@@ -399,7 +400,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
             <button
               type="button"
               onClick={() => void loadPage()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.8125rem] font-medium text-white hover:bg-[var(--accent-hover)]"
             >
               Retry
             </button>
@@ -417,108 +418,112 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
-      {/* Top Header Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 sm:px-5">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <button
-            type="button"
-            onClick={handleBack}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Back</span>
-          </button>
-
-          <span className="h-4 w-px shrink-0 bg-[var(--border-subtle)]" aria-hidden="true" />
-
-          <div className="flex min-w-0 items-center gap-2">
-            <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-            <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]">
-              {page.title}
-            </h1>
+      <ViewHeader
+        title={
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label="Back"
+              title="Back"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+            <FileText className="hidden h-4 w-4 shrink-0 text-[var(--accent)] @xl:block" aria-hidden="true" />
+            <ViewTitle title={page.title}>{page.title}</ViewTitle>
             {page.version > 1 && (
-              <span className="shrink-0 rounded-md bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
+              <span className="hidden shrink-0 rounded-md bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.6875rem] font-medium text-[var(--text-muted)] tabular-nums @xl:inline">
                 v{page.version}
               </span>
             )}
-            <StatusBadge status={page.status} />
+            <span className="hidden shrink-0 @lg:inline-flex">
+              <StatusBadge status={page.status} />
+            </span>
           </div>
-        </div>
+        }
+        actions={
+          <>
+            {page.sections.length > 1 && (
+              <button
+                type="button"
+                onClick={toggleToc}
+                aria-pressed={!tocCollapsed}
+                title={tocCollapsed ? "Show section outline" : "Hide section outline"}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition-colors ${
+                  !tocCollapsed
+                    ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+                <span className="hidden @2xl:inline">Outline</span>
+              </button>
+            )}
 
-        {/* Header actions */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {page.sections.length > 1 && (
             <button
               type="button"
-              onClick={toggleToc}
-              aria-pressed={!tocCollapsed}
-              title={tocCollapsed ? "Show section outline" : "Hide section outline"}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-                !tocCollapsed
-                  ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+              onClick={() => setQaOpen((prev) => !prev)}
+              aria-pressed={qaOpen}
+              aria-label="Ask Q&A"
+              title="Ask Q&A"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[0.75rem] font-medium transition-colors ${
+                qaOpen
+                  ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <PanelLeft className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Outline</span>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span className="hidden @md:inline">Ask Q&amp;A</span>
             </button>
-          )}
+          </>
+        }
+        overflowActions={
+          <>
+            {page.status !== "Open" && (
+              <button
+                type="button"
+                disabled={reopening}
+                data-close-overflow
+                onClick={() => void handleReopen()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {reopening ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                <span>Reopen</span>
+              </button>
+            )}
 
-          <button
-            type="button"
-            onClick={() => setQaOpen((prev) => !prev)}
-            aria-pressed={qaOpen}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-              qaOpen
-                ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>Ask Q&amp;A</span>
-          </button>
-
-          {page.status !== "Open" && (
-            <button
-              type="button"
-              disabled={reopening}
-              onClick={() => void handleReopen()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-            >
-              {reopening ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RotateCcw className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden sm:inline">Reopen</span>
-            </button>
-          )}
-
-          {page.status !== "Archived" && (
-          <button
-            type="button"
-            onClick={() => setArchiveConfirmOpen(true)}
-            title="Archive page"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger-border)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-text)]"
-          >
-            <Archive className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Archive</span>
-          </button>
-          )}
-        </div>
-      </header>
+            {page.status !== "Archived" && (
+              <button
+                type="button"
+                onClick={() => setArchiveConfirmOpen(true)}
+                data-close-overflow
+                title="Archive page"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger-border)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-text)]"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>Archive</span>
+              </button>
+            )}
+          </>
+        }
+      />
 
       {/* Optional live-update or deleted banners */}
       {deletedNotice && (
         <div
           role="alert"
-          className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-4 py-2 text-[12.5px] text-[var(--status-warning-text)]"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-4 py-2 text-[0.78125rem] text-[var(--status-warning-text)]"
         >
           <span>This page was archived or removed from the space.</span>
           <button
             type="button"
             onClick={handleBack}
-            className="rounded-md border border-[var(--status-warning-border)] px-2.5 py-0.5 text-[12px] font-medium hover:bg-black/5"
+            className="rounded-md border border-[var(--status-warning-border)] px-2.5 py-0.5 text-[0.75rem] font-medium hover:bg-black/5"
           >
             Return
           </button>
@@ -526,7 +531,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
       )}
 
       {updatedBannerVersion !== null && !deletedNotice && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--accent)]/20 bg-[var(--accent-soft)]/70 px-4 py-1.5 text-[12px] text-[var(--accent-text)]">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--accent)]/20 bg-[var(--accent-soft)]/70 px-4 py-1.5 text-[0.75rem] text-[var(--accent-text)]">
           <span>Page updated to v{updatedBannerVersion}. Unsaved selections were preserved.</span>
           <button
             type="button"
@@ -545,14 +550,14 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
         {!tocCollapsed && page.sections.length > 0 && (
           <nav
             aria-label="Page sections"
-            className="hidden w-[236px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-space)] md:flex"
+            className="hidden w-[14.75rem] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-rail-space)] md:flex"
           >
             <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              <span className="text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Sections ({page.sections.length})
               </span>
               {progress && progress.total > 0 && (
-                <span className="text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
+                <span className="text-[0.6875rem] font-medium text-[var(--text-muted)] tabular-nums">
                   {progress.answered}/{progress.total}
                 </span>
               )}
@@ -571,13 +576,13 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                     type="button"
                     aria-current={isActive ? "step" : undefined}
                     onClick={() => selectSection(idx)}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors ${
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[0.78125rem] transition-colors ${
                       isActive
                         ? "bg-[var(--bg-active)] font-semibold text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <span className="w-4 shrink-0 text-right text-[11px] text-[var(--text-muted)] tabular-nums">
+                    <span className="w-4 shrink-0 text-right text-[0.6875rem] text-[var(--text-muted)] tabular-nums">
                       {idx + 1}.
                     </span>
                     <span className="min-w-0 flex-1 truncate">{sec.title}</span>
@@ -616,7 +621,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                   type="button"
                   disabled={!hasPrev}
                   onClick={() => selectSection(activeSectionIndex - 1)}
-                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
                   Prev
@@ -625,7 +630,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                   type="button"
                   disabled={!hasNext}
                   onClick={() => selectSection(activeSectionIndex + 1)}
-                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Next
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -638,10 +643,10 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
         {/* Center Editorial Document + Sticky Action Bar */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div ref={docScrollRef} className="min-h-0 flex-1 overflow-y-auto">
-            <article className="mx-auto max-w-[760px] px-5 py-7 sm:px-8 sm:py-9">
+            <article className="mx-auto max-w-[47.5rem] px-5 py-7 sm:px-8 sm:py-9">
               {/* Document Hero */}
               <div className="border-b border-[var(--border-subtle)] pb-5">
-                <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+                <div className="flex flex-wrap items-center gap-2 text-[0.71875rem] text-[var(--text-muted)]">
                   <span>
                     Section {Math.min(activeSectionIndex + 1, Math.max(page.sections.length, 1))}{" "}
                     of {Math.max(page.sections.length, 1)}
@@ -653,11 +658,11 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                     </>
                   )}
                 </div>
-                <h2 className="mt-1.5 text-[22px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[25px]">
+                <h2 className="mt-1.5 text-[1.375rem] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[1.5625rem]">
                   {page.title}
                 </h2>
                 {page.summary && (
-                  <p className="mt-2 text-[14.5px] leading-relaxed text-[var(--text-secondary)]">
+                  <p className="mt-2 text-[0.90625rem] leading-relaxed text-[var(--text-secondary)]">
                     {page.summary}
                   </p>
                 )}
@@ -669,7 +674,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                       aria-label="Select section"
                       value={activeSectionIndex}
                       onChange={(e) => selectSection(Number(e.target.value))}
-                      className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-[13px] text-[var(--text-primary)]"
+                      className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-1.5 text-[0.8125rem] text-[var(--text-primary)]"
                     >
                       {page.sections.map((sec, idx) => (
                         <option key={sec.id} value={idx}>
@@ -685,13 +690,13 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
               {activeSection ? (
                 <div className="mt-7">
                   <div className="mb-5 flex items-center justify-between gap-3">
-                    <h3 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+                    <h3 className="text-[1.125rem] font-semibold tracking-tight text-[var(--text-primary)]">
                       {activeSection.title}
                     </h3>
                     <button
                       type="button"
                       onClick={() => handleAskContext(activeSection.title)}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[0.75rem] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <MessageSquare className="h-3.5 w-3.5" />
                       Ask about section
@@ -718,7 +723,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                   </div>
                 </div>
               ) : (
-                <p className="mt-8 text-[13.5px] text-[var(--text-muted)]">
+                <p className="mt-8 text-[0.84375rem] text-[var(--text-muted)]">
                   This page has no sections yet.
                 </p>
               )}
@@ -734,10 +739,10 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                     >
                       <ChevronLeft className="h-4 w-4 text-[var(--text-muted)]" />
                       <div>
-                        <div className="text-[10.5px] uppercase tracking-wider text-[var(--text-muted)]">
+                        <div className="text-[0.65625rem] uppercase tracking-wider text-[var(--text-muted)]">
                           Previous
                         </div>
-                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                        <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
                           {page.sections[activeSectionIndex - 1].title}
                         </div>
                       </div>
@@ -753,10 +758,10 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                       className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-right transition-colors hover:bg-[var(--bg-hover)]"
                     >
                       <div>
-                        <div className="text-[10.5px] uppercase tracking-wider text-[var(--text-muted)]">
+                        <div className="text-[0.65625rem] uppercase tracking-wider text-[var(--text-muted)]">
                           Next
                         </div>
-                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                        <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
                           {page.sections[activeSectionIndex + 1].title}
                         </div>
                       </div>
@@ -776,7 +781,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
               {actionError && (
                 <div
                   role="alert"
-                  className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12.5px] text-[var(--status-danger-text)]"
+                  className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.78125rem] text-[var(--status-danger-text)]"
                 >
                   <div className="flex items-center gap-2">
                     <AlertCircle className="h-4 w-4 shrink-0" />
@@ -793,9 +798,9 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                 </div>
               )}
 
-              <div className="mx-auto flex max-w-[760px] flex-wrap items-center justify-between gap-3">
+              <div className="mx-auto flex max-w-[47.5rem] flex-wrap items-center justify-between gap-3">
                 {/* Left: progress + toast */}
-                <div className="flex flex-wrap items-center gap-2.5 text-[12.5px]">
+                <div className="flex flex-wrap items-center gap-2.5 text-[0.78125rem]">
                   {progress && progress.total > 0 && (
                     <span className="font-medium text-[var(--text-secondary)] tabular-nums">
                       {progress.answered}/{progress.total} answered
@@ -804,11 +809,11 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
 
                   {page.status === "Open" && progress && progress.requiredTotal > 0 && (
                     progress.requiredMissing > 0 ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--status-warning-text)] tabular-nums">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-2.5 py-0.5 text-[0.71875rem] font-medium text-[var(--status-warning-text)] tabular-nums">
                         {progress.requiredMissing} required remaining
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-0.5 text-[0.71875rem] font-medium text-emerald-700 dark:text-emerald-300">
                         <Check className="h-3 w-3" />
                         All required complete
                       </span>
@@ -818,7 +823,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                   {feedbackToast && (
                     <span
                       role="status"
-                      className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-300"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[0.75rem] font-medium text-emerald-700 dark:text-emerald-300"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       {feedbackToast}
@@ -834,7 +839,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                         type="button"
                         disabled={savingDraft || submitting || !dirty}
                         onClick={() => void handleSaveDraft()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {savingDraft ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -848,7 +853,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                         type="button"
                         disabled={submitting || savingDraft}
                         onClick={() => void handleSubmit()}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-1.5 text-[12.5px] font-semibold text-white shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-1.5 text-[0.78125rem] font-semibold text-white shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         {submitting ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -869,7 +874,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                       type="button"
                       disabled={reopening}
                       onClick={() => void handleReopen()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
                       {reopening ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -923,11 +928,11 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
           >
             <h2
               id="archive-page-title"
-              className="text-[15.5px] font-semibold text-[var(--text-primary)]"
+              className="text-[0.96875rem] font-semibold text-[var(--text-primary)]"
             >
               Archive this page?
             </h2>
-            <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+            <p className="mt-1.5 text-[0.8125rem] leading-relaxed text-[var(--text-secondary)]">
               &ldquo;{page.title}&rdquo; will be marked as archived and become read-only. Its
               responses are kept, and you can reopen it later.
             </p>
@@ -936,7 +941,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                 type="button"
                 disabled={archiving}
                 onClick={() => setArchiveConfirmOpen(false)}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 Cancel
               </button>
@@ -944,7 +949,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                 type="button"
                 disabled={archiving}
                 onClick={() => void handleConfirmArchive()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white hover:opacity-90 disabled:opacity-50"
               >
                 {archiving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 Archive Page

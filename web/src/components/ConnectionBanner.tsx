@@ -18,7 +18,7 @@ export function ConnectionBanner({ status, attempt, onRetry }: ConnectionBannerP
     <div
       role="status"
       aria-live="polite"
-      className="flex items-center justify-between gap-3 border-b px-4 py-1.5 text-[12px]"
+      className="flex items-center justify-between gap-3 border-b px-4 py-1.5 text-[0.75rem]"
       style={{
         backgroundColor: isOffline ? "var(--status-danger-bg)" : "var(--status-warning-bg)",
         borderColor: isOffline ? "var(--status-danger-border)" : "var(--status-warning-border)",
@@ -41,7 +41,7 @@ export function ConnectionBanner({ status, attempt, onRetry }: ConnectionBannerP
         <button
           type="button"
           onClick={onRetry}
-          className="shrink-0 rounded px-2 py-0.5 text-[11.5px] font-medium underline-offset-2 hover:underline cursor-pointer"
+          className="shrink-0 rounded px-2 py-0.5 text-[0.71875rem] font-medium underline-offset-2 hover:underline cursor-pointer"
         >
           Retry now
         </button>

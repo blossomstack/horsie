@@ -66,11 +66,11 @@ export function ResolveWithNoteModal({
           <div>
             <h2
               id="resolve-note-modal-title"
-              className="m-0 text-[15px] font-semibold text-[var(--text-primary)]"
+              className="m-0 text-[0.9375rem] font-semibold text-[var(--text-primary)]"
             >
               Mark Done with Note
             </h2>
-            <p className="mt-1 mb-0 text-[12.5px] text-[var(--text-secondary)]">
+            <p className="mt-1 mb-0 text-[0.78125rem] text-[var(--text-secondary)]">
               {item.title}
             </p>
           </div>
@@ -88,7 +88,7 @@ export function ResolveWithNoteModal({
         <div className="mt-3.5">
           <label
             htmlFor="inbox-resolution-note"
-            className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]"
+            className="mb-1.5 block text-[0.75rem] font-medium text-[var(--text-secondary)]"
           >
             Note for the space maintainer
           </label>
@@ -106,17 +106,17 @@ export function ResolveWithNoteModal({
               }
             }}
             placeholder="Share your decision, instructions, or context…"
-            className="w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+            className="w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-[0.8125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
           />
-          <p className="mt-1 mb-0 text-[11px] text-[var(--text-muted)]">
-            Press <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[10.5px]">⌘/Ctrl+Enter</kbd> to submit.
+          <p className="mt-1 mb-0 text-[0.6875rem] text-[var(--text-muted)]">
+            Press <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[0.65625rem]">⌘/Ctrl+Enter</kbd> to submit.
           </p>
         </div>
 
         {error && (
           <div
             role="alert"
-            className="mt-3 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12px] text-[var(--status-danger-text)]"
+            className="mt-3 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.75rem] text-[var(--status-danger-text)]"
           >
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{error}</span>
@@ -128,7 +128,7 @@ export function ResolveWithNoteModal({
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
           >
             Cancel
           </button>
@@ -136,7 +136,7 @@ export function ResolveWithNoteModal({
             type="button"
             disabled={submitting}
             onClick={onSubmit}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             {submitting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />

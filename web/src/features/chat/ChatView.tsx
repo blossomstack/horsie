@@ -74,6 +74,14 @@ export interface ChatViewProps {
   sessionId?: string;
 }
 
+/**
+ * React events from the session header, portaled into the shell's title bar, bubble to the chat
+ * container too; only drags over the chat area itself should count.
+ */
+function isOutsideChatArea(e: React.DragEvent): boolean {
+  return !e.currentTarget.contains(e.target as Node);
+}
+
 export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewProps) {
   const {
     api,
@@ -461,6 +469,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   // Drag & drop handlers
   const handleDragOver = useCallback((e: React.DragEvent) => {
+    if (isOutsideChatArea(e)) return;
     if (e.dataTransfer?.types.includes("Files")) {
       e.preventDefault();
       setIsDragOver(true);
@@ -474,6 +483,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
+      if (isOutsideChatArea(e)) return;
       e.preventDefault();
       setIsDragOver(false);
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
@@ -822,13 +832,13 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
       return (
         <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
           <AlertTriangle className="h-5 w-5 text-[var(--status-danger-text)]" />
-          <p className="max-w-sm text-[13px] text-[var(--text-secondary)]">
+          <p className="max-w-sm text-[0.8125rem] text-[var(--text-secondary)]">
             Couldn't load Horsie: {rootBotError}
           </p>
           <button
             type="button"
             onClick={() => setRootBotAttempt((n) => n + 1)}
-            className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
             Retry
           </button>
@@ -838,7 +848,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center">
         <Loader2 className="h-5 w-5 animate-spin text-[var(--text-muted)]" />
-        <p className="mt-2.5 text-[13px] text-[var(--text-secondary)]">
+        <p className="mt-2.5 text-[0.8125rem] text-[var(--text-secondary)]">
           Loading {mode === "horsie" ? "Horsie" : mode === "maintainer" ? "Space Maintainer" : "session"}…
         </p>
       </div>
@@ -893,7 +903,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
                   type="button"
                   disabled={loadingOlder}
                   onClick={() => void handleLoadEarlier()}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
                 >
                   {loadingOlder && <Loader2 className="h-3 w-3 animate-spin" />}
                   <span>{loadingOlder ? "Loading…" : "Load earlier messages"}</span>
@@ -905,22 +915,22 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
             {initialLoading && !transcript.loadedOnce && visibleMessages.length === 0 && (
               <div className="flex flex-col items-center justify-center py-20 text-[var(--text-muted)]">
                 <Loader2 className="h-5 w-5 animate-spin" />
-                <span className="mt-2 text-[12.5px]">Loading transcript…</span>
+                <span className="mt-2 text-[0.78125rem]">Loading transcript…</span>
               </div>
             )}
 
             {/* Load error */}
             {loadError && visibleMessages.length === 0 && (
-              <div className="mx-4 my-8 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-[13px] text-[var(--status-danger-text)]">
+              <div className="mx-4 my-8 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-[0.8125rem] text-[var(--status-danger-text)]">
                 <div className="flex items-center gap-2 font-medium">
                   <AlertTriangle className="h-4 w-4 shrink-0" />
                   <span>Could not load transcript</span>
                 </div>
-                <p className="mt-1 text-[12.5px] opacity-90">{loadError}</p>
+                <p className="mt-1 text-[0.78125rem] opacity-90">{loadError}</p>
                 <button
                   type="button"
                   onClick={() => void refreshSession(resolvedSessionId)}
-                  className="mt-3 rounded-lg border border-[var(--status-danger-border)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  className="mt-3 rounded-lg border border-[var(--status-danger-border)] bg-[var(--bg-surface)] px-3 py-1 text-[0.75rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   Retry
                 </button>
@@ -940,10 +950,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
                       <MessageSquarePlus className="h-5 w-5" />
                     </div>
                   )}
-                  <h2 className="mt-3.5 text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  <h2 className="mt-3.5 text-[1rem] font-semibold tracking-tight text-[var(--text-primary)]">
                     {headerTitle}
                   </h2>
-                  <p className="mt-1 max-w-md text-[13px] text-[var(--text-secondary)]">
+                  <p className="mt-1 max-w-md text-[0.8125rem] text-[var(--text-secondary)]">
                     {mode === "horsie"
                       ? "Coordinate across spaces, check status, or start a new workflow."
                       : mode === "maintainer"
@@ -984,11 +994,11 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
                     )}
                   </div>
                   <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex items-center gap-2 text-[11.5px]">
+                    <div className="flex items-center gap-2 text-[0.71875rem]">
                       <span className="font-semibold text-[var(--text-primary)]">
                         {assistantLabel}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)]">
+                      <span className="inline-flex items-center gap-1 text-[0.6875rem] text-[var(--accent-text)]">
                         <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] animate-pulse-dot" />
                         <span>Responding…</span>
                       </span>
@@ -1021,7 +1031,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
                     {!transcript.streaming.text &&
                       !transcript.streaming.thinking &&
                       transcript.streaming.toolCalls.length === 0 && (
-                        <div className="flex items-center gap-1.5 py-1 text-[12.5px] text-[var(--text-muted)]">
+                        <div className="flex items-center gap-1.5 py-1 text-[0.78125rem] text-[var(--text-muted)]">
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           <span>Working…</span>
                         </div>
@@ -1033,7 +1043,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
             {/* Runtime error banner */}
             {transcript.lastError && (
-              <div className="mx-4 my-2 flex items-start gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--status-danger-text)]">
+              <div className="mx-4 my-2 flex items-start gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-[0.78125rem] text-[var(--status-danger-text)]">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span className="flex-1 whitespace-pre-wrap">{transcript.lastError}</span>
               </div>
@@ -1043,11 +1053,11 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
         {/* Floating "Jump to latest" pill when scrolled up */}
         {showJumpToLatest && (
-          <div className="pointer-events-none absolute bottom-[118px] left-1/2 z-20 -translate-x-1/2">
+          <div className="pointer-events-none absolute bottom-[7.375rem] left-1/2 z-20 -translate-x-1/2">
             <button
               type="button"
               onClick={() => scrollToBottom("smooth")}
-              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-md)] transition-transform hover:scale-[1.02] hover:bg-[var(--bg-hover)]"
+              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] shadow-[var(--shadow-md)] transition-transform hover:scale-[1.02] hover:bg-[var(--bg-hover)]"
             >
               {transcript.isRunning && (
                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] animate-pulse-dot" />
@@ -1104,10 +1114,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
               <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
                 <Upload className="h-5 w-5" />
               </div>
-              <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+              <div className="text-[0.875rem] font-semibold text-[var(--text-primary)]">
                 Drop files or images to attach
               </div>
-              <div className="text-[12px] text-[var(--text-muted)]">
+              <div className="text-[0.75rem] text-[var(--text-muted)]">
                 They will be uploaded when you send your message
               </div>
             </div>

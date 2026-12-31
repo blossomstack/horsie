@@ -167,7 +167,7 @@ function RuntimeCard({
       }
       badge={<StatusBadge tone={status.badgeTone}>{status.label}</StatusBadge>}
       actions={
-        <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
+        <label className="flex items-center gap-2 text-[0.78125rem] text-[var(--text-secondary)]">
           Enabled
           <ToggleSwitch
             ariaLabel={`Enable ${meta.label}`}
@@ -351,7 +351,7 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
   return (
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[12.5px]">
+        <div className="flex items-center gap-2 text-[0.78125rem]">
           <span className="font-medium text-[var(--text-primary)]">Sign-in</span>
           {auth === null ? (
             <StatusBadge tone="neutral">Checking…</StatusBadge>
@@ -360,7 +360,7 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
           ) : (
             <StatusBadge tone="warning">Signed out</StatusBadge>
           )}
-          {auth?.detail && <span className="text-[11.5px] text-[var(--text-muted)]">{auth.detail}</span>}
+          {auth?.detail && <span className="text-[0.71875rem] text-[var(--text-muted)]">{auth.detail}</span>}
         </div>
         <div className="flex gap-2">
           {auth?.signedIn ? (
@@ -419,7 +419,7 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
             });
           }}
         >
-          <p className="text-[12px] text-[var(--text-secondary)]">
+          <p className="text-[0.75rem] text-[var(--text-secondary)]">
             Finish signing in at{" "}
             <a
               href={pending.url}

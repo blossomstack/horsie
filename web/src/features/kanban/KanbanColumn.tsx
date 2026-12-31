@@ -63,7 +63,7 @@ export function KanbanColumn({
       aria-label={`${column.label} column`}
       onDragOver={(e) => onDragOverColumn(e, column.status)}
       onDrop={(e) => onDropOnColumn(e, column.status)}
-      className={`flex h-full min-h-0 min-w-[232px] flex-1 flex-col rounded-2xl border transition-colors duration-150 ${
+      className={`flex h-full min-h-0 min-w-[14.5rem] flex-1 flex-col rounded-2xl border transition-colors duration-150 ${
         isColumnDropActive
           ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]"
           : "border-[var(--border-subtle)] bg-[var(--bg-rail-space)]"
@@ -77,13 +77,13 @@ export function KanbanColumn({
             style={{ backgroundColor: column.dotColor }}
             aria-hidden="true"
           />
-          <h3 className="text-[12.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <h3 className="text-[0.78125rem] font-semibold tracking-tight text-[var(--text-primary)]">
             {column.label}
           </h3>
         </div>
         <span
           data-testid={`kanban-col-count-${column.status}`}
-          className="inline-flex h-5 min-w-[22px] items-center justify-center rounded-full bg-[var(--bg-hover)] px-1.5 text-[11px] font-medium tabular-nums text-[var(--text-secondary)]"
+          className="inline-flex h-5 min-w-[1.375rem] items-center justify-center rounded-full bg-[var(--bg-hover)] px-1.5 text-[0.6875rem] font-medium tabular-nums text-[var(--text-secondary)]"
         >
           {items.length}
         </span>
@@ -93,7 +93,7 @@ export function KanbanColumn({
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-2.5 pb-3">
         {items.length === 0 ? (
           <div
-            className={`flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed px-4 py-8 text-center text-[12px] transition-colors ${
+            className={`flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed px-4 py-8 text-center text-[0.75rem] transition-colors ${
               isColumnDropActive
                 ? "border-[var(--accent)] text-[var(--accent-text)]"
                 : "border-[var(--border-subtle)] text-[var(--text-muted)]"

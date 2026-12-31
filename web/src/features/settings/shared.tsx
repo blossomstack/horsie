@@ -5,6 +5,34 @@ import type { ExternalAgentsConfig } from "../../api/settings";
 
 export const THINKING_LEVELS: ThinkingLevel[] = ["Off", "Low", "Medium", "High"];
 
+/**
+ * Arrow/Home/End keys for a `role="radiogroup"` of `role="radio"` buttons (ARIA radio pattern):
+ * moves the selection and focus. Pair with `tabIndex={checked ? 0 : -1}` on each radio.
+ */
+export function radioGroupKeyDown<T>(
+  e: React.KeyboardEvent<HTMLElement>,
+  values: readonly T[],
+  current: T,
+  select: (value: T) => void,
+) {
+  const last = values.length - 1;
+  const at = Math.max(0, values.indexOf(current));
+  const next =
+    e.key === "ArrowRight" || e.key === "ArrowDown"
+      ? at === last ? 0 : at + 1
+      : e.key === "ArrowLeft" || e.key === "ArrowUp"
+        ? at === 0 ? last : at - 1
+        : e.key === "Home"
+          ? 0
+          : e.key === "End"
+            ? last
+            : null;
+  if (next === null) return;
+  e.preventDefault();
+  select(values[next]);
+  e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[next]?.focus();
+}
+
 export function SettingsPageHeader({
   title,
   description,
@@ -17,11 +45,11 @@ export function SettingsPageHeader({
   return (
     <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
       <div className="min-w-0">
-        <h2 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+        <h2 className="text-[1.125rem] font-semibold tracking-tight text-[var(--text-primary)]">
           {title}
         </h2>
         {description && (
-          <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{description}</p>
+          <p className="mt-1 text-[0.8125rem] text-[var(--text-secondary)]">{description}</p>
         )}
       </div>
       {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
@@ -47,11 +75,11 @@ export function SettingsCard({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{title}</h3>
+            <h3 className="text-[0.84375rem] font-semibold text-[var(--text-primary)]">{title}</h3>
             {badge}
           </div>
           {description && (
-            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{description}</p>
+            <p className="mt-0.5 text-[0.75rem] text-[var(--text-secondary)]">{description}</p>
           )}
         </div>
         {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
@@ -77,11 +105,11 @@ export function FieldLabel({
       <div className="flex items-baseline justify-between gap-2">
         <label
           htmlFor={htmlFor}
-          className="block text-[12px] font-medium text-[var(--text-primary)]"
+          className="block text-[0.75rem] font-medium text-[var(--text-primary)]"
         >
           {label}
         </label>
-        {hint && <span className="text-[11px] text-[var(--text-muted)]">{hint}</span>}
+        {hint && <span className="text-[0.6875rem] text-[var(--text-muted)]">{hint}</span>}
       </div>
       {children}
     </div>
@@ -89,19 +117,19 @@ export function FieldLabel({
 }
 
 export const INPUT_CLASS =
-  "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50";
+  "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-1.5 text-[0.8125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50";
 
 export const SELECT_CLASS =
-  "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50";
+  "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[0.8125rem] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50";
 
 export const BTN_PRIMARY =
-  "inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors cursor-pointer";
+  "inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors cursor-pointer";
 
 export const BTN_SECONDARY =
-  "inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer";
+  "inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors cursor-pointer";
 
 export const BTN_DANGER =
-  "inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--status-danger-text)] hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer";
+  "inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--status-danger-text)] hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer";
 
 export function ToggleSwitch({
   checked,
@@ -173,7 +201,7 @@ export function StatusBadge({
   };
   return (
     <span
-      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-tight"
+      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[0.6875rem] font-medium leading-tight"
       style={styles[tone]}
     >
       {children}
@@ -231,7 +259,7 @@ export function InlineBanner({
   return (
     <div
       role={tone === "error" ? "alert" : "status"}
-      className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12.5px]"
+      className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[0.78125rem]"
       style={style}
     >
       <span className="flex items-center gap-2 min-w-0">
@@ -344,15 +372,15 @@ export function TagListEditor({
         </button>
       </div>
       {items.length === 0 ? (
-        <div className="text-[12px] text-[var(--text-muted)]">{emptyText}</div>
+        <div className="text-[0.75rem] text-[var(--text-muted)]">{emptyText}</div>
       ) : (
         <div className="flex flex-wrap gap-1.5">
           {items.map((item) => (
             <span
               key={item}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-0.5 text-[12px] text-[var(--text-primary)]"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-0.5 text-[0.75rem] text-[var(--text-primary)]"
             >
-              <span className="max-w-[240px] truncate">{item}</span>
+              <span className="max-w-[15rem] truncate">{item}</span>
               <button
                 type="button"
                 onClick={() => onChange(items.filter((x) => x !== item))}
