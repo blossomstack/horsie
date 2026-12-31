@@ -131,7 +131,7 @@ export function Composer({
     placeholder ??
     (isRunning
       ? "Type to steer or queue a follow-up…"
-      : "Message… (Enter to send, Shift+Enter for newline)");
+      : "Message…"); // the hint line under the composer explains Enter / Shift+Enter
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-3.5 pt-2">

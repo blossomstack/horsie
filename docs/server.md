@@ -171,3 +171,81 @@ All state is stored under `--data-dir` (default `~/.horsie`):
 - `server.token` — Auto-generated loopback bearer token (when neither `--token` nor `--no-auth` is used)
 
 For common errors (such as missing token on non-loopback bind or port conflicts), see [Troubleshooting](troubleshooting.md).
+
+---
+
+## 7. Web UI
+
+`horsie-server` serves a browser UI on the same address as the API: open `http://127.0.0.1:7420/` (or your `--bind` address). It covers the root Horsie chat, spaces, Space Maintainers and coding sessions, the Kanban board, Comms, the For Me inbox, Interactive Pages and Settings, in light and dark mode. The Horsie desktop app serves the same UI from its embedded server when remote access is enabled in its settings.
+
+### Signing in
+
+- Enter the server token (`<data_dir>/server.token`, or the value of `--token` / `HORSIE_SERVER_TOKEN`) on the sign-in screen. The browser exchanges it once at `POST /api/v1/auth/session` for an `HttpOnly`, `SameSite=Strict` session cookie (`horsie_session`, with `Secure` on HTTPS), so the token never appears in URLs. **Sign Out** (sidebar or Settings → General) clears the cookie.
+- With `--no-auth` on loopback there is no sign-in screen.
+- The static UI files (`/`, `/assets/*`) are public; every `/api/v1` call still requires the cookie or a bearer token. Unknown `/api/*` routes return JSON `404`s, never the UI.
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘K` / `Ctrl+K` | Quick Switcher (spaces, sessions, issues, pages; `+` creates an issue) |
+| `⌘B` / `Ctrl+B` | Collapse or expand the sidebar |
+| `⌘,` / `Ctrl+,` | Settings (`Esc` goes back) |
+| `⌘⇧B` / `Ctrl+Shift+B` | Subagent Inspector (in a chat) |
+| `/` | Search issues (on the Kanban board) |
+
+On macOS, `Ctrl+B` and `Ctrl+K` inside a text field keep their usual text-editing meaning (cursor back / delete to end of line), so use `⌘K` / `⌘B` there. On Windows and Linux, `Ctrl` shortcuts work everywhere.
+
+### How the UI is bundled
+
+The UI is a Vite + React app in `web/`. `npm run build` writes `web/dist/`, which `horsie-server` embeds with `rust-embed`:
+
+- **Release builds** (`cargo build --release`) bake `web/dist` into the binary at compile time. Build the UI **before** `cargo build`. The GitHub release workflow does this for every `horsie-server` binary and `Horsie.app`, and so do `scripts/restart-ti.sh` and `scripts/test-instance.sh --build` (via `scripts/build-web.sh`).
+- **Debug builds** read `web/dist` from disk at runtime, so a rebuilt UI shows up without recompiling Rust.
+- If `web/dist` is empty, `/` returns `503` with a "Web UI assets are not built" page and the API keeps working.
+
+```bash
+scripts/build-web.sh                      # npm ci && npm run build in web/
+cargo build --release -p horsie-server
+```
+
+### Developing the Web UI
+
+Requires Node.js (version in `web/.nvmrc`).
+
+```bash
+# 1. Run a server (a debug build is fine) with a scratch data dir
+cargo build -p horsie-server
+target/debug/horsie-server --data-dir /tmp/horsie-dev --no-auth
+
+# 2. Start the Vite dev server with hot reload: http://localhost:5173
+cd web
+npm ci
+npm run dev        # proxies /api to http://127.0.0.1:7420; override with HORSIE_SERVER_URL
+```
+
+| Command (in `web/`) | What it does |
+| --- | --- |
+| `npm run dev` | Dev server with hot reload, API proxied to `HORSIE_SERVER_URL` (default `http://127.0.0.1:7420`) |
+| `npm run typecheck` | TypeScript checks for the app and the E2E suite |
+| `npm test` | Unit and component tests (Vitest + Testing Library, jsdom) |
+| `npm run build` | Type-check and build `web/dist` |
+| `npm run e2e` | Headless browser smoke test (Playwright), see below |
+
+CI runs the typecheck, unit tests and build before `cargo test`, then the E2E smoke test.
+
+### Headless E2E smoke test
+
+`npm run e2e` walks through the UI in headless Chromium, in light and dark mode: sign-in, the 3-column shell, creating a space and a session, a chat turn on the offline `demo` provider, creating and moving a Kanban issue, a Comms message, resolving an inbox item, a Page, Settings, the Quick Switcher and a phone-sized viewport. It fails on any browser console error.
+
+It starts its own `horsie-server` on a free loopback port with a random token, a fresh `/tmp/horsie-e2e-*` data dir seeded by `scripts/seed-demo-space.py` (synthetic data, demo provider only) and a throwaway `HOME`. It never talks to a running Horsie app or `~/.horsie`, and it needs no API keys.
+
+```bash
+scripts/build-web.sh                       # or: cd web && npm run build
+cargo build -p horsie-server
+cd web
+npx playwright install chromium            # once
+npm run e2e                                # HORSIE_SERVER_BIN=<path> to use another binary
+```
+
+Screenshots land in `web/e2e-results/screenshots/` and the HTML report in `web/e2e-results/report/` (CI uploads both as the `web-e2e` artifact). Set `HORSIE_E2E_KEEP=1` to keep the temp data dir and `server.log` for debugging.

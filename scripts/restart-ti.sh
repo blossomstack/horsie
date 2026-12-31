@@ -325,9 +325,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SKIP_BUILD" -eq 1 ]; then
         echo "Build step:     SKIPPED (--skip-build or --binary)"
     elif [ "$PROFILE" = "release" ]; then
-        echo "Build step:     cargo build --release -p horsie-app"
+        echo "Build step:     scripts/build-web.sh && cargo build --release -p horsie-app"
     else
-        echo "Build step:     cargo build -p horsie-app"
+        echo "Build step:     scripts/build-web.sh --if-available && cargo build -p horsie-app"
     fi
     echo "Binary path:    $BINARY"
     echo "Data dir:       $DATA_DIR"
@@ -356,12 +356,14 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     (cd "$REPO_ROOT" && cargo test --workspace)
 fi
 
-# Step 2: Build gate
+# Step 2: Build gate (the Web UI first: release binaries embed web/dist)
 if [ "$SKIP_BUILD" -eq 0 ]; then
     if [ "$PROFILE" = "release" ]; then
+        "$REPO_ROOT/scripts/build-web.sh"
         echo "[restart-ti] Building release binary: cargo build --release -p horsie-app"
         (cd "$REPO_ROOT" && cargo build --release -p horsie-app)
     else
+        "$REPO_ROOT/scripts/build-web.sh" --if-available
         echo "[restart-ti] Building debug binary: cargo build -p horsie-app"
         (cd "$REPO_ROOT" && cargo build -p horsie-app)
     fi

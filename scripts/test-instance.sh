@@ -356,9 +356,9 @@ case "$ACTION" in
             echo "Profile:        $PROFILE"
             if [ "$BUILD" -eq 1 ]; then
                 if [ "$PROFILE" = "release" ]; then
-                    echo "Build step:     cargo build --release -p horsie-app"
+                    echo "Build step:     scripts/build-web.sh && cargo build --release -p horsie-app"
                 else
-                    echo "Build step:     cargo build -p horsie-app"
+                    echo "Build step:     scripts/build-web.sh --if-available && cargo build -p horsie-app"
                 fi
             else
                 echo "Build step:     SKIPPED (pass --build to compile first)"
@@ -378,10 +378,13 @@ case "$ACTION" in
         fi
 
         if [ "$BUILD" -eq 1 ]; then
+            # The Web UI first: release binaries embed web/dist.
             if [ "$PROFILE" = "release" ]; then
+                "$REPO_ROOT/scripts/build-web.sh"
                 echo "[test-instance] Building release binary: cargo build --release -p horsie-app"
                 (cd "$REPO_ROOT" && cargo build --release -p horsie-app)
             else
+                "$REPO_ROOT/scripts/build-web.sh" --if-available
                 echo "[test-instance] Building debug binary: cargo build -p horsie-app"
                 (cd "$REPO_ROOT" && cargo build -p horsie-app)
             fi

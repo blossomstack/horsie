@@ -63,7 +63,7 @@ export function KanbanColumn({
       aria-label={`${column.label} column`}
       onDragOver={(e) => onDragOverColumn(e, column.status)}
       onDrop={(e) => onDropOnColumn(e, column.status)}
-      className={`flex h-full min-h-0 min-w-[268px] flex-1 flex-col rounded-2xl border transition-colors duration-150 ${
+      className={`flex h-full min-h-0 min-w-[232px] flex-1 flex-col rounded-2xl border transition-colors duration-150 ${
         isColumnDropActive
           ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]"
           : "border-[var(--border-subtle)] bg-[var(--bg-rail-space)]"

@@ -1,10 +1,41 @@
+import { Loader2 } from "lucide-react";
+import { lazy, Suspense, type ReactNode } from "react";
 import type { AppRoute } from "../state";
-import { ChatView } from "./chat/ChatView";
-import { CommsView } from "./comms/CommsView";
-import { InboxView } from "./inbox/InboxView";
-import { KanbanBoardView } from "./kanban";
-import { PageViewer } from "./pages/PageViewer";
-import { SettingsView } from "./settings/SettingsView";
+
+// Route-level code splitting: each feature view is its own chunk, loaded on first visit.
+const ChatView = lazy(() => import("./chat/ChatView").then((m) => ({ default: m.ChatView })));
+const CommsView = lazy(() =>
+  import("./comms/CommsView").then((m) => ({ default: m.CommsView })),
+);
+const InboxView = lazy(() =>
+  import("./inbox/InboxView").then((m) => ({ default: m.InboxView })),
+);
+const KanbanBoardView = lazy(() =>
+  import("./kanban").then((m) => ({ default: m.KanbanBoardView })),
+);
+const PageViewer = lazy(() =>
+  import("./pages/PageViewer").then((m) => ({ default: m.PageViewer })),
+);
+export const SettingsView = lazy(() =>
+  import("./settings/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+
+function ViewFallback() {
+  return (
+    <div
+      className="flex h-full w-full items-center justify-center text-[var(--text-muted)]"
+      role="status"
+      aria-label="Loading view"
+    >
+      <Loader2 className="h-4 w-4 animate-spin" />
+    </div>
+  );
+}
+
+/** Suspense boundary for a lazily loaded feature view. */
+export function LazyView({ children }: { children: ReactNode }) {
+  return <Suspense fallback={<ViewFallback />}>{children}</Suspense>;
+}
 
 /**
  * Central feature slot registry mapping each `AppRoute` to its feature view.
@@ -12,6 +43,10 @@ import { SettingsView } from "./settings/SettingsView";
  * feature implementation isolated under `web/src/features/<feature>/`.
  */
 export function FeatureView({ route }: { route: AppRoute }) {
+  return <LazyView>{routeView(route)}</LazyView>;
+}
+
+function routeView(route: AppRoute) {
   switch (route.kind) {
     case "horsie":
       return <ChatView mode="horsie" />;

@@ -85,9 +85,14 @@ cd horsie
 # Run the desktop app (binary: horsie)
 cargo +1.100.0 run --release -p horsie-app --bin horsie
 
+# Build the Web UI (Node.js, see web/.nvmrc); release binaries embed web/dist
+./scripts/build-web.sh
+
 # Build the headless server (binary: horsie-server)
 cargo +1.100.0 build --locked --release -p horsie-server --bin horsie-server
 ```
+
+Without the Web UI build, the server still works but `/` shows a "Web UI assets are not built" page.
 
 To package a macOS `.app` bundle locally:
 
@@ -123,6 +128,8 @@ curl -fsS -H "Authorization: Bearer $(cat ~/.horsie/server.token)" \
   http://127.0.0.1:7420/api/v1/health
 ```
 
+**Web UI:** open `http://127.0.0.1:7420/` in a browser and sign in with the server token (`cat ~/.horsie/server.token`). The browser keeps an `HttpOnly` session cookie instead of the token. See [docs/server.md § Web UI](docs/server.md#7-web-ui) for shortcuts, bundling and the dev workflow.
+
 Bearer authentication is required when binding non-loopback; on loopback, a token is auto-generated and persisted to `<data_dir>/server.token` if omitted (or pass `--no-auth` for local-only development). See [docs/server.md](docs/server.md) for all CLI flags, environment variables, auth details, and headless Linux/macOS setup.
 
 If migrating from a legacy `~/.ti` directory, a non-destructive copy command is built in:
@@ -152,7 +159,7 @@ See [docs/providers.md](docs/providers.md) for setup details, local servers (Oll
 
 - [Getting Started](docs/getting-started.md) — Setup Wizard, 3-column Desktop UI, first Space workflow, and opt-in Phone / Remote Access.
 - [Installing Horsie](docs/install.md) — Downloads, SHA-256 verification, macOS Gatekeeper, updating, and uninstalling.
-- [Headless Server](docs/server.md) — Running `horsie-server` on Linux/macOS, CLI flags, bearer auth, and `GET /api/v1/health`.
+- [Headless Server](docs/server.md) — Running `horsie-server` on Linux/macOS, CLI flags, bearer auth, `GET /api/v1/health`, and the browser Web UI (sign-in, shortcuts, bundling, dev workflow, E2E).
 - [Providers & Runtimes](docs/providers.md) — Anthropic, OpenAI/Ollama/oMLX/llama.cpp, Vertex, Demo, and external CLIs (`claude_code`, `agy`, `pi`).
 - [Troubleshooting](docs/troubleshooting.md) — Gatekeeper, CLI/provider auth, remote listener errors, and `~/.horsie/` data & logs.
 - [Self-Development](docs/self-development.md) — Isolated test instances and safe local restart workflows.
@@ -174,9 +181,15 @@ The Cargo workspace contains seven crates:
 ```bash
 cargo +1.100.0 check --locked --workspace --all-targets
 cargo +1.100.0 test --locked --workspace
+
+# Web UI (in web/): dev server with hot reload, checks and headless E2E
+npm ci
+npm run dev                       # http://localhost:5173, proxies /api to 127.0.0.1:7420
+npm run typecheck && npm test && npm run build
+npm run e2e                       # Playwright smoke test on an isolated demo server
 ```
 
-CI runs both commands on `macos-latest` for every pull request and push to `main`. See [CONTRIBUTING.md](CONTRIBUTING.md) for project conventions (including `no_deferred_tx` and Fluorite schema rules) and [docs/self-development.md](docs/self-development.md) for isolated test instance workflows.
+CI runs the web typecheck, unit tests and build, then both cargo commands and the E2E smoke test, on `macos-latest` for every pull request and push to `main`. See [docs/server.md § Developing the Web UI](docs/server.md#developing-the-web-ui) for details. See [CONTRIBUTING.md](CONTRIBUTING.md) for project conventions (including `no_deferred_tx` and Fluorite schema rules) and [docs/self-development.md](docs/self-development.md) for isolated test instance workflows.
 
 ## Contributing
 

@@ -98,6 +98,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: server-${{ matrix.target }}
+      # The release binary embeds web/dist (rust-embed): build the Web UI first.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build Web UI
+        shell: bash
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -f dist/index.html
       - name: Build horsie-server
         run: cargo build --locked --release -p horsie-server --bin horsie-server
       - name: Package horsie-server
@@ -132,6 +146,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: app-darwin-arm64
+      # Horsie.app embeds the server and its Web UI (web/dist): build it first.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build Web UI
+        shell: bash
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -f dist/index.html
       - name: Build horsie-app
         run: cargo build --locked --release -p horsie-app --bin horsie
       - name: Import Apple signing certificate (optional)

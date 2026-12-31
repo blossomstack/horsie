@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 /// A Claude Code CLI: each stdin message gets one turn. A message containing `long task` takes
 /// 3 s and always succeeds. Otherwise, with `HANG` in its directory the turn never ends (a bot
-/// mid-turn); with `LIMIT` it fails like a hit usage limit; else it answers `ok`. Its pids go to
-/// `pids.log`.
+/// mid-turn; it writes `HUNG` once stuck); with `LIMIT` it fails like a hit usage limit; else
+/// it answers `ok`. Its pids go to `pids.log`.
 const FAKE_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
 
@@ -35,6 +35,7 @@ for line in sys.stdin:
     if "long task" in json.dumps(msg):
         time.sleep(3)
     elif os.path.exists(os.path.join(HERE, "HANG")):
+        open(os.path.join(HERE, "HUNG"), "w").close()
         while True:
             time.sleep(1)
     if os.path.exists(os.path.join(HERE, "LIMIT")) and "long task" not in json.dumps(msg):
@@ -520,8 +521,9 @@ async fn post(handle: &ServerHandle, path: &str) {
         .unwrap();
 }
 
-/// Starts a hung wake-up turn for one urgent event and returns the event id.
-async fn hung_wake(handle: &ServerHandle, bot: &BotMeta) -> String {
+/// Starts a hung wake-up turn for one urgent event and returns the event id. `bin_dir` is the
+/// fake CLI's directory (holding `HANG`).
+async fn hung_wake(handle: &ServerHandle, bot: &BotMeta, bin_dir: &Path) -> String {
     let id = enqueue_urgent(&handle.state.store, bot, "Hung");
     let msg = handle
         .state
@@ -532,9 +534,12 @@ async fn hung_wake(handle: &ServerHandle, bot: &BotMeta) -> String {
         .find(|m| m.id == id)
         .unwrap();
     handle.state.deliver_bot_inbox_event(Some(msg));
+    // The prompt is persisted before the CLI reads it: wait for the CLI itself to report it's
+    // stuck, or a caller removing `HANG` right after could let this turn finish normally.
     wait_for("the wake-up turn to hang", 10, || {
         handle.state.is_session_running(&bot.session_id)
             && prompts_mentioning(handle, bot, &id).0 == 1
+            && bin_dir.join("HUNG").exists()
     })
     .await;
     id
@@ -550,7 +555,7 @@ async fn stopping_a_wake_turn_does_not_redeliver_it() {
     use_fake_claude(&handle, &bin.0);
     let bot = space_bot(&handle);
     std::fs::write(bin.0.join("HANG"), "").unwrap();
-    let id = hung_wake(&handle, &bot).await;
+    let id = hung_wake(&handle, &bot, &bin.0).await;
     // A second event's wake-up queues behind the hung turn; Stop doesn't handle it.
     let queued = enqueue_urgent(&handle.state.store, &bot, "Queued");
     let msg = handle
@@ -612,7 +617,7 @@ async fn pausing_a_wake_turn_redelivers_it_on_resume() {
     use_fake_claude(&handle, &bin.0);
     let bot = space_bot(&handle);
     std::fs::write(bin.0.join("HANG"), "").unwrap();
-    let id = hung_wake(&handle, &bot).await;
+    let id = hung_wake(&handle, &bot, &bin.0).await;
 
     std::fs::remove_file(bin.0.join("HANG")).unwrap();
     post(&handle, &format!("bots/{}/pause", bot.id)).await;

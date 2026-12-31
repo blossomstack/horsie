@@ -20,8 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { FeatureView } from "../features/registry";
-import { SettingsView } from "../features/settings/SettingsView";
+import { FeatureView, LazyView, SettingsView } from "../features/registry";
 import { SetupWizard, useStartupOnboarding } from "../features/setup/SetupWizard";
 import { QuickSwitcher } from "../features/switcher/QuickSwitcher";
 import {
@@ -36,6 +35,7 @@ import { BotAvatar } from "./BotAvatar";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { CreateSpaceModal } from "./CreateSpaceModal";
 import { HorsieLogo } from "./HorsieLogo";
+import { yieldsToEditable } from "../utils/keyboard";
 
 function navItemClass(active: boolean): string {
   return `group flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[13px] transition-colors cursor-pointer ${
@@ -93,6 +93,8 @@ export function AppShell() {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && !e.shiftKey && !e.altKey) {
         const lower = e.key.toLowerCase();
+        // Ctrl+B / Ctrl+K inside a text field are editing keys (macOS), not app shortcuts.
+        if ((lower === "b" || lower === "k") && yieldsToEditable(e)) return;
         if (lower === "b") {
           e.preventDefault();
           toggleSidebar();
@@ -266,6 +268,7 @@ export function AppShell() {
               type="button"
               onClick={() => navigateAndCloseMobile({ kind: "horsie" })}
               className={navItemClass(route.kind === "horsie")}
+              aria-current={route.kind === "horsie" ? "page" : undefined}
             >
               <span className="flex min-w-0 items-center gap-2">
                 {rootBot?.hasAvatar ? (
@@ -287,6 +290,7 @@ export function AppShell() {
               type="button"
               onClick={() => navigateAndCloseMobile({ kind: "inbox" })}
               className={navItemClass(route.kind === "inbox")}
+              aria-current={route.kind === "inbox" ? "page" : undefined}
             >
               <span className="flex min-w-0 items-center gap-2">
                 <Inbox className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
@@ -317,6 +321,7 @@ export function AppShell() {
               type="button"
               onClick={() => navigateAndCloseMobile({ kind: "comms" })}
               className={navItemClass(route.kind === "comms")}
+              aria-current={route.kind === "comms" ? "page" : undefined}
             >
               <span className="flex min-w-0 items-center gap-2">
                 <Radio className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
@@ -366,6 +371,7 @@ export function AppShell() {
                       navigateAndCloseMobile({ kind: "maintainer", spaceId: space.id })
                     }
                     className={navItemClass(isSelected)}
+                    aria-current={isSelected ? "page" : undefined}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <BotAvatar bot={bot} fallbackLabel={space.name} size={18} />
@@ -466,6 +472,7 @@ export function AppShell() {
               navigateAndCloseMobile({ kind: "maintainer", spaceId: activeSpace.id })
             }
             className={navItemClass(route.kind === "maintainer" && route.spaceId === activeSpace.id)}
+            aria-current={route.kind === "maintainer" && route.spaceId === activeSpace.id ? "page" : undefined}
           >
             <span className="flex min-w-0 items-center gap-2">
               <BotAvatar
@@ -496,6 +503,7 @@ export function AppShell() {
               navigateAndCloseMobile({ kind: "issues", spaceId: activeSpace.id })
             }
             className={navItemClass(route.kind === "issues" && route.spaceId === activeSpace.id)}
+            aria-current={route.kind === "issues" && route.spaceId === activeSpace.id ? "page" : undefined}
           >
             <span className="flex min-w-0 items-center gap-2">
               <Kanban className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
@@ -649,7 +657,9 @@ export function AppShell() {
           onRetry={() => void refreshAll().catch(() => {})}
         />
         <div className="min-h-0 flex-1">
-          <SettingsView spaceId={route.spaceId} tab={route.tab} />
+          <LazyView>
+            <SettingsView spaceId={route.spaceId} tab={route.tab} />
+          </LazyView>
         </div>
         <CreateSpaceModal />
         <QuickSwitcher />
