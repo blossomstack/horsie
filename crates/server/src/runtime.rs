@@ -1791,6 +1791,13 @@ impl ServerState {
                 break;
             }
         }
+
+        // 4. Drop per-session policy grants ("Allow for this session", cached classifier
+        //    allows): the sessions are being deleted or archived, so the grants must neither
+        //    leak nor outlive them.
+        for sid in &all_ids {
+            self.agent.forget_session_policy_state(sid);
+        }
     }
 
     /// Cancels a single session (plus any descendant subagent sessions) and waits for cleanup.
@@ -2166,6 +2173,16 @@ impl ServerState {
                 "Claude Code was stopped after idling {} min with {background_tasks} background task(s) still running.",
                 idle.as_secs() / 60
             )),
+            ParkedCliEvent::Unclaimed { background_tasks } => {
+                // A wake-up queued behind a running turn is moot now: the CLI is gone.
+                self.resume_requests
+                    .lock()
+                    .expect("resume_requests mutex poisoned")
+                    .remove(session_id);
+                SessionTurnOutcome::Failed(format!(
+                    "Claude Code finished background work ({background_tasks} task(s) left), but no turn picked it up in time, so it was stopped."
+                ))
+            }
             ParkedCliEvent::Exited { code: Some(0), .. } => SessionTurnOutcome::Interrupted,
             ParkedCliEvent::Exited {
                 code,

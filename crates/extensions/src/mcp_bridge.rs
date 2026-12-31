@@ -106,7 +106,7 @@ pub struct LocalMcpBridge {
     tool_names: Vec<String>,
     shutdown: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
-    policy_turn: Option<Arc<std::sync::RwLock<BridgeTurn>>>,
+    turn: Arc<TurnCell>,
 }
 
 /// Asynchronous evaluator invoked by `POST /hook/pre-tool-use` on [`LocalMcpBridge`].
@@ -131,6 +131,7 @@ struct BridgeState {
     /// `None`: no Ti gate at all (tests only); every runtime passes a policy.
     policy: Option<BridgePolicy>,
     gate: Option<Arc<dyn PreToolUseGate>>,
+    turn: Arc<TurnCell>,
 }
 
 /// Ti's per-call permission decision for bridged calls.
@@ -141,66 +142,140 @@ struct BridgeState {
 /// bridged tools (`mcp__ti__*`), so this is the single gate: read-only tools run cleanly in
 /// Ask/Plan mode, mutating tools prompt via Ti's `ApprovalBroker` in Ask mode, and always-ask
 /// destructive `ti_*` actions confirm every time and are blocked when unattended.
+///
+/// The config and history given here only seed the bridge's first [`BridgeTurn`]; a CLI that
+/// outlives its turn (parked with background tasks, or a kept-alive ACP worker) is moved to
+/// later turns with [`LocalMcpBridge::set_turn_with_history`].
 pub struct BridgePolicy {
     agent: Arc<Agent>,
-    /// The turn the bridged calls belong to. A Claude Code CLI can outlive its turn (parked
-    /// with background tasks) and serve later ones, so the runtime updates this through
-    /// [`LocalMcpBridge::set_turn`]: each call is judged with its own turn's `unattended` flag,
-    /// permission mode, cancel token, and denial counters.
-    turn: Arc<std::sync::RwLock<BridgeTurn>>,
-    history: Vec<Message>,
+    initial_config: AgentRunConfig,
+    initial_history: Vec<Message>,
 }
 
+/// Everything about the turn the bridged calls currently belong to, in one place so it can
+/// never be half-updated: permission config (`unattended`, mode), cancel token, policy denial
+/// counters, and the conversation history the classifier sees.
 struct BridgeTurn {
-    config: AgentRunConfig,
-    /// `None`: the bridge's own `ToolContext` cancel token (the spawning turn's).
-    cancel: Option<CancellationToken>,
+    /// `None` only for policy-less test bridges.
+    config: Option<AgentRunConfig>,
+    cancel: CancellationToken,
     /// Per-turn policy denial counters (interior-mutable, never locked across `.await`).
     denials: Arc<PolicyDenials>,
+    history: Arc<[Message]>,
 }
 
-impl BridgePolicy {
-    fn turn(config: AgentRunConfig) -> Arc<std::sync::RwLock<BridgeTurn>> {
-        Arc::new(std::sync::RwLock::new(BridgeTurn {
-            config,
-            cancel: None,
-            denials: Arc::new(PolicyDenials::default()),
-        }))
-    }
+/// The bridge's current [`BridgeTurn`] plus a change signal, so a call that started under one
+/// turn is cancelled by whichever turn is current when the user interrupts.
+struct TurnCell {
+    turn: std::sync::RwLock<BridgeTurn>,
+    changed: tokio::sync::watch::Sender<u64>,
+}
 
-    pub fn new(agent: Arc<Agent>, config: AgentRunConfig, history: Vec<Message>) -> Self {
+impl TurnCell {
+    fn new(turn: BridgeTurn) -> Self {
         Self {
-            agent,
-            turn: Self::turn(config),
-            history,
+            turn: std::sync::RwLock::new(turn),
+            changed: tokio::sync::watch::Sender::new(0),
         }
     }
 
-    fn current_turn(&self, fallback_cancel: &CancellationToken) -> (AgentRunConfig, CancellationToken) {
-        let turn = self.turn.read().expect("bridge turn lock poisoned");
-        (
-            turn.config.clone(),
-            turn.cancel
-                .clone()
-                .unwrap_or_else(|| fallback_cancel.clone()),
-        )
+    /// Snapshots the turn and releases the lock immediately: the lock is NEVER held across
+    /// `.await`, so a confirmation-gated call can't starve other calls or `set_turn`.
+    fn snapshot(&self) -> TurnSnapshot {
+        let turn = self.turn.read().unwrap_or_else(|e| e.into_inner());
+        TurnSnapshot {
+            config: turn.config.clone(),
+            cancel: turn.cancel.clone(),
+            denials: turn.denials.clone(),
+            history: turn.history.clone(),
+        }
+    }
+
+    fn replace(&self, update: impl FnOnce(&mut BridgeTurn)) {
+        {
+            let mut turn = self.turn.write().unwrap_or_else(|e| e.into_inner());
+            update(&mut turn);
+        }
+        self.changed.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// A token cancelled as soon as the bridge's *current* turn is cancelled, following
+    /// [`LocalMcpBridge::set_turn`] switches, or when `shutdown` fires. The follower task ends
+    /// with the returned guard.
+    fn follow_cancel(self: &Arc<Self>, shutdown: &CancellationToken) -> FollowedCancel {
+        let token = shutdown.child_token();
+        let cell = self.clone();
+        let target = token.clone();
+        let mut changed = self.changed.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                changed.borrow_and_update();
+                let current = cell.snapshot().cancel;
+                // A turn switch is handled before the old token's cancellation: when both are
+                // pending (the switch and then the end of the old turn), the call belongs to
+                // the new turn and must not be cancelled by the old one.
+                tokio::select! {
+                    biased;
+                    _ = target.cancelled() => return,
+                    res = changed.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                    _ = current.cancelled() => {
+                        if changed.has_changed().unwrap_or(false) {
+                            continue;
+                        }
+                        target.cancel();
+                        return;
+                    }
+                }
+            }
+        });
+        FollowedCancel { token, task }
+    }
+}
+
+struct TurnSnapshot {
+    config: Option<AgentRunConfig>,
+    cancel: CancellationToken,
+    denials: Arc<PolicyDenials>,
+    history: Arc<[Message]>,
+}
+
+/// Per-request cancel token that follows the bridge's current turn (see
+/// [`TurnCell::follow_cancel`]); stops its follower task on drop.
+struct FollowedCancel {
+    token: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FollowedCancel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl BridgePolicy {
+    pub fn new(agent: Arc<Agent>, config: AgentRunConfig, history: Vec<Message>) -> Self {
+        Self {
+            agent,
+            initial_config: config,
+            initial_history: history,
+        }
     }
 
     async fn authorize(
         &self,
         call: &mut ToolCall,
         tool: &dyn Tool,
+        turn: &TurnSnapshot,
         cancel: CancellationToken,
     ) -> Option<String> {
-        // Snapshot the turn state and drop the read lock immediately — NEVER hold any lock
-        // across `.await` so confirmation-gated calls cannot starve read-only / non-gated tools.
-        let (config, denials) = {
-            let turn = self.turn.read().expect("bridge turn lock poisoned");
-            (turn.config.clone(), turn.denials.clone())
-        };
+        let config = turn.config.as_ref().unwrap_or(&self.initial_config);
         let verdict = self
             .agent
-            .authorize_external_tool_call(&config, &self.history, call, tool, &denials, cancel)
+            .authorize_external_tool_call(config, &turn.history, call, tool, &turn.denials, cancel)
             .await;
         match verdict {
             Ok(verdict) => verdict,
@@ -223,6 +298,10 @@ impl LocalMcpBridge {
 
     /// Starts a loopback MCP server with an optional `PreToolUse` gate endpoint at
     /// `POST /hook/pre-tool-use`.
+    ///
+    /// The first turn's cancel token is `tool_ctx.cancel`. The server itself lives exactly as
+    /// long as the bridge (until [`Self::shutdown`] or drop), never tied to that first turn: a
+    /// kept-alive CLI keeps using it in later turns.
     pub async fn start_with_gate(
         tools: Vec<Arc<dyn Tool>>,
         tool_ctx: ToolContext,
@@ -254,8 +333,16 @@ impl LocalMcpBridge {
             None
         };
 
-        let shutdown = tool_ctx.cancel.child_token();
-        let policy_turn = policy.as_ref().map(|p| p.turn.clone());
+        let shutdown = CancellationToken::new();
+        let turn = Arc::new(TurnCell::new(BridgeTurn {
+            config: policy.as_ref().map(|p| p.initial_config.clone()),
+            cancel: tool_ctx.cancel.clone(),
+            denials: Arc::new(PolicyDenials::default()),
+            history: policy
+                .as_ref()
+                .map(|p| Arc::from(p.initial_history.as_slice()))
+                .unwrap_or_else(|| Arc::from(Vec::new())),
+        }));
         let state = Arc::new(BridgeState {
             bearer_token: bearer_token.clone(),
             gate_token: gate_token.clone(),
@@ -264,6 +351,7 @@ impl LocalMcpBridge {
             tool_ctx,
             policy,
             gate,
+            turn: turn.clone(),
         });
 
         let accept_shutdown = shutdown.clone();
@@ -279,7 +367,7 @@ impl LocalMcpBridge {
                                 tokio::spawn(async move {
                                     tokio::select! {
                                         _ = conn_shutdown.cancelled() => {}
-                                        _ = handle_connection(stream, state) => {}
+                                        _ = handle_connection(stream, state, conn_shutdown.clone()) => {}
                                     }
                                 });
                             }
@@ -301,19 +389,35 @@ impl LocalMcpBridge {
             tool_names,
             shutdown,
             server_task: Some(server_task),
-            policy_turn,
+            turn,
         })
     }
 
-    /// Points the policy at a new turn (see [`BridgePolicy`]): a kept-alive CLI serving a later
-    /// turn is judged with that turn's settings, not the ones it was started with.
+    /// Moves the bridge to a new turn (see [`BridgePolicy`]) keeping its history: a kept-alive
+    /// CLI serving a later turn is judged with that turn's settings, not the ones it was
+    /// started with, and its in-flight calls are cancelled when that turn is.
     pub fn set_turn(&self, config: &AgentRunConfig, cancel: &CancellationToken) {
-        if let Some(turn) = &self.policy_turn {
-            let mut turn = turn.write().expect("bridge turn lock poisoned");
-            turn.config = config.clone();
-            turn.cancel = Some(cancel.clone());
+        self.turn.replace(|turn| {
+            turn.config = Some(config.clone());
+            turn.cancel = cancel.clone();
             turn.denials = Arc::new(PolicyDenials::default());
-        }
+        });
+    }
+
+    /// Like [`Self::set_turn`], and also refreshes the conversation history the policy
+    /// classifier sees, so a reused CLI isn't judged against the history it was spawned with.
+    pub fn set_turn_with_history(
+        &self,
+        config: &AgentRunConfig,
+        cancel: &CancellationToken,
+        history: &[Message],
+    ) {
+        self.turn.replace(|turn| {
+            turn.config = Some(config.clone());
+            turn.cancel = cancel.clone();
+            turn.denials = Arc::new(PolicyDenials::default());
+            turn.history = Arc::from(history);
+        });
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -398,19 +502,32 @@ fn write_temp_mcp_config(url: &str, bearer_token: &str) -> Result<PathBuf> {
     });
     let serialized = serde_json::to_string_pretty(&config)
         .map_err(|e| AgentError::Provider(format!("failed to serialize MCP bridge config: {e}")))?;
-    std::fs::write(&path, serialized)
+    write_private_file(&path, serialized.as_bytes())
         .map_err(|e| AgentError::Provider(format!("failed to write MCP bridge config: {e}")))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-
     Ok(path)
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
+/// Creates `path` (which must not exist yet) readable by the owner only, and writes `contents`.
+///
+/// The file holds a bearer token, so it is created with mode `0o600` in the same `open(2)`
+/// call, never world-readable even for an instant (a separate `chmod` after writing left a
+/// window in which any local user could read it from the shared temp dir), and `create_new`
+/// refuses to follow a symlink or reuse a file planted at that path.
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>, shutdown: CancellationToken) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
@@ -425,6 +542,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
             &headers,
             &body,
             &state,
+            &shutdown,
             &mut reader,
             &mut write_half,
         )
@@ -510,11 +628,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
                 }
             };
 
-            let parent_cancel = match state.policy {
-                Some(ref policy) => policy.current_turn(&state.tool_ctx.cancel).1,
-                None => state.tool_ctx.cancel.clone(),
-            };
-            let req_cancel = parent_cancel.child_token();
+            // Follows the bridge's current turn for the whole call, so interrupting the turn
+            // that is current *now* cancels a call that started under an earlier one.
+            let followed = state.turn.follow_cancel(&shutdown);
+            let req_cancel = followed.token.clone();
             let dispatch_fut = dispatch_jsonrpc(&req_val, &state, req_cancel.clone());
             tokio::pin!(dispatch_fut);
             let response = tokio::select! {
@@ -564,11 +681,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_pre_tool_use_hook<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
     method: &str,
     headers: &BTreeMap<String, String>,
     body: &[u8],
-    state: &BridgeState,
+    state: &Arc<BridgeState>,
+    shutdown: &CancellationToken,
     reader: &mut R,
     write_half: &mut W,
 ) {
@@ -626,7 +745,7 @@ async fn handle_pre_tool_use_hook<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Un
         }
     };
 
-    let Some(ref policy) = state.policy else {
+    let Some(turn_config) = state.turn.snapshot().config else {
         let _ = write_http_response(
             write_half,
             "403 Forbidden",
@@ -638,8 +757,8 @@ async fn handle_pre_tool_use_hook<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Un
         return;
     };
 
-    let (turn_config, turn_cancel) = policy.current_turn(&state.tool_ctx.cancel);
-    let req_cancel = turn_cancel.child_token();
+    let followed = state.turn.follow_cancel(shutdown);
+    let req_cancel = followed.token.clone();
     let eval_fut = gate.evaluate(&payload, &turn_config, req_cancel.clone());
     tokio::pin!(eval_fut);
     let eval_result = tokio::select! {
@@ -778,8 +897,9 @@ async fn dispatch_jsonrpc(
 
             let refusal = match state.policy {
                 Some(ref policy) => {
+                    let turn = state.turn.snapshot();
                     policy
-                        .authorize(&mut call, tool.as_ref(), req_cancel.clone())
+                        .authorize(&mut call, tool.as_ref(), &turn, req_cancel.clone())
                         .await
                 }
                 None => None,
@@ -2198,5 +2318,169 @@ mod tests {
         );
         assert_eq!(status_runs.load(Ordering::SeqCst), 1);
         assert!(agent.approval_broker.pending_for_session(session_id).is_none());
+    }
+
+    /// Read-only tool that runs until its call's cancel token fires.
+    struct WaitForCancelTool {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    #[async_trait]
+    impl Tool for WaitForCancelTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "slow_probe".to_string(),
+                description: "waits for cancellation".to_string(),
+                input_schema: json!({ "type": "object" }),
+            }
+        }
+
+        fn risk(&self) -> ToolRisk {
+            ToolRisk::ReadOnly
+        }
+
+        async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+            let _ = self.started.send(());
+            ctx.cancel.cancelled().await;
+            Ok(ToolResult::text(call.id.clone(), "slow_probe", "cancelled"))
+        }
+    }
+
+    /// R-1: a bridged call that started under one turn (e.g. while the CLI was parked) is
+    /// cancelled by the turn that is current when the user interrupts, not by the old one.
+    #[tokio::test]
+    async fn bridged_call_follows_the_current_turn_for_cancellation() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_agent, policy) = make_policy("sess-follow", PermissionMode::FullAuto, false);
+        let mut tool_ctx = make_tool_ctx("sess-follow");
+        let turn_a = CancellationToken::new();
+        tool_ctx.cancel = turn_a.clone();
+        let bridge = Arc::new(
+            LocalMcpBridge::start(
+                vec![Arc::new(WaitForCancelTool {
+                    started: started_tx,
+                })],
+                tool_ctx,
+                Some(policy),
+            )
+            .await
+            .expect("start bridge"),
+        );
+
+        let b = bridge.clone();
+        let call = tokio::spawn(async move { call_tool(&b, "slow_probe", json!({})).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("tool started");
+
+        // The next turn takes over the CLI; the old turn's token no longer governs the call.
+        let turn_b = CancellationToken::new();
+        let history = vec![Message::user_text("latest")];
+        bridge.set_turn_with_history(
+            &make_run_config("sess-follow", PermissionMode::FullAuto, false),
+            &turn_b,
+            &history,
+        );
+        assert_eq!(bridge.turn.snapshot().history.len(), 1, "history refreshed");
+        turn_a.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!call.is_finished(), "a finished turn must not cancel the current one's call");
+
+        turn_b.cancel();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("interrupting the current turn cancels the in-flight bridged call")
+            .unwrap();
+        assert_eq!(resp["result"]["content"][0]["text"], "cancelled");
+    }
+
+    /// R-1: a bridge outlives the turn it was started in (kept-alive CLIs reuse it), so
+    /// cancelling that first turn must not shut the server down.
+    #[tokio::test]
+    async fn bridge_server_is_not_tied_to_its_first_turn() {
+        let (_agent, policy) = make_policy("sess-life", PermissionMode::FullAuto, false);
+        let mut tool_ctx = make_tool_ctx("sess-life");
+        let first_turn = CancellationToken::new();
+        tool_ctx.cancel = first_turn.clone();
+        let bridge = LocalMcpBridge::start(
+            vec![Arc::new(EchoTool {
+                name: "echo".to_string(),
+            })],
+            tool_ctx,
+            Some(policy),
+        )
+        .await
+        .expect("start bridge");
+        first_turn.cancel();
+        bridge.set_turn(
+            &make_run_config("sess-life", PermissionMode::FullAuto, true),
+            &CancellationToken::new(),
+        );
+        let resp = call_tool(&bridge, "echo", json!({"msg": "still here"})).await;
+        assert_eq!(
+            resp["result"]["content"][0]["text"],
+            "session=sess-life msg=still here"
+        );
+    }
+
+    /// P-3 over the bridge: `ask_user` from an unattended turn (e.g. a parked CLI) is refused
+    /// immediately instead of waiting forever for an answer.
+    #[tokio::test]
+    async fn bridged_ask_user_is_refused_when_unattended() {
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        host.register_extension(Arc::new(crate::CoreToolsExtension))
+            .expect("register core tools");
+        let prepared = prepare_bridge_context(&host, "sess-unatt-ask", None, None)
+            .await
+            .expect("prepare bridge context");
+        let tool_ctx = make_tool_ctx("sess-unatt-ask");
+        let broker = tool_ctx.question_broker.clone();
+        let (_agent, policy) = make_policy("sess-unatt-ask", PermissionMode::FullAuto, true);
+        let bridge = LocalMcpBridge::start(prepared.bridge_tools, tool_ctx, Some(policy))
+            .await
+            .expect("start bridge");
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            call_tool(&bridge, "ask_user", json!({"prompt": "Which branch?"})),
+        )
+        .await
+        .expect("unattended ask_user must not hang");
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["content"][0]["text"],
+            horsie_core::UNATTENDED_QUESTION_REFUSAL
+        );
+        assert!(broker.pending_for_session("sess-unatt-ask").is_none());
+    }
+
+    /// Bearer-token TOCTOU: the MCP config holding the bearer token is owner-only from creation,
+    /// and an existing file (or planted symlink) at the path is never reused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_config_with_bearer_token_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let bridge = LocalMcpBridge::start(
+            vec![Arc::new(EchoTool {
+                name: "echo".to_string(),
+            })],
+            make_tool_ctx("sess-mode"),
+            None,
+        )
+        .await
+        .expect("start bridge");
+        let mode = std::fs::metadata(bridge.config_path())
+            .expect("config exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "config mode was {:o}", mode & 0o777);
+        let contents = std::fs::read_to_string(bridge.config_path()).unwrap();
+        assert!(contents.contains(bridge.bearer_token()));
+
+        let planted = std::env::temp_dir().join(format!("horsie-planted-{}", new_id()));
+        std::fs::write(&planted, "attacker").unwrap();
+        let err = write_private_file(&planted, b"secret").expect_err("must not reuse a file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "attacker");
+        let _ = std::fs::remove_file(&planted);
     }
 }

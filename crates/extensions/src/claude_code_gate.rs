@@ -76,12 +76,20 @@ impl ClaudeCodeGatePluginDir {
     pub fn create_at(dir: PathBuf, gate_url: &str, gate_token: &str) -> Result<Self> {
         let plugin_meta_dir = dir.join(".claude-plugin");
         let hooks_dir = dir.join("hooks");
-        std::fs::create_dir_all(&plugin_meta_dir).map_err(|e| {
+        // Owner-only from creation: the hook script below embeds the gate token.
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.create(&plugin_meta_dir).map_err(|e| {
             AgentError::Provider(format!(
                 "failed to create Claude Code gate plugin dir: {e}"
             ))
         })?;
-        std::fs::create_dir_all(&hooks_dir).map_err(|e| {
+        dirs.create(&hooks_dir).map_err(|e| {
             AgentError::Provider(format!("failed to create Claude Code gate hooks dir: {e}"))
         })?;
 
@@ -279,6 +287,17 @@ impl ClaudeCodePreToolUseGate {
             ));
         }
 
+        // "Allow for this session" for this exact gated request (tool + input) skips the
+        // prompt; it never extends to other inputs of the same tool.
+        let allowance_name = format!("gate:{tool_name}");
+        if self.approval_broker.is_exactly_allowed_for_session(
+            &self.session_id,
+            &allowance_name,
+            tool_input,
+        ) {
+            return Ok(());
+        }
+
         let req = ApprovalRequest {
             id: new_id(),
             session_id: self.session_id.clone(),
@@ -294,7 +313,15 @@ impl ClaudeCodePreToolUseGate {
             .request_with_timeout(req, &self.events, cancel, self.approval_timeout)
             .await
         {
-            Some(Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession)) => Ok(()),
+            Some(Ok(ApprovalDecision::AllowForSession)) => {
+                self.approval_broker.record_exact_session_allowance(
+                    &self.session_id,
+                    &allowance_name,
+                    tool_input,
+                );
+                Ok(())
+            }
+            Some(Ok(ApprovalDecision::AllowOnce)) => Ok(()),
             Some(Ok(ApprovalDecision::Deny(msg))) => {
                 if msg.trim().is_empty() {
                     Err(format!("Permission denied by user: {reason}"))

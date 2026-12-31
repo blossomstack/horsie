@@ -1,41 +1,26 @@
 use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::types::{QuestionAnswer, QuestionRequest};
+use crate::prompt::{PendingPrompts, PromptLease, PromptOutcome, await_answer};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// Coordinates interactive questions between tools (e.g. `ask_user`) and the UI.
 #[derive(Debug, Default)]
 pub struct QuestionBroker {
-    pending: Mutex<HashMap<String, (QuestionRequest, oneshot::Sender<QuestionAnswer>)>>,
+    pending: PendingPrompts<QuestionRequest, QuestionAnswer>,
     /// Per-session interactive question lock so concurrent `ask_user` calls on the same session
     /// queue cleanly one at a time for the single-slot UI without blocking cancellation.
     session_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-/// Ensures a pending question entry is always removed if the awaiting future is cancelled or
-/// dropped before an answer is submitted.
-struct PendingQuestionGuard<'a> {
-    broker: &'a QuestionBroker,
-    question_id: String,
-    armed: bool,
-}
-
-impl<'a> PendingQuestionGuard<'a> {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PendingQuestionGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.broker.remove(&self.question_id);
-        }
-    }
-}
+/// Tool result / CLI reply for a question asked in a run nobody attends (scheduled, bot
+/// wake-up, parked CLI): no user can answer, so asking would hang the run forever.
+pub const UNATTENDED_QUESTION_REFUSAL: &str = "No user is attending this run (unattended), so \
+the question cannot be asked and would never be answered. Continue with your best judgment, \
+or leave the question for the user (e.g. in your report or the user inbox) instead.";
 
 impl QuestionBroker {
     pub fn new() -> Arc<Self> {
@@ -77,44 +62,32 @@ impl QuestionBroker {
             return Err(AgentError::Interrupted);
         }
 
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().expect("question broker mutex poisoned");
-            guard.insert(question_id.clone(), (request.clone(), tx));
-        }
+        let (lease, rx) = PromptLease::open(
+            &self.pending,
+            events,
+            question_id.clone(),
+            request.clone(),
+            AgentEvent::QuestionAnswered {
+                session_id: session_id.clone(),
+                answer: QuestionAnswer::declined(question_id.clone()),
+            },
+        );
 
-        let mut cleanup = PendingQuestionGuard {
-            broker: self,
-            question_id: question_id.clone(),
-            armed: true,
-        };
+        let _ = events.send(AgentEvent::QuestionAsked { request });
 
-        let _ = events.send(AgentEvent::QuestionAsked {
-            request: request.clone(),
-        });
-
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(AgentError::Interrupted),
-            res = rx => {
-                match res {
-                    Ok(answer) => {
-                        cleanup.disarm();
-                        let _ = events.send(AgentEvent::QuestionAnswered {
-                            session_id,
-                            answer: answer.clone(),
-                        });
-                        Ok(answer)
-                    }
-                    Err(_) => {
-                        cleanup.disarm();
-                        Err(AgentError::Interrupted)
-                    }
-                }
+        match await_answer(rx, &cancel, None).await {
+            PromptOutcome::Answered(answer) => {
+                lease.settle(Some(AgentEvent::QuestionAnswered {
+                    session_id,
+                    answer: answer.clone(),
+                }));
+                Ok(answer)
             }
-        };
-
-        result
+            // Dropping the lease emits the abandonment event (a declined answer).
+            PromptOutcome::Withdrawn | PromptOutcome::Cancelled | PromptOutcome::TimedOut => {
+                Err(AgentError::Interrupted)
+            }
+        }
     }
 
     pub fn submit_answer(&self, answer: QuestionAnswer) -> bool {
@@ -180,9 +153,134 @@ impl QuestionBroker {
             .expect("question broker session gates mutex poisoned");
         gates.retain(|_, gate| Arc::strong_count(gate) > 1);
     }
+}
 
-    fn remove(&self, question_id: &str) {
-        let mut guard = self.pending.lock().expect("question broker mutex poisoned");
-        guard.remove(question_id);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn req(id: &str, session: &str) -> QuestionRequest {
+        QuestionRequest {
+            id: id.into(),
+            session_id: session.into(),
+            tool_call_id: format!("call-{id}"),
+            prompt: "Proceed?".into(),
+            options: Vec::new(),
+            allow_multiple: false,
+            allow_freeform: true,
+        }
+    }
+
+    fn answer(id: &str) -> QuestionAnswer {
+        QuestionAnswer {
+            question_id: id.into(),
+            selected_options: Vec::new(),
+            freeform_text: Some("yes".into()),
+            declined: false,
+        }
+    }
+
+    async fn next_event(rx: &mut broadcast::Receiver<AgentEvent>) -> AgentEvent {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("event in time")
+            .expect("event")
+    }
+
+    async fn wait_pending(broker: &QuestionBroker, id: &str) {
+        for _ in 0..200 {
+            if broker.get_pending(id).is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("question {id} never became pending");
+    }
+
+    /// P-1: a dropped/aborted `ask` future must not leave a zombie prompt behind: the pending
+    /// entry is removed AND a resolution event is emitted so UI, status and inbox clear it.
+    #[tokio::test]
+    async fn dropped_ask_future_removes_prompt_and_emits_declined_answer() {
+        let broker = QuestionBroker::new();
+        let (events, mut rx) = broadcast::channel(16);
+        let b = broker.clone();
+        let e = events.clone();
+        let task =
+            tokio::spawn(async move { b.ask(req("q-1", "s"), &e, CancellationToken::new()).await });
+        assert!(matches!(next_event(&mut rx).await, AgentEvent::QuestionAsked { .. }));
+        assert!(broker.pending_for_session("s").is_some());
+
+        task.abort();
+        let _ = task.await;
+
+        match next_event(&mut rx).await {
+            AgentEvent::QuestionAnswered { session_id, answer } => {
+                assert_eq!(session_id, "s");
+                assert_eq!(answer.question_id, "q-1");
+                assert!(answer.declined);
+            }
+            other => panic!("expected abandonment QuestionAnswered, got {other:?}"),
+        }
+        assert!(broker.pending_for_session("s").is_none());
+        assert!(!broker.submit_answer(answer("q-1")), "nothing left to deliver to");
+    }
+
+    /// P-1: `cancel_session` (server stop/delete) also emits the abandonment event.
+    #[tokio::test]
+    async fn cancel_session_emits_resolution_for_the_withdrawn_question() {
+        let broker = QuestionBroker::new();
+        let (events, mut rx) = broadcast::channel(16);
+        let b = broker.clone();
+        let e = events.clone();
+        let task =
+            tokio::spawn(async move { b.ask(req("q-2", "s"), &e, CancellationToken::new()).await });
+        let _ = next_event(&mut rx).await;
+        broker.cancel_session("s");
+        assert!(matches!(task.await.unwrap(), Err(AgentError::Interrupted)));
+        assert!(matches!(
+            next_event(&mut rx).await,
+            AgentEvent::QuestionAnswered { ref answer, .. } if answer.declined && answer.question_id == "q-2"
+        ));
+    }
+
+    /// P-2: an answer delivered before cancellation is observed wins (`biased;` rx-first), so a
+    /// submitter told `delivered: true` is never wrong.
+    #[tokio::test]
+    async fn delivered_answer_wins_over_a_racing_cancel() {
+        for _ in 0..50 {
+            let broker = QuestionBroker::new();
+            let (events, _rx) = broadcast::channel(16);
+            let cancel = CancellationToken::new();
+            let b = broker.clone();
+            let e = events.clone();
+            let c = cancel.clone();
+            let task = tokio::spawn(async move { b.ask(req("q-3", "s"), &e, c).await });
+            wait_pending(&broker, "q-3").await;
+            // Both land before the asker is polled again.
+            let delivered = broker.submit_answer(answer("q-3"));
+            cancel.cancel();
+            let res = task.await.unwrap();
+            assert!(delivered);
+            assert!(
+                matches!(res, Ok(ref a) if a.question_id == "q-3"),
+                "delivered answer was dropped: {res:?}"
+            );
+        }
+    }
+
+    /// P-2: once the asker gave up, a late submit reports `false`, not a false `true`.
+    #[tokio::test]
+    async fn submit_after_cancel_reports_not_delivered() {
+        let broker = QuestionBroker::new();
+        let (events, _rx) = broadcast::channel(16);
+        let cancel = CancellationToken::new();
+        let b = broker.clone();
+        let c = cancel.clone();
+        let task = tokio::spawn(async move { b.ask(req("q-4", "s"), &events, c).await });
+        wait_pending(&broker, "q-4").await;
+        cancel.cancel();
+        assert!(matches!(task.await.unwrap(), Err(AgentError::Interrupted)));
+        assert!(!broker.submit_answer(answer("q-4")));
     }
 }

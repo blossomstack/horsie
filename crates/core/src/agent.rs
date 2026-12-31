@@ -957,6 +957,17 @@ impl Agent {
             .await
     }
 
+    /// Drops every per-session policy grant for `session_id`: "Allow for this session" rules
+    /// and cached classifier allows. Called when the session is deleted or archived, so the
+    /// grants neither leak memory nor survive into anything that reuses the id.
+    pub fn forget_session_policy_state(&self, session_id: &str) {
+        self.approval_broker.clear_session_allowances(session_id);
+        self.policy_allow_cache
+            .lock()
+            .expect("policy allow cache mutex poisoned")
+            .remove(session_id);
+    }
+
     fn policy_cache_key(call: &ToolCall) -> String {
         let args_str = serde_json::to_string(&call.arguments).unwrap_or_default();
         format!("{}:{}", call.name, args_str)
@@ -1000,6 +1011,12 @@ impl Agent {
         denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
+        // Nobody can answer a question in an unattended run (scheduled turn, bot wake-up,
+        // parked external CLI); asking would hang the run forever. This is the single check for
+        // every `ask_user` path: native turns and all bridged runtimes (Claude Code, Pi, Agy).
+        if call.name == "ask_user" && config.unattended {
+            return Ok(Some(crate::question::UNATTENDED_QUESTION_REFUSAL.to_string()));
+        }
         // Meta-tools (`ask_user`, `subagent`) are not gated directly; subagents enforce
         // the inherited policy on every inner tool call they make.
         if call.name == "ask_user" || call.name == SUBAGENT_TOOL_NAME {
@@ -2115,6 +2132,92 @@ mod tests {
                 .approval_broker
                 .is_allowed_for_session("sess-attended", &rm_call())
         );
+    }
+
+    struct FakeAskUserTool;
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for FakeAskUserTool {
+        fn definition(&self) -> crate::tool::ToolDefinition {
+            crate::tool::ToolDefinition {
+                name: "ask_user".to_string(),
+                description: String::new(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn risk(&self) -> crate::tool::ToolRisk {
+            crate::tool::ToolRisk::ReadOnly
+        }
+        async fn execute(
+            &self,
+            call: &ToolCall,
+            _ctx: &crate::tool::ToolContext,
+        ) -> Result<crate::types::ToolResult> {
+            Ok(crate::types::ToolResult::text(&call.id, "ask_user", "asked"))
+        }
+    }
+
+    /// P-3: `ask_user` in an unattended run is refused up front (one central check, used by
+    /// native turns and every bridged runtime) instead of hanging forever on a question no one
+    /// can answer; attended runs still ask.
+    #[tokio::test]
+    async fn ask_user_is_refused_in_unattended_runs_and_allowed_when_attended() {
+        let execs = Arc::new(AtomicUsize::new(0));
+        let agent = always_ask_agent(&execs);
+        let mut call = ToolCall {
+            id: "c".to_string(),
+            name: "ask_user".to_string(),
+            arguments: json!({"prompt": "Which branch?"}),
+            provider_meta: Default::default(),
+        };
+        let unattended = agent
+            .authorize_external_tool_call(
+                &always_ask_config("sess-unattended", true),
+                &[],
+                &mut call,
+                &FakeAskUserTool,
+                &PolicyDenials::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unattended.as_deref(),
+            Some(crate::question::UNATTENDED_QUESTION_REFUSAL)
+        );
+        assert!(agent.question_broker.pending_for_session("sess-unattended").is_none());
+
+        let attended = agent
+            .authorize_external_tool_call(
+                &always_ask_config("sess-attended", false),
+                &[],
+                &mut call,
+                &FakeAskUserTool,
+                &PolicyDenials::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attended, None);
+    }
+
+    /// P-4: deleting/archiving a session drops its "Allow for this session" grants and cached
+    /// classifier allows, for that session only.
+    #[test]
+    fn forget_session_policy_state_clears_only_that_session() {
+        let execs = Arc::new(AtomicUsize::new(0));
+        let agent = always_ask_agent(&execs);
+        agent.approval_broker.record_session_allowance("gone", &rm_call());
+        agent.approval_broker.record_session_allowance("kept", &rm_call());
+        agent.cache_allow("gone", &rm_call());
+        agent.cache_allow("kept", &rm_call());
+
+        agent.forget_session_policy_state("gone");
+
+        assert!(!agent.approval_broker.is_allowed_for_session("gone", &rm_call()));
+        assert!(!agent.is_cached_allow("gone", &rm_call()));
+        assert!(agent.approval_broker.is_allowed_for_session("kept", &rm_call()));
+        assert!(agent.is_cached_allow("kept", &rm_call()));
     }
 
     #[tokio::test]
