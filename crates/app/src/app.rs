@@ -13373,20 +13373,6 @@ impl TiApp {
         cx.notify();
     }
 
-    fn assign_issue_bot(
-        &mut self,
-        issue_id: String,
-        bot_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ref client) = self.server_client {
-            let req = UpdateIssueRequest::new(None, None, None, bot_id, None);
-            let _ = self.runtime.block_on(client.update_issue(&issue_id, &req));
-        }
-        self.refresh_issues();
-        cx.notify();
-    }
-
     fn save_selected_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sel_id) = self.selected_issue_id.clone() else {
             return;
@@ -26878,17 +26864,6 @@ impl TiApp {
                                                 };
                                                 let prev_st = issue.status.prev();
                                                 let next_st = issue.status.next();
-                                                let bot_badge =
-                                                    issue.assigned_bot_id.as_ref().and_then(|bid| {
-                                                        self.bots.iter().find(|b| &b.id == bid).map(|b| {
-                                                            (
-                                                                b.id.clone(),
-                                                                b.name.clone(),
-                                                                b.icon.clone(),
-                                                                self.bot_avatar_path(b),
-                                                            )
-                                                        })
-                                                    });
 
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -27004,87 +26979,53 @@ impl TiApp {
                                                         div()
                                                             .flex()
                                                             .items_center()
-                                                            .justify_between()
+                                                            .justify_end()
                                                             .gap_1()
-                                                            .child(if let Some((bid, bname, bicon, bavatar)) = bot_badge {
-                                                                div()
-                                                                    .px_1p5()
-                                                                    .py(px(1.0))
-                                                                    .rounded_sm()
-                                                                    .bg(theme.secondary)
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1()
-                                                                    .min_w_0()
-                                                                    .text_xs()
-                                                                    .text_color(theme.foreground)
-                                                                    .child(render_bot_avatar(
-                                                                        SharedString::from(format!(
-                                                                            "issue-card-bot-{}-{bid}",
-                                                                            issue.id
-                                                                        )),
-                                                                        bavatar,
-                                                                        &bicon,
-                                                                        16.0,
-                                                                        theme.border.into(),
-                                                                        theme.background.into(),
-                                                                        theme.foreground.into(),
-                                                                    ))
-                                                                    .child(div().truncate().child(bname))
-                                                            } else {
-                                                                div()
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1()
-                                                                    .when_some(
-                                                                        prev_st,
-                                                                        |el, st| {
-                                                                            el.child(
-                                                                                div()
-                                                                                    .id(SharedString::from(format!(
-                                                                                        "mv-prev-{}",
-                                                                                        iid_prev
-                                                                                    )))
-                                                                                    .px_1()
-                                                                                    .rounded_sm()
-                                                                                    .bg(theme.secondary)
-                                                                                    .text_xs()
-                                                                                    .text_color(theme.muted_foreground)
-                                                                                    .hover(|s| s.text_color(theme.foreground))
-                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                        cx.stop_propagation();
-                                                                                        this.move_issue(iid_prev.clone(), st, cx);
-                                                                                    }))
-                                                                                    .child("←"),
-                                                                            )
-                                                                        },
+                                                            .when_some(
+                                                                prev_st,
+                                                                |el, st| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!(
+                                                                                "mv-prev-{}",
+                                                                                iid_prev
+                                                                            )))
+                                                                            .px_1()
+                                                                            .rounded_sm()
+                                                                            .bg(theme.secondary)
+                                                                            .text_xs()
+                                                                            .text_color(theme.muted_foreground)
+                                                                            .hover(|s| s.text_color(theme.foreground))
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.move_issue(iid_prev.clone(), st, cx);
+                                                                            }))
+                                                                            .child("←"),
                                                                     )
-                                                                    .when_some(
-                                                                        next_st,
-                                                                        |el, st| {
-                                                                            el.child(
-                                                                                div()
-                                                                                    .id(SharedString::from(format!(
-                                                                                        "mv-next-{}",
-                                                                                        iid_next
-                                                                                    )))
-                                                                                    .px_1()
-                                                                                    .rounded_sm()
-                                                                                    .bg(theme.secondary)
-                                                                                    .text_xs()
-                                                                                    .text_color(theme.muted_foreground)
-                                                                                    .hover(|s| s.text_color(theme.foreground))
-                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                        cx.stop_propagation();
-                                                                                        this.move_issue(iid_next.clone(), st, cx);
-                                                                                    }))
-                                                                                    .child("→"),
-                                                                            )
-                                                                        },
-                                                                    ),
+                                                                },
+                                                            )
+                                                            .when_some(
+                                                                next_st,
+                                                                |el, st| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!(
+                                                                                "mv-next-{}",
+                                                                                iid_next
+                                                                            )))
+                                                                            .px_1()
+                                                                            .rounded_sm()
+                                                                            .bg(theme.secondary)
+                                                                            .text_xs()
+                                                                            .text_color(theme.muted_foreground)
+                                                                            .hover(|s| s.text_color(theme.foreground))
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.move_issue(iid_next.clone(), st, cx);
+                                                                            }))
+                                                                            .child("→"),
+                                                                    )
+                                                                },
                                                             ),
                                                     )
                                             }))
@@ -28404,99 +28345,19 @@ impl TiApp {
                                     )
                             }),
                     )
-                    // ---- Footer: Assign Bot pills + Send to Space Bot ----
-                    .child(
-                        div()
-                            .px_5()
-                            .py_3()
-                            .bg(theme.sidebar)
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.muted_foreground)
-                                            .mr_1()
-                                            .child("Bot"),
-                                    )
-                                    .child({
-                                        let none_active = issue.assigned_bot_id.is_none();
-                                        let iid = issue.id.clone();
-                                        div()
-                                            .id("assign-bot-none")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(if none_active {
-                                                theme.secondary
-                                            } else {
-                                                theme.background
-                                            })
-                                            .border_1()
-                                            .border_color(if none_active {
-                                                theme.primary
-                                            } else {
-                                                theme.border
-                                            })
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.assign_issue_bot(iid.clone(), None, cx);
-                                            }))
-                                            .child("Unassigned")
-                                    })
-                                    .children(self.bots.iter().map(|b| {
-                                        let active = issue.assigned_bot_id.as_deref()
-                                            == Some(b.id.as_str());
-                                        let iid = issue.id.clone();
-                                        let bid = b.id.clone();
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "assign-bot-{}",
-                                                b.id
-                                            )))
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(if active {
-                                                theme.secondary
-                                            } else {
-                                                theme.background
-                                            })
-                                            .border_1()
-                                            .border_color(if active {
-                                                theme.primary
-                                            } else {
-                                                theme.border
-                                            })
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.assign_issue_bot(
-                                                    iid.clone(),
-                                                    Some(bid.clone()),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(format!("{} {}", b.icon, b.name))
-                                    })),
-                            )
-                            .when(has_bot, |el| {
-                                el.child(
+                    // ---- Footer: Send to Space Bot ----
+                    .when(has_bot, |el| {
+                        el.child(
+                            div()
+                                .px_5()
+                                .py_3()
+                                .bg(theme.sidebar)
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(
                                     Button::new("send-issue-to-bot-btn")
                                         .primary()
                                         .small()
@@ -28508,9 +28369,9 @@ impl TiApp {
                                             }
                                             this.send_issue_to_bot(iid_send.clone(), window, cx);
                                         })),
-                                )
-                            }),
-                    ),
+                                ),
+                        )
+                    }),
             )
     }
 
