@@ -186,6 +186,7 @@ async fn native_turns_report_finished_and_failed_to_the_maintainer() {
     handle.shutdown().await.expect("shutdown");
 }
 
+#[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
 #[tokio::test]
 async fn claude_code_turns_report_finished_and_failed_to_the_maintainer() {
     let data = TempDir::new("ti-inbox-cc");

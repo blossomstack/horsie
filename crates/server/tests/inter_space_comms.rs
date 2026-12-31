@@ -80,6 +80,7 @@ fn tool_ctx(session_id: &str) -> ToolContext {
     }
 }
 
+#[cfg(unix)] // Unix-only: drives gate hooks through /bin/sh and needs the sqlite3 CLI (#HorsieDev/211)
 #[tokio::test]
 async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
     let dir = TempDir::new("ti-inter-space-comms");

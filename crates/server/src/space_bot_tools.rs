@@ -2213,6 +2213,7 @@ mod tests {
             .join("\n")
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn gate_hook_enforces_readonly_workspace_and_space_isolation() {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("gate");
@@ -3639,6 +3640,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[tokio::test]
     async fn space_bot_custom_plugins_gate_and_policy_enforce_isolation_and_hook_confirmation() {
         use horsie_core::{

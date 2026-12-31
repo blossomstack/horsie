@@ -1,6 +1,9 @@
 //! After a restart that cut off its turn, the space maintainer gets a turn for `app_started` and
 //! its interval schedules fire again; a wake-up whose turn fails (e.g. a usage limit) is delivered again (#HorsieDev/29).
 
+// Unix-only: every test here drives a fake agent CLI written as a shebang script (#HorsieDev/211).
+#![cfg(unix)]
+
 use chrono::Utc;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

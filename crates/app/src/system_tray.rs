@@ -520,6 +520,9 @@ mod fallback {
         _initial_hotkey: GlobalHotkeyPreset,
         _app_title: &str,
     ) -> futures_mpsc::UnboundedReceiver<TrayCommand> {
+        // Stub (#HorsieDev/211 phase 2): no tray icon or global hotkey off macOS yet; every
+        // function in this module is a no-op. Called once at startup.
+        tracing::info!(os = std::env::consts::OS, "system tray and global hotkey not supported yet");
         let (_tx, rx) = futures_mpsc::unbounded();
         rx
     }

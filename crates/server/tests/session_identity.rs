@@ -165,6 +165,7 @@ enum Kind {
     Orphan,
 }
 
+#[cfg(unix)] // Unix-only: drives gate hooks through /bin/sh and needs the sqlite3 CLI (#HorsieDev/211)
 #[tokio::test]
 async fn caller_scope_gate_matrix_across_hooks_and_bridge() {
     let dir = TempDir::new("horsie-session-identity");

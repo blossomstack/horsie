@@ -1,5 +1,8 @@
 //! Antigravity (`agy`) sign-in/sign-out HTTP API tests against a fake `agy` CLI.
 
+// Unix-only: every test here drives a fake agent CLI written as a shebang script (#HorsieDev/211).
+#![cfg(unix)]
+
 use reqwest::{Client, StatusCode};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

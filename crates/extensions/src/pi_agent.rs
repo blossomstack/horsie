@@ -2187,7 +2187,9 @@ for a in "$@"; do
   if [ "$prev" = "-e" ]; then EXT="$a"; fi
   prev="$a"
 done
-cat <&0 > "$STDIN_LOG" &
+# dash (Linux /bin/sh) gives background jobs /dev/null as stdin, even with `<&0`; use a saved fd.
+exec 3<&0
+cat <&3 > "$STDIN_LOG" &
 CAT=$!
 sleep {delay}
 if grep -q '"type":"prompt"' "$STDIN_LOG"; then echo "prompt_before_list" >> "$LOG"; else echo "no_prompt_before_list" >> "$LOG"; fi
@@ -2480,6 +2482,7 @@ done
         assert!(thinking_cli_args(Some(ThinkingLevel::High), Some("sonnet:low")).is_empty());
     }
 
+    #[cfg(unix)] // Unix-only: fake CLI is a shebang script (#HorsieDev/211)
     /// R-6: a Pi turn future that is dropped mid-turn (the host aborted it) still ends the
     /// turn: `TurnEnd` is emitted, its registration is removed, and its cancel token fires so
     /// bridged calls/prompts are released. Before, the session showed a turn that never ended.

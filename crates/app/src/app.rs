@@ -32443,6 +32443,9 @@ impl Drop for TiApp {
 
 impl Render for TiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The desktop smoke test (scripts/desktop-smoke.sh) waits for this line.
+        static FIRST_RENDER: std::sync::Once = std::sync::Once::new();
+        FIRST_RENDER.call_once(|| tracing::info!("first frame rendered"));
         let running_count = self
             .session_runs
             .values()

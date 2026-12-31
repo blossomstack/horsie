@@ -1,3 +1,6 @@
+// Unix-only: exercises the bash dev scripts in scripts/ (#HorsieDev/211).
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::process::Command;
 

@@ -29,6 +29,7 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use horsie_client::TiClient;
 use horsie_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
+#[cfg(target_os = "macos")]
 use computer_control::ComputerControlExtension;
 use horsie_extensions::{
     McpManager, SessionStore, SqliteMetricsStore,
@@ -142,6 +143,10 @@ fn maybe_run_migrate_subcommand() -> Option<i32> {
 }
 
 fn main() {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("horsie {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Some(code) = maybe_run_migrate_subcommand() {
         std::process::exit(code);
     }
@@ -456,6 +461,8 @@ fn main() {
             window_options,
             cx,
             move |window, cx| {
+                // The desktop smoke test (scripts/desktop-smoke.sh) waits for this line.
+                tracing::info!("main window opened");
                 #[cfg(target_os = "macos")]
                 window.on_window_should_close(cx, |_window, _cx| {
                     if system_tray::allow_quit() {
@@ -603,6 +610,19 @@ fn build_local_server_starter(
     )
 }
 
+/// Desktop-only engine extensions. `computer_control` is macOS-only (#HorsieDev/211): on other
+/// OSes every action would fail, so the tool isn't offered and `/health` reports it unavailable.
+fn platform_extensions(store: &Arc<SessionStore>) -> Vec<Arc<dyn horsie_core::Extension>> {
+    #[cfg(target_os = "macos")]
+    return vec![Arc::new(ComputerControlExtension::new(store.clone()))];
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = store;
+        tracing::info!("computer_control is macOS-only; not registering it on this OS");
+        Vec::new()
+    }
+}
+
 /// The in-process engine behind Local mode's embedded server.
 struct LocalEngine {
     extensions: Arc<ExtensionHost>,
@@ -627,7 +647,7 @@ fn build_local_engine(
         store.clone(),
         metrics,
         admin_ctx.clone(),
-        vec![Arc::new(ComputerControlExtension::new(store.clone()))],
+        platform_extensions(&store),
     )
     .expect("failed to register engine extensions");
 

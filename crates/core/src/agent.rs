@@ -1844,6 +1844,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: asserts Auto-mode bash reaches the classifier; off Unix policy denies it first (#HorsieDev/211)
     #[tokio::test]
     async fn auto_mode_classifier_allows_and_caches_identical_calls() {
         let tools = ToolRegistry::new();

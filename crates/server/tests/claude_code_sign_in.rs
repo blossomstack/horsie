@@ -1,5 +1,8 @@
 //! `claude setup-token` sign-in, driven against a fake `claude` that behaves like the real one.
 
+// Unix-only: every test here drives a fake agent CLI written as a shebang script (#HorsieDev/211).
+#![cfg(unix)]
+
 use reqwest::{Client, StatusCode};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

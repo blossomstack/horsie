@@ -41,23 +41,28 @@ pub fn load_token(data_dir: &Path) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// Writes the token with 0600 perms, replacing any previous one atomically.
+/// Writes the token (0600 on Unix; on Windows it inherits the data dir's ACL), replacing any
+/// previous one atomically.
 pub fn save_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     std::fs::create_dir_all(data_dir)?;
     let tmp = data_dir.join(format!(".{CLAUDE_CODE_TOKEN_FILENAME}.tmp"));
     // A leftover temp file would keep its old mode through `truncate`.
     let _ = std::fs::remove_file(&tmp);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Windows: no mode bits; the file inherits the data dir's (per-user profile) ACL.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
     file.write_all(token.trim().as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     drop(file);
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &tmp,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
     std::fs::rename(&tmp, token_path(data_dir))
 }
 
@@ -493,11 +498,12 @@ fn spawn_setup_token(binary: &Path) -> Result<Attempt, SignInError> {
     // A throwaway config dir keeps the user's own Claude Code login untouched.
     let config_dir = std::env::temp_dir().join(format!("ti-claude-sign-in-{}", new_id()));
     {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&config_dir)
-            .map_err(|e| spawn_err(&e))?;
+        #[allow(unused_mut)] // only Unix sets a mode
+        let mut builder = std::fs::DirBuilder::new();
+        // Windows: no mode bits; the temp dir is already per-user.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&config_dir).map_err(|e| spawn_err(&e))?;
     }
     let cleanup = |e: SignInError| {
         let _ = std::fs::remove_dir_all(&config_dir);
@@ -583,7 +589,6 @@ fn spawn_screen_reader(mut reader: Box<dyn Read + Send>, screen: Arc<Mutex<vt100
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const URL: &str = "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&code_challenge=Qm9vdHN0cmFwLWNvZGUtY2hhbGxlbmdlLXZhbHVlLTQz&code_challenge_method=S256&state=c3RhdGUtdmFsdWUtZm9yLXRlc3RzLW9ubHktNDMtY2hh";
 
@@ -703,11 +708,16 @@ mod tests {
 
         let token = token();
         save_token(&dir, &token).unwrap();
-        let mode = std::fs::metadata(token_path(&dir))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        // Mode bits are Unix-only (#HorsieDev/211); the round trip below runs everywhere.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(token_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(load_token(&dir).as_deref(), Some(token.as_str()));
         let status = token_status(&dir);
         assert!(status.configured);
