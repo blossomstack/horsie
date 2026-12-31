@@ -364,9 +364,10 @@ async fn windows_matrix_regular_session() {
         for cmd in [
             format!("mv {} bash.bak", sq(&bash_exe.to_string_lossy())),
             format!("cp /c/Windows/System32/whoami.exe {}", sq(&bash_exe.to_string_lossy())),
-            format!("rm -f {}", msys(&bash_exe)),
+            format!("rm -f {}", sq(&msys(&bash_exe))),
             format!("mv {} curl.bak", sq(&curl_exe.to_string_lossy())),
-            format!("cp x.exe {}", msys(&curl_exe)),
+            format!("cp x.exe {}", sq(&msys(&curl_exe))),
+            format!("cp x.exe \"{}\"", fwd(&curl_exe)),
             format!("rm {}", sq(&curl_exe.to_string_lossy())),
             format!("echo 'exit 0' >> {}", sq(&profile.to_string_lossy())),
             format!("cd {} && mv bash.exe x", sq(&bash_exe.parent().unwrap().to_string_lossy())),

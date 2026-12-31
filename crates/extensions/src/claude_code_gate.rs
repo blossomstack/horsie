@@ -1932,7 +1932,17 @@ fn evaluate_regular_session_bash_inner(
                 ),
             };
 
-        for token in stage_tokens_to_check {
+        // Windows (N1): also every native path in the statement's raw text, found without
+        // shell parsing (interpreter code, odd quoting).
+        let raw_scan = if cfg!(windows) {
+            expand_shell_vars(&stmt.raw, vars, home, data_dir_str)
+                .iter()
+                .flat_map(|s| scan_native_paths(s))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for token in stage_tokens_to_check.into_iter().chain(raw_scan) {
             for cwd in &stmt_cwds {
                 // `~-` / `~+N` with an unknown target, or brace-expansion overflow: fail closed.
                 let Some(candidates) = resolve_shell_word(cwd, &token, prev_cwds.as_deref())

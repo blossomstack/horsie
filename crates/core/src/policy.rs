@@ -492,7 +492,8 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
         }
         "bash" => {
             let cmd = call.arguments.get("command").and_then(|v| v.as_str())?;
-            if is_read_only_bash_command(cmd, working_dir) {
+            if is_read_only_bash_command(cmd, working_dir) || is_plain_reader_pipeline(cmd) {
+                // Reads are left to the normal rules (the Git root is a sensitive dir: ask).
                 return None;
             }
             let mut words = crate::native_path::shell_words(cmd, false);
@@ -506,6 +507,25 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
         }
         _ => None,
     }
+}
+
+/// `true` for a pipeline of plain file readers with no redirections (`cat x | head`), whether
+/// or not the files are sensitive (that is judged separately).
+fn is_plain_reader_pipeline(cmd: &str) -> bool {
+    const READERS: &[&str] = &[
+        "cat", "head", "tail", "less", "more", "ls", "stat", "file", "wc", "grep", "rg", "diff",
+        "cmp", "md5sum", "sha1sum", "sha256sum", "cksum", "strings", "od", "xxd",
+    ];
+    let Some(stages) = split_read_only_command_stages(cmd.trim()) else {
+        return false;
+    };
+    !stages.is_empty()
+        && stages.iter().all(|stage| {
+            split_shell_tokens(stage).is_some_and(|tokens| {
+                tokens.first().is_some_and(|p| READERS.contains(&p.as_str()))
+                    && !tokens.iter().any(|t| t.contains('>'))
+            })
+        })
 }
 
 fn evaluate_space_issues(

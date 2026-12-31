@@ -546,14 +546,15 @@ pub fn scan_native_paths(text: &str) -> Vec<String> {
         matches!(
             c,
             '\'' | '"' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']'
-                | ',' | '$' | '=' | '*' | '?' | '\n' | '\r' | '\t'
+                | ',' | '$' | '=' | '\n' | '\r' | '\t'
         )
     };
     let word_char = |c: char| c.is_alphanumeric() || c == '_';
     let mut out: Vec<String> = Vec::new();
     let push = |s: String, out: &mut Vec<String>| {
         let s = s.trim_end_matches(['.', ' ']).to_string();
-        if s.len() > 1 && out.len() < MAX && !out.contains(&s) {
+        let only_separators = s.chars().all(|c| matches!(c, '\\' | '/' | '?' | '.'));
+        if s.len() > 1 && !only_separators && out.len() < MAX && !out.contains(&s) {
             out.push(s);
         }
     };
@@ -563,7 +564,8 @@ pub fn scan_native_paths(text: &str) -> Vec<String> {
         let drive = chars[i].is_ascii_alphabetic()
             && chars.get(i + 1) == Some(&':')
             && matches!(chars.get(i + 2), Some('\\' | '/'));
-        let rooted = chars[i] == '\\' && (i == 0 || (chars[i - 1] != '\\' && prev_ok));
+        let rooted =
+            chars[i] == '\\' && (i == 0 || (!matches!(chars[i - 1], '\\' | ':') && prev_ok));
         let msys_drive = chars[i] == '/'
             && (i == 0 || !(word_char(chars[i - 1]) || chars[i - 1] == '/' || chars[i - 1] == '.'))
             && chars.get(i + 1).is_some_and(char::is_ascii_alphabetic)
@@ -582,10 +584,13 @@ pub fn scan_native_paths(text: &str) -> Vec<String> {
         }
         for end in [short_end, long_end] {
             let raw: String = chars[i..end].iter().collect();
+            // One level of string unescaping: `\\` -> `\` (so `\\\\?\\C:` -> `\\?\C:`).
             let mut collapsed = String::with_capacity(raw.len());
-            for c in raw.chars() {
-                if !(c == '\\' && collapsed.ends_with('\\')) {
-                    collapsed.push(c);
+            let mut it = raw.chars().peekable();
+            while let Some(c) = it.next() {
+                collapsed.push(c);
+                if c == '\\' && it.peek() == Some(&'\\') {
+                    it.next();
                 }
             }
             push(raw, &mut out);
@@ -950,6 +955,11 @@ mod tests {
         has(r#"x "C:\Users\John Smith\.horsie\ti.db""#, r"C:\Users\John Smith\.horsie\ti.db");
         has(r"cp a \\server\share\x", r"\\server\share\x");
         assert!(scan_native_paths("git log --oneline src/main.rs").is_empty());
+        // Verbatim stays whole; no bare `\\` token.
+        let v = scan_native_paths(r"cat '\\?\C:\ws\README.md'");
+        assert!(v.iter().any(|t| t == r"\\?\C:\ws\README.md"), "{v:?}");
+        assert!(!v.iter().any(|t| t == r"\\" || t == r"\"), "{v:?}");
+        has(r#"python -c 'open("\\\\?\\C:\\x\\ti.db")'"#, r"\\?\C:\x\ti.db");
         assert_eq!(normalized_for_search(r"C:/Users\\ME\.horsie"), r"c:\users\me\.horsie");
     }
 
