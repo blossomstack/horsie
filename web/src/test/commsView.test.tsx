@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Space, SseListener } from "../api";
 import type { CommsFeedItem, CommsFeedResponse, ListCommsFeedParams } from "../api/comms";
 import { CommsView } from "../features/comms/CommsView";
+import { CommsMessageBubble } from "../features/comms/CommsMessageBubble";
 
 const listCommsFeedMock = vi.fn<(params?: ListCommsFeedParams) => Promise<CommsFeedResponse>>();
 const navigateMock = vi.fn();
@@ -272,5 +273,28 @@ describe("CommsView — live SSE auto-scroll, unread pill, resync, and filter ra
       expect(screen.getByText("Message mkt-only")).toBeInTheDocument();
       expect(screen.queryByText("Message eng-stale")).not.toBeInTheDocument();
     });
+  });
+});
+
+describe("CommsMessageBubble — page links", () => {
+  beforeEach(() => navigateMock.mockReset());
+
+  it("opens the Page Viewer when a horsie://page link is clicked", () => {
+    const item = makeItem("m-page", {
+      body: "Published a page. [Open Page](horsie://page/pg-7)",
+    });
+    render(
+      <CommsMessageBubble
+        item={item}
+        botsBySpace={{}}
+        expanded={false}
+        onToggleExpand={() => {}}
+        onSelectThread={() => {}}
+        onJumpToSpace={() => {}}
+        onOpenImage={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByText("Open Page"));
+    expect(navigateMock).toHaveBeenCalledWith({ kind: "page", pageId: "pg-7", spaceId: "sp-eng" });
   });
 });

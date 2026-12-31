@@ -3,7 +3,7 @@ import { ChatView } from "./chat/ChatView";
 import { CommsView } from "./comms/CommsView";
 import { InboxView } from "./inbox/InboxView";
 import { KanbanBoardView } from "./kanban";
-import { PagePlaceholder } from "./pages/PagePlaceholder";
+import { PageViewer } from "./pages/PageViewer";
 import { SettingsPlaceholder } from "./settings/SettingsPlaceholder";
 
 /**
@@ -32,7 +32,7 @@ export function FeatureView({ route }: { route: AppRoute }) {
     case "inbox":
       return <InboxView />;
     case "page":
-      return <PagePlaceholder pageId={route.pageId} spaceId={route.spaceId} />;
+      return <PageViewer pageId={route.pageId} spaceId={route.spaceId} />;
     case "settings":
       return <SettingsPlaceholder spaceId={route.spaceId} />;
   }

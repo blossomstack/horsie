@@ -154,6 +154,18 @@ async fn client_pages_crud_save_submit_reopen_delete() {
         .expect("reopen_page");
     assert_eq!(reopened.status, PageStatus::Open);
 
+    // archive_page (soft: page still listed)
+    let archived = client
+        .archive_page(&created.id)
+        .await
+        .expect("archive_page");
+    assert_eq!(archived.status, PageStatus::Archived);
+    let listed = client
+        .list_pages(&space.id, None, None)
+        .await
+        .expect("list_pages after archive");
+    assert!(listed.iter().any(|p| p.id == created.id));
+
     // delete_page
     let deleted = client
         .delete_page(&created.id)
