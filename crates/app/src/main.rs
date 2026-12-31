@@ -10,6 +10,7 @@ mod notifications;
 mod onboarding;
 mod pages;
 mod paste_staging;
+mod platform_ui;
 mod quick_switcher;
 mod server_bridge;
 mod settings;
@@ -419,7 +420,7 @@ fn main() {
                 initial_global_hotkey,
                 &window_title,
             );
-            let notif_click_rx = notifications::init_desktop_notifications();
+            let notif_click_rx = notifications::init_desktop_notifications(cx);
             if initial_desktop_notifications {
                 notifications::request_notification_authorization();
             }
@@ -431,6 +432,8 @@ fn main() {
             ThemeMode::Dark
         };
         Theme::change(mode, None, cx);
+        #[cfg(target_os = "linux")]
+        platform_ui::apply_linux_ui_font(cx);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let data_dir = data_dir.clone();
@@ -471,6 +474,20 @@ fn main() {
                     system_tray::hide_main_windows();
                     false
                 });
+                // Linux/Windows: hide to the tray when one is showing, otherwise close (and
+                // quit) as before (#HorsieDev/213).
+                #[cfg(not(target_os = "macos"))]
+                {
+                    system_tray::register_main_window(window, cx);
+                    window.on_window_should_close(cx, |_window, _cx| {
+                        if system_tray::allow_quit() || !system_tray::tray_available() {
+                            return true;
+                        }
+                        tracing::info!("window close: hiding to the system tray");
+                        system_tray::hide_main_windows();
+                        false
+                    });
+                }
 
                 let tray_rx = tray_rx
                     .take()
