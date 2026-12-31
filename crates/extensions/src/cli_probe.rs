@@ -26,8 +26,7 @@ pub fn resolve_cli_binary(configured: &str, default_name: &str) -> Option<PathBu
     // Linux desktop launchers start the app without a login shell, so npm globals installed
     // under nvm are not on PATH (#HorsieDev/213).
     #[cfg(target_os = "linux")]
-    let extra_dirs =
-        linux_cli_extra_dirs(home.as_deref(), nvm_dir(home.as_deref()).as_deref());
+    let extra_dirs = linux_cli_extra_dirs(home.as_deref(), nvm_dir(home.as_deref()).as_deref());
     resolve_cli_binary_with(
         configured,
         default_name,
@@ -656,7 +655,11 @@ mod tests {
         }
         // No home: only system dirs, no nvm.
         let no_home = linux_cli_extra_dirs(None, None);
-        assert!(no_home.iter().all(|d| d.is_absolute() && !d.starts_with(home)));
+        assert!(
+            no_home
+                .iter()
+                .all(|d| d.is_absolute() && !d.starts_with(home))
+        );
 
         let local_bin = home.join(".local/bin");
         let npm_global = home.join(".npm-global/bin");
