@@ -21,7 +21,13 @@ pub fn resolve_cli_binary(configured: &str, default_name: &str) -> Option<PathBu
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|raw| std::env::split_paths(&raw).collect())
         .unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
     let extra_dirs = common_cli_search_dirs(home.as_deref());
+    // Linux desktop launchers start the app without a login shell, so npm globals installed
+    // under nvm are not on PATH (#HorsieDev/213).
+    #[cfg(target_os = "linux")]
+    let extra_dirs =
+        linux_cli_extra_dirs(home.as_deref(), nvm_dir(home.as_deref()).as_deref());
     resolve_cli_binary_with(
         configured,
         default_name,
@@ -54,7 +60,67 @@ pub fn common_cli_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
     dirs.push(PathBuf::from(
         "/Applications/Antigravity.app/Contents/Resources/app/bin",
     ));
+    #[cfg(target_os = "linux")]
+    dirs.extend(linux_cli_search_dirs(home_dir));
     dirs
+}
+
+/// Extra Linux install locations, searched after the common ones: Claude Code's local
+/// installer, pnpm/yarn globals, Linuxbrew and snap. `/usr/bin` comes last for apps started
+/// with a minimal `PATH`.
+#[cfg(target_os = "linux")]
+fn linux_cli_search_dirs(home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home_dir {
+        dirs.push(home.join(".claude/local"));
+        dirs.push(home.join(".local/share/pnpm"));
+        dirs.push(home.join(".yarn/bin"));
+        dirs.push(home.join(".linuxbrew/bin"));
+    }
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    dirs.push(PathBuf::from("/snap/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs
+}
+
+/// What [`resolve_cli_binary`] searches after `PATH` on Linux: [`common_cli_search_dirs`],
+/// then every nvm Node's `bin`, newest first.
+#[cfg(target_os = "linux")]
+fn linux_cli_extra_dirs(home_dir: Option<&Path>, nvm_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = common_cli_search_dirs(home_dir);
+    dirs.extend(nvm_version_bins(nvm_dir));
+    dirs
+}
+
+/// nvm's root: `$NVM_DIR`, else `~/.nvm`.
+#[cfg(target_os = "linux")]
+fn nvm_dir(home_dir: Option<&Path>) -> Option<PathBuf> {
+    match std::env::var_os("NVM_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => home_dir.map(|home| home.join(".nvm")),
+    }
+}
+
+/// Every `<nvm>/versions/node/<version>/bin`, newest version first, so a CLI installed with
+/// `npm i -g` under any nvm-managed Node is found.
+#[cfg(target_os = "linux")]
+fn nvm_version_bins(nvm_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(nvm_dir) = nvm_dir else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(nvm_dir.join("versions/node")) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let version = parse_version_dir(entry.file_name().to_str()?)?;
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((version, bin))
+        })
+        .collect();
+    bins.sort_by(|a, b| b.0.cmp(&a.0));
+    bins.into_iter().map(|(_, bin)| bin).collect()
 }
 
 /// Returns Node.js runtime `bin` directories from common version managers, so CLIs shipped
@@ -566,6 +632,65 @@ mod tests {
         // Bare default name ("pi") also triggers auto-detection
         let resolved_bare = resolve_cli_binary_with("pi", "pi", &[path_dir], &[extra_dir], None);
         assert!(resolved_bare.is_some());
+    }
+
+    /// A Linux desktop launch has no login-shell PATH: the agent CLIs must still be found in
+    /// `~/.local/bin`, `~/.npm-global/bin`, nvm's version dirs and the system dirs, and files
+    /// without the executable bit are skipped (#HorsieDev/213).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_discovery_finds_clis_in_user_npm_and_nvm_dirs_without_login_shell() {
+        let tmp = TempDir::new("linux-dirs");
+        let home = tmp.path();
+        let nvm = home.join(".nvm");
+
+        let dirs = linux_cli_extra_dirs(Some(home), Some(&nvm));
+        for expected in [
+            home.join(".local/bin"),
+            home.join(".npm-global/bin"),
+            home.join(".claude/local"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+        ] {
+            assert!(dirs.contains(&expected), "missing {}", expected.display());
+        }
+        // No home: only system dirs, no nvm.
+        let no_home = linux_cli_extra_dirs(None, None);
+        assert!(no_home.iter().all(|d| d.is_absolute() && !d.starts_with(home)));
+
+        let local_bin = home.join(".local/bin");
+        let npm_global = home.join(".npm-global/bin");
+        let nvm_old = nvm.join("versions/node/v18.20.0/bin");
+        let nvm_new = nvm.join("versions/node/v22.3.0/bin");
+        for dir in [&local_bin, &npm_global, &nvm_old, &nvm_new] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        // A version dir without `bin` and a non-version alias are ignored.
+        std::fs::create_dir_all(nvm.join("versions/node/v99.0.0")).expect("mkdir");
+        std::fs::create_dir_all(nvm.join("versions/node/default/bin")).expect("mkdir");
+
+        write_fake_exec(&local_bin.join("pi"), true);
+        write_fake_exec(&npm_global.join("codex"), true);
+        write_fake_exec(&nvm_old.join("claude"), true);
+        write_fake_exec(&nvm_new.join("claude"), true);
+        // Not executable in ~/.local/bin; the nvm copy wins.
+        write_fake_exec(&local_bin.join("agy"), false);
+        write_fake_exec(&nvm_old.join("agy"), true);
+
+        let dirs = linux_cli_extra_dirs(Some(home), Some(&nvm));
+        let nvm_dirs: Vec<_> = dirs.iter().filter(|d| d.starts_with(&nvm)).collect();
+        assert_eq!(nvm_dirs, vec![&nvm_new, &nvm_old], "newest nvm first");
+
+        let resolve = |name: &str| resolve_cli_binary_with("", name, &[], &dirs, Some(home));
+        assert_eq!(resolve("pi"), Some(local_bin.join("pi")));
+        assert_eq!(resolve("codex"), Some(npm_global.join("codex")));
+        assert_eq!(resolve("claude"), Some(nvm_new.join("claude")));
+        assert_eq!(resolve("agy"), Some(nvm_old.join("agy")));
+        assert_eq!(resolve("not-installed-cli"), None);
+
+        // A missing nvm dir contributes nothing.
+        assert!(nvm_version_bins(Some(&home.join("no-nvm"))).is_empty());
+        assert!(nvm_version_bins(None).is_empty());
     }
 
     #[cfg(unix)]
