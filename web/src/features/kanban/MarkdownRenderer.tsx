@@ -15,7 +15,7 @@ const SAFE_URL_RE = /^(https?:\/\/|mailto:)/i;
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\n]+\*|_[^_\n]+_|\[([^\]]+)\]\(([^)]+)\)|#[A-Za-z][A-Za-z0-9_-]*\/\d+)/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|(?<![A-Za-z0-9_])__[^_\n]+__(?![A-Za-z0-9_])|~~[^~]+~~|\*[^*\n]+\*|(?<![A-Za-z0-9_])_[^_\n]+_(?![A-Za-z0-9_])|\[([^\]]+)\]\(([^)]+)\)|#[A-Za-z][A-Za-z0-9_-]*\/\d+)/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;

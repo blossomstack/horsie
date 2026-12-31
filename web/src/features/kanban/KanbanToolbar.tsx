@@ -14,6 +14,7 @@ interface KanbanToolbarProps {
   labelMatch: LabelMatchMode;
   onToggleLabel: (labelName: string) => void;
   onLabelMatchChange: (mode: LabelMatchMode) => void;
+  onClearLabelFilters: () => void;
   onClearFilters: () => void;
   onQuickAdd: (title: string) => Promise<void>;
   creating: boolean;
@@ -30,6 +31,7 @@ export function KanbanToolbar({
   labelMatch,
   onToggleLabel,
   onLabelMatchChange,
+  onClearLabelFilters,
   onClearFilters,
   onQuickAdd,
   creating,
@@ -264,7 +266,7 @@ export function KanbanToolbar({
                     <button
                       type="button"
                       onClick={() => {
-                        onClearFilters();
+                        onClearLabelFilters();
                         setLabelMenuOpen(false);
                       }}
                       className="w-full rounded-md py-1 text-center text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

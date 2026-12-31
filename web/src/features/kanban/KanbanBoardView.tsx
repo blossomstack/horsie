@@ -24,6 +24,7 @@ import {
 import type { Bot } from "../../api/types";
 import { useAppStore, useRouter } from "../../state";
 import {
+  appendUniqueComment,
   applyOptimisticMove,
   applySseIssueDeleted,
   applySseIssueUpdated,
@@ -79,15 +80,27 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
   const activeDetailIdRef = useRef<string | undefined>(issueId);
   activeDetailIdRef.current = issueId;
 
-  // Fetch board
+  const detailRef = useRef<IssueDetail | null>(detail);
+  detailRef.current = detail;
+
+  const boardReqSeqRef = useRef(0);
+  const boardAbortRef = useRef<AbortController | null>(null);
+
+  // Fetch board (guarded with request sequence + AbortController against rapid space switches)
   const fetchBoard = useCallback(
     async (silent = false) => {
+      boardAbortRef.current?.abort();
+      const controller = new AbortController();
+      boardAbortRef.current = controller;
+      const reqSeq = ++boardReqSeqRef.current;
+
       if (!silent) {
         setLoading(true);
         setLoadError(null);
       }
       try {
-        const res = await getSpaceBoard(api, spaceId);
+        const res = await getSpaceBoard(api, spaceId, undefined, { signal: controller.signal });
+        if (reqSeq !== boardReqSeqRef.current || controller.signal.aborted) return;
         setItems(res.issues);
         if (res.labels) {
           setSpaceLabels(
@@ -96,11 +109,12 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
         }
         setLoadError(null);
       } catch (err) {
+        if (reqSeq !== boardReqSeqRef.current || controller.signal.aborted) return;
         if (!silent) {
           setLoadError(err instanceof Error ? err.message : "Failed to load issues board");
         }
       } finally {
-        if (!silent) {
+        if (reqSeq === boardReqSeqRef.current && !controller.signal.aborted && !silent) {
           setLoading(false);
         }
       }
@@ -116,6 +130,10 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
     setActionError(null);
     setDetail(null);
     void fetchBoard(false);
+    return () => {
+      boardReqSeqRef.current += 1;
+      boardAbortRef.current?.abort();
+    };
   }, [spaceId, fetchBoard]);
 
   // Fetch open issue detail when `issueId` changes
@@ -199,8 +217,15 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
       } else if (ev.type === "IssueDeleted") {
         const payload = ev.value as { spaceId: string; issueId: string };
         if (payload.spaceId !== spaceId) return;
+        const activeId = activeDetailIdRef.current;
+        const deletedItem = itemsRef.current.find((it) => it.issue.id === payload.issueId);
+        const matchesOpenDrawer =
+          Boolean(activeId) &&
+          (activeId === payload.issueId ||
+            detailRef.current?.issue.id === payload.issueId ||
+            (deletedItem !== undefined && activeId === String(deletedItem.issue.number)));
         setItems((prev) => applySseIssueDeleted(prev, payload.issueId));
-        if (activeDetailIdRef.current === payload.issueId) {
+        if (matchesOpenDrawer) {
           navigate({ kind: "issues", spaceId }, { replace: true });
         }
       }
@@ -414,12 +439,13 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
     async (
       targetId: string,
       patch: { title?: string; description?: string; status?: IssueStatus },
-    ) => {
+    ): Promise<Issue> => {
       setActionError(null);
       try {
         const updated = await updateIssue(api, targetId, patch);
         setItems((prev) => applySseIssueUpdated(prev, updated));
         setDetail((prev) => (prev && prev.issue.id === targetId ? { ...prev, issue: updated } : prev));
+        return updated;
       } catch (err) {
         setActionError(err instanceof Error ? err.message : "Failed to update issue");
         throw err;
@@ -477,7 +503,7 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
         const comment = await addIssueComment(api, targetId, { body });
         setDetail((prev) =>
           prev && prev.issue.id === targetId
-            ? { ...prev, comments: [...prev.comments, comment] }
+            ? { ...prev, comments: appendUniqueComment(prev.comments, comment) }
             : prev,
         );
         setItems((prev) =>
@@ -536,6 +562,10 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
     });
   }, []);
 
+  const handleClearLabelFilters = useCallback(() => {
+    setSelectedLabels([]);
+  }, []);
+
   const handleClearFilters = useCallback(() => {
     setQuery("");
     setSelectedLabels([]);
@@ -554,6 +584,7 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
         labelMatch={labelMatch}
         onToggleLabel={handleToggleFilterLabel}
         onLabelMatchChange={setLabelMatch}
+        onClearLabelFilters={handleClearLabelFilters}
         onClearFilters={handleClearFilters}
         onQuickAdd={handleQuickAdd}
         creating={creating}

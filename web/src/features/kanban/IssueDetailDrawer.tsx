@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowLeft,
   Bot as BotIcon,
   Check,
@@ -47,7 +48,7 @@ interface IssueDetailDrawerProps {
   onUpdateIssue: (
     issueId: string,
     patch: { title?: string; description?: string; status?: IssueStatus },
-  ) => Promise<void>;
+  ) => Promise<Issue>;
   onSetLabels: (issueId: string, labelNames: string[]) => Promise<void>;
   onCreateLabel: (name: string, color: string) => Promise<IssueLabel>;
   onDeleteIssue: (issueId: string) => Promise<void>;
@@ -104,6 +105,9 @@ export function IssueDetailDrawer({
   // Send to Space Bot
   const [sendingToBot, setSendingToBot] = useState(false);
 
+  // Inline drawer mutation error banner (visible above the z-40 backdrop)
+  const [mutationError, setMutationError] = useState<string | null>(null);
+
   // Lightbox image viewer
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
@@ -117,6 +121,7 @@ export function IssueDetailDrawer({
     setCommentDraft("");
     setLightboxIndex(null);
     setLabelError(null);
+    setMutationError(null);
   }, [issue?.id]);
 
   // Auto-update new label color based on hash unless user picked a swatch
@@ -197,10 +202,13 @@ export function IssueDetailDrawer({
       setEditingTitle(false);
       return;
     }
+    setMutationError(null);
     setSavingTitle(true);
     try {
       await onUpdateIssue(issue.id, { title: trimmed });
       setEditingTitle(false);
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to update title");
     } finally {
       setSavingTitle(false);
     }
@@ -219,12 +227,25 @@ export function IssueDetailDrawer({
       setEditingDesc(false);
       return;
     }
+    setMutationError(null);
     setSavingDesc(true);
     try {
       await onUpdateIssue(issue.id, { description: descDraft });
       setEditingDesc(false);
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to update description");
     } finally {
       setSavingDesc(false);
+    }
+  };
+
+  const handleStatusChange = async (nextStatus: IssueStatus) => {
+    if (!issue || nextStatus === issue.status) return;
+    setMutationError(null);
+    try {
+      await onUpdateIssue(issue.id, { status: nextStatus });
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to update status");
     }
   };
 
@@ -235,7 +256,12 @@ export function IssueDetailDrawer({
     const next = exists
       ? current.filter((n) => n.toLowerCase() !== labelName.toLowerCase())
       : [...current, labelName];
-    await onSetLabels(issue.id, next);
+    setMutationError(null);
+    try {
+      await onSetLabels(issue.id, next);
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to update labels");
+    }
   };
 
   const handleCreateAndAttachLabel = async (e: React.FormEvent) => {
@@ -266,9 +292,12 @@ export function IssueDetailDrawer({
 
   const handleDeleteConfirm = async () => {
     if (!issue || deleting) return;
+    setMutationError(null);
     setDeleting(true);
     try {
       await onDeleteIssue(issue.id);
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to delete issue");
     } finally {
       setDeleting(false);
     }
@@ -279,10 +308,13 @@ export function IssueDetailDrawer({
     if (!issue || submittingComment) return;
     const body = commentDraft.trim();
     if (!body) return;
+    setMutationError(null);
     setSubmittingComment(true);
     try {
       await onAddComment(issue.id, body);
       setCommentDraft("");
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to post comment");
     } finally {
       setSubmittingComment(false);
     }
@@ -290,18 +322,25 @@ export function IssueDetailDrawer({
 
   const handleSendToBotClick = async () => {
     if (!issue || !spaceBot || sendingToBot) return;
+    setMutationError(null);
     setSendingToBot(true);
     try {
+      let latestIssue: Issue = issue;
       // Flush any open title/description draft first
-      if (editingTitle && titleDraft.trim() && titleDraft.trim() !== issue.title) {
-        await onUpdateIssue(issue.id, { title: titleDraft.trim() });
+      if (editingTitle && titleDraft.trim() && titleDraft.trim() !== latestIssue.title) {
+        const trimmedTitle = titleDraft.trim();
+        const updated = await onUpdateIssue(latestIssue.id, { title: trimmedTitle });
+        latestIssue = updated ?? { ...latestIssue, title: trimmedTitle };
         setEditingTitle(false);
       }
-      if (editingDesc && descDraft !== issue.description) {
-        await onUpdateIssue(issue.id, { description: descDraft });
+      if (editingDesc && descDraft !== latestIssue.description) {
+        const updated = await onUpdateIssue(latestIssue.id, { description: descDraft });
+        latestIssue = updated ?? { ...latestIssue, description: descDraft };
         setEditingDesc(false);
       }
-      await onSendToBot(issue, spaceBot);
+      await onSendToBot(latestIssue, spaceBot);
+    } catch (err) {
+      setMutationError(err instanceof Error ? err.message : "Failed to send issue to Space Bot");
     } finally {
       setSendingToBot(false);
     }
@@ -356,7 +395,7 @@ export function IssueDetailDrawer({
                 value={issue.status}
                 onChange={(e) => {
                   const nextStatus = e.target.value as IssueStatus;
-                  void onUpdateIssue(issue.id, { status: nextStatus });
+                  void handleStatusChange(nextStatus);
                 }}
                 className="h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)]"
               >
@@ -403,6 +442,27 @@ export function IssueDetailDrawer({
             </div>
           )}
         </header>
+
+        {/* Inline mutation error banner (always visible inside drawer above backdrop) */}
+        {mutationError && (
+          <div
+            role="alert"
+            className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2 text-[12.5px] text-[var(--status-danger-text)]"
+          >
+            <span className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{mutationError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setMutationError(null)}
+              aria-label="Dismiss error"
+              className="rounded p-0.5 hover:bg-black/10"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Scrollable Body */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">

@@ -1,6 +1,7 @@
 import type {
   BoardIssueItem,
   Issue,
+  IssueComment,
   IssueLabel,
   IssueStatus,
   LabelMatchMode,
@@ -293,6 +294,21 @@ export function applySseIssueDeleted(
   issueId: string,
 ): BoardIssueItem[] {
   return items.filter((it) => it.issue.id !== issueId);
+}
+
+/**
+ * Appends a newly created comment only if its `id` is not already present
+ * (prevents duplicates when an overlapping SSE `IssueUpdated` detail refresh
+ * arrives before the POST response handler updates local state).
+ */
+export function appendUniqueComment(
+  comments: readonly IssueComment[],
+  comment: IssueComment,
+): IssueComment[] {
+  if (comments.some((c) => c.id === comment.id)) {
+    return comments.slice();
+  }
+  return [...comments, comment];
 }
 
 /**

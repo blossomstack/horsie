@@ -1,16 +1,18 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { HorsieApiClient, HorsieEventStream } from "../api";
-import type { BoardIssueItem, Issue, IssueLabel } from "../api/issues";
+import { HorsieApiClient, HorsieEventStream, type SseListener, type SseStreamEvent } from "../api";
+import type { BoardIssueItem, Issue, IssueComment, IssueLabel } from "../api/issues";
 import { KanbanBoardView } from "../features/kanban";
 import {
+  appendUniqueComment,
   applyOptimisticMove,
   applySseIssueDeleted,
   applySseIssueUpdated,
   filterBoardItems,
   groupByColumn,
 } from "../features/kanban/boardLogic";
-import { AppStoreProvider, RouterProvider } from "../state";
+import { MarkdownRenderer } from "../features/kanban/MarkdownRenderer";
+import { AppStoreProvider, RouterProvider, useRouter } from "../state";
 
 const LABEL_UI: IssueLabel = {
   id: "lbl-ui",
@@ -202,15 +204,77 @@ describe("boardLogic: optimistic move, reorder & SSE reconciliation", () => {
     const afterDelete = applySseIssueDeleted(updated, "t-1");
     expect(afterDelete).toHaveLength(0);
   });
+
+  it("deduplicates comments by id via appendUniqueComment", () => {
+    const existing: IssueComment[] = [
+      {
+        id: "c-1",
+        issueId: "iss-1",
+        authorType: "user",
+        authorName: "User",
+        body: "First",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ];
+    const dup = appendUniqueComment(existing, { ...existing[0] });
+    expect(dup).toHaveLength(1);
+
+    const added = appendUniqueComment(existing, {
+      id: "c-2",
+      issueId: "iss-1",
+      authorType: "user",
+      authorName: "User",
+      body: "Second",
+      createdAt: "2026-01-02T00:00:00Z",
+    });
+    expect(added.map((c) => c.id)).toEqual(["c-1", "c-2"]);
+  });
 });
+
+describe("MarkdownRenderer: underscore emphasis", () => {
+  it("does not italicize snake_case_identifiers while keeping standalone _italic_ and __bold__", () => {
+    const { container } = render(
+      <MarkdownRenderer content="Use snake_case_identifiers and foo__bar__baz with _italic_ and __bold__." />,
+    );
+    expect(container.textContent).toContain("snake_case_identifiers");
+    expect(container.textContent).toContain("foo__bar__baz");
+    const ems = Array.from(container.querySelectorAll("em")).map((el) => el.textContent);
+    expect(ems).toEqual(["italic"]);
+    const strongs = Array.from(container.querySelectorAll("strong")).map((el) => el.textContent);
+    expect(strongs).toEqual(["bold"]);
+  });
+});
+
+class TestEventStream extends HorsieEventStream {
+  private testListeners = new Set<SseListener>();
+
+  override subscribe(listener: SseListener): () => void {
+    this.testListeners.add(listener);
+    const unsub = super.subscribe(listener);
+    return () => {
+      this.testListeners.delete(listener);
+      unsub();
+    };
+  }
+
+  push(msg: SseStreamEvent): void {
+    for (const listener of this.testListeners) {
+      listener(msg);
+    }
+  }
+}
 
 interface MockBoardOptions {
   hasBot?: boolean;
   failMove?: boolean;
+  failComment?: boolean;
+  failPatch?: boolean;
+  onCommentPost?: (comment: IssueComment) => Promise<void>;
 }
 
 function createBoardMockFetch(options: MockBoardOptions = {}) {
-  const { hasBot = true, failMove = false } = options;
+  const { hasBot = true, failMove = false, failComment = false, failPatch = false, onCommentPost } =
+    options;
   let nextNum = 3;
   const issues: Issue[] = [
     makeIssue({
@@ -232,7 +296,7 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
       labels: [LABEL_BUG],
     }),
   ];
-  const commentsByIssue: Record<string, Array<Record<string, unknown>>> = {
+  const commentsByIssue: Record<string, IssueComment[]> = {
     "iss-1": [
       {
         id: "c-1",
@@ -365,9 +429,12 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
       return json({ code: "not_found", message: "not found" }, 404);
     }
     if (url.includes("/comments") && method === "POST") {
+      if (failComment) {
+        return json({ code: "internal", message: "Comment save failed" }, 500);
+      }
       const id = url.split("/issues/")[1].split("/comments")[0];
       const body = JSON.parse(String(init?.body ?? "{}")) as { body: string };
-      const comment = {
+      const comment: IssueComment = {
         id: `c-${Date.now()}`,
         issueId: id,
         authorType: "user",
@@ -376,6 +443,9 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
         createdAt: "2026-01-03T00:00:00Z",
       };
       commentsByIssue[id] = [...(commentsByIssue[id] ?? []), comment];
+      if (onCommentPost) {
+        await onCommentPost(comment);
+      }
       return json(comment, 201);
     }
     if (url.includes("/links") && method === "POST") {
@@ -387,6 +457,12 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
       sentMessages.push({ sessionId, text: body.text });
       return json({ sessionId, messageId: "m-1", queued: false });
     }
+    if (url.includes("/issues/by-number/") && method === "GET") {
+      const num = Number(url.split("/by-number/")[1]);
+      const found = issues.find((i) => i.number === num);
+      if (!found) return json({ code: "not_found", message: "not found" }, 404);
+      return json({ issue: found, comments: commentsByIssue[found.id] ?? [], links: [] });
+    }
     if (url.includes("/api/v1/issues/") && method === "GET") {
       const id = url.split("/issues/")[1];
       const found = issues.find((i) => i.id === id);
@@ -394,34 +470,43 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
       return json({ issue: found, comments: commentsByIssue[id] ?? [], links: [] });
     }
     if (url.includes("/api/v1/issues/") && method === "PATCH") {
+      if (failPatch) {
+        return json({ code: "internal", message: "Patch rejected by server" }, 500);
+      }
       const id = url.split("/issues/")[1];
       const body = JSON.parse(String(init?.body ?? "{}")) as Partial<Issue>;
       const found = issues.find((i) => i.id === id);
       if (!found) return json({ code: "not_found", message: "not found" }, 404);
       Object.assign(found, body);
-      return json(found);
+      return json({ ...found });
     }
 
     return json({ ok: true });
   });
 
-  return { fetchMock, sentMessages };
+  return { fetchMock, sentMessages, issues };
+}
+
+function RoutedKanbanBoard() {
+  const { route } = useRouter();
+  if (route.kind !== "issues") return null;
+  return <KanbanBoardView spaceId={route.spaceId} issueId={route.issueId} />;
 }
 
 function renderBoard(options: MockBoardOptions = {}, initialIssueId?: string) {
-  const { fetchMock, sentMessages } = createBoardMockFetch(options);
+  const { fetchMock, sentMessages, issues } = createBoardMockFetch(options);
   const client = new HorsieApiClient({ fetchImpl: fetchMock });
-  const stream = new HorsieEventStream();
+  const stream = new TestEventStream();
   const utils = render(
     <RouterProvider
       initialRoute={{ kind: "issues", spaceId: "sp-dev", issueId: initialIssueId }}
     >
       <AppStoreProvider client={client} stream={stream}>
-        <KanbanBoardView spaceId="sp-dev" issueId={initialIssueId} />
+        <RoutedKanbanBoard />
       </AppStoreProvider>
     </RouterProvider>,
   );
-  return { ...utils, fetchMock, sentMessages };
+  return { ...utils, fetchMock, sentMessages, issues, stream };
 }
 
 describe("KanbanBoardView component", () => {
@@ -493,5 +578,145 @@ describe("KanbanBoardView component", () => {
     const drawer = await screen.findByTestId("issue-detail-drawer");
     expect(await within(drawer).findByText("Build Kanban board")).toBeInTheDocument();
     expect(within(drawer).queryByRole("button", { name: /Send to Space Bot/i })).not.toBeInTheDocument();
+  });
+
+  it("shows an inline error alert inside the drawer and preserves drafts on mutation failure", async () => {
+    renderBoard({ failComment: true, failPatch: true }, "iss-1");
+
+    const drawer = await screen.findByTestId("issue-detail-drawer");
+    expect(await within(drawer).findByText("Build Kanban board")).toBeInTheDocument();
+
+    // Failing comment submit renders inline alert inside the drawer and keeps draft text
+    const commentBox = within(drawer).getByLabelText("Add a comment") as HTMLTextAreaElement;
+    fireEvent.change(commentBox, { target: { value: "Do not lose my draft" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Comment" }));
+
+    const commentAlert = await within(drawer).findByRole("alert");
+    expect(commentAlert).toHaveTextContent("Comment save failed");
+    expect(commentBox.value).toBe("Do not lose my draft");
+
+    // Failing title edit renders inline alert inside drawer and keeps title editor open with draft
+    fireEvent.click(within(drawer).getByTitle("Click to edit title"));
+    const titleInput = within(drawer).getByLabelText("Issue title") as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "Unsaved new title" } });
+    fireEvent.keyDown(titleInput, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(within(drawer).getByRole("alert")).toHaveTextContent("Patch rejected by server");
+    });
+    expect((within(drawer).getByLabelText("Issue title") as HTMLInputElement).value).toBe(
+      "Unsaved new title",
+    );
+  });
+
+  it("flushes edited title and description and sends updated content to Space Bot", async () => {
+    const { sentMessages } = renderBoard({ hasBot: true }, "iss-1");
+
+    const drawer = await screen.findByTestId("issue-detail-drawer");
+    expect(await within(drawer).findByText("Build Kanban board")).toBeInTheDocument();
+
+    // Start editing title without committing
+    fireEvent.click(within(drawer).getByTitle("Click to edit title"));
+    const titleInput = within(drawer).getByLabelText("Issue title");
+    fireEvent.change(titleInput, { target: { value: "Updated Kanban title" } });
+
+    // Start editing description without clicking Save
+    fireEvent.click(within(drawer).getByRole("button", { name: "Edit" }));
+    const descArea = within(drawer).getByLabelText("Issue description");
+    fireEvent.change(descArea, { target: { value: "Freshly flushed description body" } });
+
+    // Click Send to Space Bot while both editors are open
+    fireEvent.click(within(drawer).getByRole("button", { name: /Send to Space Bot/i }));
+
+    await waitFor(() => {
+      expect(sentMessages).toHaveLength(1);
+    });
+    expect(sentMessages[0].text).toContain("Updated Kanban title");
+    expect(sentMessages[0].text).toContain("Freshly flushed description body");
+    expect(sentMessages[0].text).not.toContain("Build Kanban board");
+    expect(sentMessages[0].text).not.toContain("Initial **markdown** description");
+  });
+
+  it("deduplicates comments when an overlapping SSE IssueUpdated refresh returns the same comment", async () => {
+    let releasePost!: () => void;
+    let streamRef!: TestEventStream;
+    let issuesRef!: Issue[];
+
+    const rendered = renderBoard(
+      {
+        onCommentPost: async () => {
+          // Simulate SSE IssueUpdated arriving before the POST response resolves
+          act(() => {
+            streamRef.push({
+              kind: "event",
+              event: {
+                type: "IssueUpdated",
+                value: { issue: { ...issuesRef[0] } },
+              },
+            });
+          });
+          await new Promise<void>((resolve) => {
+            releasePost = resolve;
+          });
+        },
+      },
+      "iss-1",
+    );
+    streamRef = rendered.stream;
+    issuesRef = rendered.issues;
+
+    const drawer = await screen.findByTestId("issue-detail-drawer");
+    expect(await within(drawer).findByText("Looking into this now.")).toBeInTheDocument();
+
+    const commentBox = within(drawer).getByLabelText("Add a comment");
+    fireEvent.change(commentBox, { target: { value: "Race-condition safe comment" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Comment" }));
+
+    // Wait for SSE-triggered detail refresh to render the comment
+    expect(await within(drawer).findByText("Race-condition safe comment")).toBeInTheDocument();
+
+    // Now resolve the in-flight POST /comments response with the exact same comment id
+    await act(async () => {
+      releasePost();
+    });
+
+    // Comment must appear exactly once
+    await waitFor(() => {
+      expect(within(drawer).getAllByText("Race-condition safe comment")).toHaveLength(1);
+    });
+  });
+
+  it("preserves search query when clicking 'Clear label filters' and closes numeric-route drawer on IssueDeleted SSE", async () => {
+    const { stream } = renderBoard({}, "1");
+
+    const drawer = await screen.findByTestId("issue-detail-drawer");
+    expect(await within(drawer).findByText("Build Kanban board")).toBeInTheDocument();
+
+    // Set a search query and select a label filter
+    const searchInput = screen.getByLabelText("Search issues") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "Kanban" } });
+
+    fireEvent.click(screen.getByLabelText("Filter by labels"));
+    fireEvent.click(screen.getByRole("button", { name: "ui" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear label filters" }));
+
+    // Search query is preserved while label filter is cleared
+    expect(searchInput.value).toBe("Kanban");
+    expect(screen.queryByText(/Matching any:/)).not.toBeInTheDocument();
+
+    // IssueDeleted SSE with UUID closes the drawer even though it was opened via numeric route "1"
+    act(() => {
+      stream.push({
+        kind: "event",
+        event: {
+          type: "IssueDeleted",
+          value: { spaceId: "sp-dev", issueId: "iss-1" },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("issue-detail-drawer")).not.toBeInTheDocument();
+    });
   });
 });

@@ -150,6 +150,7 @@ export function getSpaceBoard(
   client: HorsieApiClient,
   spaceId: string,
   filter?: BoardFilterParams,
+  options?: { signal?: AbortSignal },
 ): Promise<SpaceBoardResponse> {
   const params = new URLSearchParams();
   if (filter?.status) params.set("status", filter.status);
@@ -161,6 +162,7 @@ export function getSpaceBoard(
   const qs = params.toString();
   return client.request<SpaceBoardResponse>(
     `/api/v1/spaces/${encodeURIComponent(spaceId)}/board${qs ? `?${qs}` : ""}`,
+    { signal: options?.signal },
   );
 }
 
