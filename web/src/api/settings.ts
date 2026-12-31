@@ -232,6 +232,14 @@ export function getSettings(api: HorsieApiClient): Promise<FullSettings> {
   return api.request<FullSettings>("/api/v1/settings");
 }
 
+export interface HealthResponse {
+  computerControl?: boolean;
+}
+
+export function getHealth(api: HorsieApiClient): Promise<HealthResponse> {
+  return api.request<HealthResponse>("/api/v1/health");
+}
+
 export function updateSettings(
   api: HorsieApiClient,
   req: UpdateSettingsRequest,
