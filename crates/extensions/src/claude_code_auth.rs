@@ -41,7 +41,8 @@ pub fn load_token(data_dir: &Path) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// Writes the token with 0600 perms, replacing any previous one atomically.
+/// Writes the token (0600 on Unix; on Windows it inherits the data dir's ACL), replacing any
+/// previous one atomically.
 pub fn save_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let tmp = data_dir.join(format!(".{CLAUDE_CODE_TOKEN_FILENAME}.tmp"));

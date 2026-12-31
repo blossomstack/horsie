@@ -22,7 +22,8 @@ on:
 
 concurrency:
   group: desktop-cross-${{ github.ref }}
-  cancel-in-progress: true
+  # Every main commit keeps its run (and its binaries); PR pushes supersede each other.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -79,8 +80,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-test
-      - name: Check
-        run: cargo check --locked --workspace --all-targets
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
 

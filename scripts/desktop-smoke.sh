@@ -49,6 +49,10 @@ deadline=$((SECONDS + start_timeout))
 body=""
 while :; do
   alive || fail "app exited before the server was healthy"
+  # The app keeps running when the listener can't bind (e.g. port taken); don't wait it out.
+  if grep -q "failed to start remote TCP listener" "$log" 2>/dev/null; then
+    fail "listener failed to bind 127.0.0.1:$port"
+  fi
   body="$(curl -fsS -H "Authorization: Bearer $token" "$url" 2>/dev/null || true)"
   if printf '%s' "$body" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
     break
@@ -66,15 +70,28 @@ printf '%s' "$body" | grep -q '"computerControl"[[:space:]]*:[[:space:]]*false' 
 code="$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)"
 [[ "$code" == "401" ]] || fail "expected 401 without a token, got $code"
 
+# The server answers before the GPUI window (and the SIGTERM handler) exist; quitting earlier
+# would race them. main.rs logs this line from the window builder.
+while ! grep -q "main window opened" "$log" 2>/dev/null; do
+  alive || fail "app exited before its window opened"
+  ((SECONDS < deadline)) || fail "window did not open within ${start_timeout}s"
+  sleep 1
+done
+
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*)
-    winpid="$(cat "/proc/$pid/winpid")"
+    winpid="$(cat "/proc/$pid/winpid" 2>/dev/null)" || fail "no Windows PID for $pid"
     echo "closing window of PID $winpid (WM_CLOSE)"
-    taskkill //PID "$winpid"
+    sent=""
+    for _ in 1 2 3 4 5; do
+      if taskkill //PID "$winpid"; then sent=1; break; fi
+      sleep 2
+    done
+    [[ -n "$sent" ]] || fail "taskkill could not ask PID $winpid to close"
     ;;
   *)
     echo "sending SIGTERM to $pid"
-    kill -TERM "$pid"
+    kill -TERM "$pid" || fail "could not signal $pid"
     ;;
 esac
 

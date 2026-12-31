@@ -29,6 +29,7 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use horsie_client::TiClient;
 use horsie_core::{Agent, ExtensionHost, MetricsStore, ProviderRegistry, ToolRegistry};
+#[cfg(target_os = "macos")]
 use computer_control::ComputerControlExtension;
 use horsie_extensions::{
     McpManager, SessionStore, SqliteMetricsStore,
@@ -142,7 +143,7 @@ fn maybe_run_migrate_subcommand() -> Option<i32> {
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!("horsie {}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -460,6 +461,8 @@ fn main() {
             window_options,
             cx,
             move |window, cx| {
+                // The desktop smoke test (scripts/desktop-smoke.sh) waits for this line.
+                tracing::info!("main window opened");
                 #[cfg(target_os = "macos")]
                 window.on_window_should_close(cx, |_window, _cx| {
                     if system_tray::allow_quit() {
