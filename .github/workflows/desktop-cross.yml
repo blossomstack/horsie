@@ -1,0 +1,138 @@
+name: Desktop (Linux, Windows)
+
+# Builds, tests and smoke-runs the GPUI desktop app (`horsie-app --bin horsie`) on Linux and
+# Windows (#HorsieDev/211). macOS stays in ci.yml. Path-filtered: web-only changes skip it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/desktop-smoke.sh"
+      - ".github/workflows/desktop-cross.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/desktop-smoke.sh"
+      - ".github/workflows/desktop-cross.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-cross-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Smaller caches and faster links; CI doesn't need debuginfo.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+  # GPUI's Linux backends. Pinned to ubuntu-24.04 so these package names stay valid.
+  # x11/xcb + xkbcommon (default gpui-kit backend), wayland, fontconfig/freetype (font-kit),
+  # vulkan loader + mesa lavapipe (wgpu renderer, software Vulkan under Xvfb), alsa, dbus
+  # (ashpd/notify portals), and xvfb for the headless smoke test.
+  LINUX_PACKAGES: >-
+    pkg-config
+    libxkbcommon-dev libxkbcommon-x11-dev
+    libwayland-dev
+    libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev
+    libxcursor-dev libxrandr-dev libxi-dev
+    libfontconfig-dev libfreetype-dev
+    libvulkan-dev libvulkan1 mesa-vulkan-drivers
+    libasound2-dev libdbus-1-dev libssl-dev libzstd-dev
+    xvfb
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
+      # Some server tests serve the real Web UI bundle (web/dist), as in ci.yml.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web/dist
+        working-directory: web
+        shell: bash
+        run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-test
+      - name: Check
+        run: cargo check --locked --workspace --all-targets
+      - name: Test
+        run: cargo test --locked --workspace --no-fail-fast
+
+  build:
+    name: build + smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            artifact: horsie-linux-x86_64
+            bin: target/release/horsie
+          - os: windows-latest
+            artifact: horsie-windows-x86_64
+            bin: target/release/horsie.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
+      # The app embeds the server and its Web UI (web/dist), as in release.yml.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web/dist
+        working-directory: web
+        shell: bash
+        run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-release
+      - name: Build horsie (release)
+        run: cargo build --locked --release -p horsie-app --bin horsie
+      - name: Smoke test (Linux, Xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash scripts/desktop-smoke.sh ${{ matrix.bin }}
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/desktop-smoke.sh ${{ matrix.bin }}
+      - name: Upload unsigned binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 14

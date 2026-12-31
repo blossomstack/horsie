@@ -142,6 +142,10 @@ fn maybe_run_migrate_subcommand() -> Option<i32> {
 }
 
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("horsie {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Some(code) = maybe_run_migrate_subcommand() {
         std::process::exit(code);
     }
