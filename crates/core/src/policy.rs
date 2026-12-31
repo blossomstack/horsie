@@ -10,6 +10,16 @@ pub fn is_mcp_tool_name(name: &str) -> bool {
     name.starts_with(MCP_TOOL_PREFIX)
 }
 
+/// Why path- and shell-based policy fails closed off Unix (#HorsieDev/211).
+pub const NON_UNIX_PATH_POLICY_REASON: &str = "Windows path policy not implemented yet";
+
+/// `true` where the path and shell policy below can't be trusted. It assumes Unix paths and
+/// shell syntax: `C:\`, `\\?\` and mixed `\`/`/` paths are misjudged, so callers must fail
+/// closed (deny, or ask) instead of fast-allowing. A Windows path policy is #HorsieDev/211 phase 2.
+pub const fn path_policy_unsupported() -> bool {
+    cfg!(not(unix))
+}
+
 /// Space-scoped permission flags evaluated dynamically by deterministic policy rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpacePolicyContext {
@@ -340,7 +350,8 @@ pub fn evaluate_deterministic_with_context(
             };
         }
         PermissionMode::Ask => {
-            if matches!(call.name.as_str(), "write" | "edit") {
+            // Off Unix the plugin-path shortcut can't be trusted; fall through to AskUser.
+            if matches!(call.name.as_str(), "write" | "edit") && !path_policy_unsupported() {
                 if let Some(outcome) =
                     evaluate_custom_plugin_file_mutation(call, working_dir, space_ctx.as_ref())
                 {
@@ -361,6 +372,11 @@ pub fn evaluate_deterministic_with_context(
     }
 
     // --- PermissionMode::Auto Tier-1 deterministic rules ---
+    if path_policy_unsupported() {
+        if let Some(outcome) = non_unix_auto_outcome(call) {
+            return outcome;
+        }
+    }
     if risk == ToolRisk::ReadOnly {
         // Still guard `read` against obvious credential files if needed?
         // For `read` on sensitive secret paths outside workspace, escalate to classifier/user.
@@ -489,6 +505,21 @@ fn evaluate_space_issues(
                 ))
             }
         }
+    }
+}
+
+/// Auto mode off Unix (#HorsieDev/211): shell commands and file writes can't be judged by the
+/// Unix path policy, so they are denied; reads (secret-path check) need the user.
+fn non_unix_auto_outcome(call: &ToolCall) -> Option<RuleOutcome> {
+    match call.name.as_str() {
+        "bash" | "write" | "edit" => Some(RuleOutcome::Deny(format!(
+            "'{}' is blocked in Auto mode on this OS: {NON_UNIX_PATH_POLICY_REASON}.",
+            call.name
+        ))),
+        "read" => Some(RuleOutcome::AskUser(format!(
+            "Reading files needs confirmation in Auto mode on this OS: {NON_UNIX_PATH_POLICY_REASON}."
+        ))),
+        _ => None,
     }
 }
 
@@ -1469,6 +1500,10 @@ fn is_read_only_bash_command_inner(
     working_dir: &Path,
     bot_dir: Option<&Path>,
 ) -> bool {
+    // Fail closed off Unix: nothing counts as read-only (#HorsieDev/211).
+    if path_policy_unsupported() {
+        return false;
+    }
     let trimmed = raw_cmd.trim();
     if trimmed.is_empty() {
         return true;
@@ -3486,6 +3521,44 @@ mod tests {
         );
         assert!(matches!(eval_auto(&other_bot, &ws, ctx.clone()), RuleOutcome::AskUser(_)));
         assert!(matches!(eval_auto(&index_write, &ws, None), RuleOutcome::AskUser(_)));
+    }
+
+    /// #HorsieDev/211: runs on every OS. These commands were fast-allowed on Windows before the
+    /// policy failed closed there; off Unix, Auto-mode shell and file writes must be denied
+    /// outright and nothing may count as read-only.
+    #[test]
+    fn auto_mode_and_read_only_checks_fail_closed_off_unix() {
+        let ws = std::env::temp_dir().join("ti-policy-fail-closed-ws");
+        let _ = std::fs::create_dir_all(&ws);
+        let auto = |name: &str, args: serde_json::Value, risk: ToolRisk| {
+            evaluate_deterministic(PermissionMode::Auto, &make_call(name, args), risk, &ws)
+        };
+        for cmd in ["cat /et[c]/passwd", "cat /etc/passwd | head -1"] {
+            let outcome = auto("bash", json!({ "command": cmd }), ToolRisk::HighRisk);
+            assert!(!matches!(outcome, RuleOutcome::Allow(_)), "'{cmd}' must not be fast-allowed");
+        }
+        assert!(!is_read_only_bash_command("cat /etc/passwd | head -1", &ws));
+
+        if path_policy_unsupported() {
+            for (name, args) in [
+                ("bash", json!({ "command": "ls" })),
+                ("write", json!({ "path": ws.join("a.txt").to_string_lossy() })),
+                ("edit", json!({ "path": ws.join("a.txt").to_string_lossy() })),
+            ] {
+                match auto(name, args, ToolRisk::Mutating) {
+                    RuleOutcome::Deny(reason) => {
+                        assert!(reason.contains(NON_UNIX_PATH_POLICY_REASON), "{reason}")
+                    }
+                    other => panic!("'{name}' must be denied off Unix, got {other:?}"),
+                }
+            }
+            let read = auto("read", json!({ "path": "a.txt" }), ToolRisk::ReadOnly);
+            assert!(matches!(read, RuleOutcome::AskUser(_)), "{read:?}");
+            assert!(!is_read_only_bash_command("ls", &ws));
+            assert!(!is_read_only_bash_command_for_bot("ls", &ws, &ws));
+        } else {
+            assert!(is_read_only_bash_command("ls -la", &ws));
+        }
     }
 
     #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
