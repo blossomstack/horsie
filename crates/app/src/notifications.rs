@@ -778,7 +778,7 @@ mod linux {
     /// queued ahead of this one may take their turn first).
     pub fn deliver_with_reply(
         formatted: &FormattedNotification,
-    ) -> impl Future<Output = Result<bool, String>> + Unpin {
+    ) -> impl Future<Output = Result<bool, String>> + Unpin + use<> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if let Some(tx) = SHOW_TX.get() {
             let _ = tx.send(Request {
@@ -1182,7 +1182,7 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub fn deliver_native_notification_with_reply(
     formatted: &FormattedNotification,
-) -> impl std::future::Future<Output = Result<bool, String>> + Unpin {
+) -> impl std::future::Future<Output = Result<bool, String>> + Unpin + use<> {
     linux::deliver_with_reply(formatted)
 }
 
