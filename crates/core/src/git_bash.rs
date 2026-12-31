@@ -116,10 +116,40 @@ pub fn git_bash() -> Option<&'static GitBash> {
 /// workspace: an agent can write there, so a "Git Bash" found there could be its own shell
 /// running the gate hook (#HorsieDev/214 F3).
 pub fn root_is_trusted(root: &Path, data_dir: &Path) -> bool {
+    !is_inside(root, data_dir)
+}
+
+/// `true` if `path` (after resolving symlinks) is `dir` or inside it. Case-insensitive on
+/// Windows.
+pub fn is_inside(path: &Path, dir: &Path) -> bool {
     let canon = |p: &Path| {
         crate::native_path::comparable(&dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
     };
-    !canon(root).starts_with(canon(data_dir))
+    canon(path).starts_with(canon(dir))
+}
+
+/// The `curl` the gate hook script runs, as an absolute path fixed when Horsie writes the
+/// script: a PATH lookup inside the hook would let a `~/bin/curl` that prints "200" turn the
+/// gate off (#HorsieDev/214 F4). Windows: Git for Windows' `mingw64\bin\curl.exe`, then
+/// `%SystemRoot%\System32\curl.exe`. Unix: the system locations. Anything inside the data dir
+/// (where workspaces live) is refused.
+pub fn trusted_curl(data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        if let Some(g) = git_bash() {
+            candidates.push(g.root.join("mingw64").join("bin").join("curl.exe"));
+        }
+        if let Some(sys) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(sys).join("System32").join("curl.exe"));
+        }
+    } else {
+        for p in ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl", "/opt/homebrew/bin/curl"] {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|c| c.is_file() && !is_inside(c, data_dir))
 }
 
 thread_local! {

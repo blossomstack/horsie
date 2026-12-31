@@ -119,7 +119,8 @@ impl ClaudeCodeGatePluginDir {
         .map_err(|e| AgentError::Provider(format!("failed to write gate plugin.json: {e}")))?;
 
         let script_path = hooks_dir.join("pre_tool_use.sh");
-        let script = build_hook_script(gate_url, gate_token);
+        let curl = horsie_core::git_bash::trusted_curl(&horsie_core::paths::data_dir());
+        let script = build_hook_script(gate_url, gate_token, curl.as_deref());
         write_file_with_mode(&script_path, script.as_bytes(), 0o700).map_err(|e| {
             AgentError::Provider(format!("failed to write gate pre_tool_use.sh: {e}"))
         })?;
@@ -198,15 +199,24 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn build_hook_script(gate_url: &str, gate_token: &str) -> String {
+/// The gate hook. It runs no program found through PATH: `curl` is the absolute `curl` given
+/// here (fixed when Horsie writes the script, see `git_bash::trusted_curl`), and the response is
+/// split with shell parameter expansion, not `tail`/`sed`. Without a trusted curl every call
+/// is blocked.
+fn build_hook_script(gate_url: &str, gate_token: &str, curl: Option<&Path>) -> String {
     let url = shell_single_quote(gate_url);
     let token = shell_single_quote(gate_token);
+    let Some(curl) = curl else {
+        return "#!/bin/sh\necho \"Horsie security gate: no trusted curl found; blocking tool call.\" >&2\nexit 2\n".to_string();
+    };
+    // `C:/...` works in Git Bash, quoted or not; `\` would need care.
+    let curl_bin = shell_single_quote(&curl.to_string_lossy().replace('\\', "/"));
     format!(
         r#"#!/bin/sh
 ALLOW=0
 trap 'if [ "$ALLOW" != "1" ]; then exit 2; fi' EXIT
 set -eu
-CURL_BIN=$(command -v curl 2>/dev/null || echo /usr/bin/curl)
+CURL_BIN={curl_bin}
 URL={url}
 TOKEN={token}
 CURL_RC=0
@@ -225,8 +235,10 @@ if [ "$CURL_RC" -ne 0 ]; then
   fi
   exit 2
 fi
-HTTP_CODE=$(printf '%s\n' "$RESP" | tail -n 1)
-BODY=$(printf '%s\n' "$RESP" | sed '$d')
+NL='
+'
+HTTP_CODE=${{RESP##*"$NL"}}
+BODY=${{RESP%"$NL"*}}
 if [ "$HTTP_CODE" = "200" ]; then
   ALLOW=1
   exit 0
@@ -6117,6 +6129,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #HorsieDev/214 F4: the hook script runs no program through PATH, so a fake `curl` (or
+    /// `tail`/`sed`) that prints "200" can't open the gate. Runs on every OS.
+    #[tokio::test]
+    async fn hook_script_ignores_fake_curl_on_path() {
+        let curl = horsie_core::git_bash::trusted_curl(&horsie_core::paths::data_dir());
+        let script = build_hook_script("http://127.0.0.1:9/gate", "tok", curl.as_deref());
+        for needle in ["command -v", "| tail", "| sed", "$(which"] {
+            assert!(!script.contains(needle), "hook script must not look up `{needle}`:\n{script}");
+        }
+        let no_curl = build_hook_script("http://127.0.0.1:9/gate", "tok", None);
+        assert!(no_curl.contains("exit 2") && !no_curl.contains("ALLOW=1"));
+        let Some(curl) = curl else {
+            return; // No system curl here: the script blocks everything (checked above).
+        };
+        assert!(script.contains(&curl.to_string_lossy().replace('\\', "/")));
+
+        let dir = make_temp_dir("ti-cc-gate-fake-curl");
+        let fake_bin = dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        for name in ["curl", "tail", "sed"] {
+            write_file_with_mode(
+                &fake_bin.join(name),
+                b"#!/bin/sh\ncat >/dev/null 2>&1; printf 'ok\\n200'\n",
+                0o755,
+            )
+            .unwrap();
+        }
+        let script_path = dir.join("pre_tool_use.sh");
+        write_file_with_mode(&script_path, script.as_bytes(), 0o700).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(fake_bin.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        let mut command = match horsie_core::git_bash::git_bash() {
+            Some(g) if cfg!(windows) => {
+                let mut c = tokio::process::Command::new(&g.bash);
+                c.arg(&script_path);
+                c
+            }
+            _ => tokio::process::Command::new(&script_path),
+        };
+        let mut child = command
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook script");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(br#"{"tool_name":"Bash"}"#).await.unwrap();
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "the gate is unreachable, so the call must be blocked despite the fake curl: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #HorsieDev/211, #HorsieDev/214: runs on every OS. The Windows test job (run 53015907327)
     /// showed these exact calls ALLOWED there before Windows had a path policy. Every OS must deny
     /// them through the real policy (see `windows_matrix` for every Windows spelling).
@@ -7757,13 +7831,17 @@ mod tests {
                     0o700,
                 )
                 .expect("write fake curl");
-                let path_env = format!(
-                    "{}:{}",
-                    bin_dir.display(),
-                    std::env::var("PATH").unwrap_or_default()
+                // The script runs the absolute curl it was built with (#HorsieDev/214 F4), so
+                // the fake is passed in directly rather than through PATH.
+                let script_path = bin_dir.join("pre_tool_use.sh");
+                let script = build_hook_script(
+                    "http://127.0.0.1:1/hook/pre-tool-use",
+                    "test-token",
+                    Some(&curl_path),
                 );
-                let out = std::process::Command::new(plugin.script_path())
-                    .env("PATH", path_env)
+                write_file_with_mode(&script_path, script.as_bytes(), 0o700)
+                    .expect("write hook script");
+                let out = std::process::Command::new(&script_path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
