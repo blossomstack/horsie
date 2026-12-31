@@ -551,7 +551,7 @@ pub fn scan_native_paths(text: &str) -> Vec<String> {
     };
     let word_char = |c: char| c.is_alphanumeric() || c == '_';
     let mut out: Vec<String> = Vec::new();
-    let mut push = |s: String, out: &mut Vec<String>| {
+    let push = |s: String, out: &mut Vec<String>| {
         let s = s.trim_end_matches(['.', ' ']).to_string();
         if s.len() > 1 && out.len() < MAX && !out.contains(&s) {
             out.push(s);
@@ -667,6 +667,8 @@ pub fn windows_backslash_readings(raw_cmd: &str) -> Vec<String> {
             out.push(value);
         }
     }
+    // Native paths inside quoted code or data, found without shell parsing (N1).
+    out.extend(scan_native_paths(raw_cmd));
     out
 }
 

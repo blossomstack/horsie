@@ -45,8 +45,9 @@ use horsie_core::policy::{
     split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
 };
 use horsie_core::native_path::{
-    fs_guided_backslash_reading, is_unresolvable, is_windows_unparsed_shell, program_basename,
-    shell_words, windows_backslash_readings, word_has_separator, word_is_absolute,
+    fs_guided_backslash_reading, is_unresolvable, is_windows_unparsed_shell, normalized_for_search,
+    program_basename, scan_native_paths, shell_words, windows_backslash_readings,
+    word_has_separator, word_is_absolute,
 };
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
@@ -5702,6 +5703,41 @@ fn extract_path_candidates_inner(
                 out.push(candidate.to_string());
             }
             search_from = start + end.max(1);
+        }
+    }
+
+    if cfg!(windows) {
+        // N1: native paths inside code the shell parser can't see into (`perl -e`, `python
+        // -c`, awk, node, ruby), found in the raw text with no shell parsing, in both modes.
+        for expanded in expand_shell_vars(raw_cmd, vars, &home, &data_dir_str) {
+            for p in scan_native_paths(&expanded) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        // The data-dir needle, case-insensitive and treating `\`, `\\` and `/` alike.
+        let hay = normalized_for_search(raw_cmd);
+        for needle in [data_dir_str.as_ref(), canon_data_dir_str.as_ref()] {
+            let needle = normalized_for_search(needle);
+            if needle.is_empty() {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(idx) = hay[from..].find(&needle) {
+                let start = from + idx;
+                let rest = &hay[start..];
+                let end = rest
+                    .find(|c: char| {
+                        matches!(c, ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\'' | '"' | '`' | ',' | '\n')
+                    })
+                    .unwrap_or(rest.len());
+                let candidate = rest[..end].trim_end().to_string();
+                if !candidate.is_empty() && !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+                from = start + end.max(1);
+            }
         }
     }
 
