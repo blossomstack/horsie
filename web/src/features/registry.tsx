@@ -1,5 +1,5 @@
 import type { AppRoute } from "../state";
-import { ChatPlaceholder } from "./chat/ChatPlaceholder";
+import { ChatView } from "./chat/ChatView";
 import { CommsView } from "./comms/CommsView";
 import { InboxView } from "./inbox/InboxView";
 import { KanbanBoardView } from "./kanban";
@@ -14,12 +14,12 @@ import { SettingsPlaceholder } from "./settings/SettingsPlaceholder";
 export function FeatureView({ route }: { route: AppRoute }) {
   switch (route.kind) {
     case "horsie":
-      return <ChatPlaceholder mode="horsie" />;
+      return <ChatView mode="horsie" />;
     case "maintainer":
-      return <ChatPlaceholder mode="maintainer" spaceId={route.spaceId} />;
+      return <ChatView mode="maintainer" spaceId={route.spaceId} />;
     case "session":
       return (
-        <ChatPlaceholder
+        <ChatView
           mode="session"
           spaceId={route.spaceId}
           sessionId={route.sessionId}
