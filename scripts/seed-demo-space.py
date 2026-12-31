@@ -44,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DEMO_TARGET = {"type": "Native", "value": {"providerId": "demo", "modelId": "ti-demo-v1"}}
+DEMO_MARKER = ".horsie-demo-seed-marker"
 NOW = datetime.now(timezone.utc)
 
 
@@ -58,13 +59,37 @@ def new_id() -> str:
 # --------------------------------------------------------------------------- safety
 
 
+def demo_home_path(data_dir: Path) -> Path:
+    return data_dir.parent / f"{data_dir.name}-home"
+
+
 def check_data_dir(raw: str) -> Path:
     path = Path(os.path.expanduser(raw)).resolve()
     home = Path.home().resolve()
-    forbidden = {Path("/"), home, home / ".horsie", home / ".ti"}
-    if path in forbidden or any(p in path.parents for p in (home / ".horsie", home / ".ti")):
-        sys.exit(f"refusing to seed {path}: live Horsie data or a system directory")
+    for candidate in (path, demo_home_path(path)):
+        if (
+            candidate == Path("/")
+            or home.is_relative_to(candidate)
+            or candidate.is_relative_to(home / ".horsie")
+            or candidate.is_relative_to(home / ".ti")
+        ):
+            sys.exit(f"refusing to seed {path}: live Horsie data or a system/home directory")
     return path
+
+
+def verify_safe_to_replace(target: Path) -> None:
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink() or not target.is_dir():
+        sys.exit(
+            f"refusing to overwrite {target}: path exists and is not a directory. "
+            "Choose a new/empty --data-dir or remove it manually."
+        )
+    if any(target.iterdir()) and not (target / DEMO_MARKER).is_file():
+        sys.exit(
+            f"refusing to delete non-empty directory {target}: missing {DEMO_MARKER} marker. "
+            "Choose an empty or new --data-dir, or remove the existing directory manually."
+        )
 
 
 # --------------------------------------------------------------------------- server
@@ -107,8 +132,11 @@ class Api:
 
 def demo_home(data_dir: Path) -> Path:
     """Throwaway HOME so no CLI logins, cloud credentials (e.g. gcloud ADC), or configs are found."""
-    home = data_dir.parent / f"{data_dir.name}-home"
+    home = demo_home_path(data_dir)
     home.mkdir(parents=True, exist_ok=True)
+    marker = home / DEMO_MARKER
+    if not marker.exists():
+        marker.write_text("Created by scripts/seed-demo-space.py\n")
     return home
 
 
@@ -466,10 +494,15 @@ def main() -> None:
     args = parser.parse_args()
 
     data_dir = check_data_dir(args.data_dir)
-    for stale in (data_dir, data_dir.parent / f"{data_dir.name}-home"):
+    home_dir = demo_home_path(data_dir)
+    for target in (data_dir, home_dir):
+        verify_safe_to_replace(target)
+    for stale in (data_dir, home_dir):
         if stale.exists():
             shutil.rmtree(stale)
     data_dir.mkdir(parents=True)
+    (data_dir / DEMO_MARKER).write_text("Created by scripts/seed-demo-space.py\n")
+    demo_home(data_dir)
     write_app_settings(data_dir, args.theme)
 
     port = args.port or free_port()
