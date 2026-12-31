@@ -113,6 +113,9 @@ impl PathRef {
 
     /// Wraps an already fully-canonicalized literal path (no pattern semantics).
     pub fn literal(canonical: PathBuf) -> Self {
+        // Windows: callers may hand in raw paths (`\\?\C:\...`, mixed case); compare them in
+        // the same normalised form as every resolved root. Identity on Unix.
+        let canonical = crate::native_path::comparable(&canonical);
         if crate::native_path::is_unresolvable(&canonical) {
             return Self::unresolvable(canonical);
         }
@@ -139,6 +142,7 @@ impl PathRef {
     /// that look like glob/brace patterns and do not exist literally are treated as patterns and
     /// expanded against the real filesystem.
     pub fn from_canonical(canonical: PathBuf, may_have_glob_or_brace: bool) -> Self {
+        let canonical = crate::native_path::comparable(&canonical);
         if crate::native_path::is_unresolvable(&canonical) {
             return Self::unresolvable(canonical);
         }
@@ -3468,7 +3472,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_allows_workspace_writes_and_escalates_escape() {
         let ws = std::env::temp_dir().join(format!("ti-policy-test-{}", std::process::id()));
@@ -3501,7 +3504,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_bash_chaining_and_hard_denies() {
         let ws = std::env::temp_dir();
@@ -3575,7 +3577,6 @@ mod tests {
         evaluate_deterministic_with_context(PermissionMode::Auto, call, ToolRisk::Mutating, ws, ctx)
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_allows_space_memory_markdown_writes_and_blocks_escapes() {
         let ws = std::env::temp_dir().join("ti-policy-space-mem-test");
@@ -3655,7 +3656,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_allows_bot_memory_markdown_writes_and_blocks_escapes() {
         let ws = std::env::temp_dir().join("ti-policy-bot-mem-test");
@@ -3752,7 +3752,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     /// `#HorsieDev/180` S-4 / S-5 / S-8: glob/brace, unquoted `$VAR` flags, and quoted paths
     /// must never be fast-allowed by the Auto-mode safe-command allowlist.
     #[test]
@@ -3886,7 +3885,6 @@ mod tests {
         assert!(!has_glob_or_brace_metachar("[]"));
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn hard_deny_rm_is_quote_and_flag_order_aware() {
         let ws = std::env::temp_dir();
@@ -4077,7 +4075,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn custom_plugins_policy_auto_allows_own_skills_and_agents_and_gates_hooks_and_cross_scope() {
         let data_dir = std::env::temp_dir().join("ti-custom-plugins-policy-test");
@@ -4270,7 +4267,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn rejects_single_ampersand_background_chaining() {
         let ws = std::env::temp_dir();
@@ -4296,7 +4292,6 @@ mod tests {
         assert!(is_read_only_bash_command("ls && git status", &ws));
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn tightens_read_only_git_subcommands() {
         let ws = std::env::temp_dir();
@@ -4360,7 +4355,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn allows_widened_read_only_git_global_options_and_subcommands() {
         let ws = std::env::temp_dir();
@@ -4421,7 +4415,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn allows_read_only_system_inspection_and_blocks_mutations() {
         let ws = std::env::temp_dir();
@@ -4499,7 +4492,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn allows_plain_read_only_curl_get_and_blocks_mutating_or_file_flags() {
         let ws = std::env::temp_dir();
@@ -4662,7 +4654,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn read_only_pipelines_allow_safe_chains_and_reject_unsafe_stages() {
         let ws = std::env::temp_dir();
@@ -4725,7 +4716,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn per_bot_readonly_bin_manifest_enforces_strict_isolation_and_canonicalization() {
         let base = std::env::temp_dir().join(format!(
@@ -4913,7 +4903,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn readonly_bin_manifest_supports_clean_subdirs_and_rejects_symlinks_and_traversals() {
         // Validation of manifest entry names.
@@ -5034,7 +5023,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn readonly_bin_arg_pinned_entries_validate_and_match_strictly() {
         // Validation of arg-pinned JSON entries (fail-closed on invalid shapes/tokens).

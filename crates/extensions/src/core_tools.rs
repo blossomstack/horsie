@@ -1567,7 +1567,6 @@ mod tests {
         assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": true })).is_err());
     }
 
-    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn bash_fast_command_succeeds_with_default_timeout() {
         let dir = make_temp_dir("bash_fast");

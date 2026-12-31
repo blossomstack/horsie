@@ -249,11 +249,47 @@ pub fn native_from_os(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let s = path.to_string_lossy();
-    match windows_text_to_native(&s, PathSyntax::Literal, &MsysMounts::default()) {
-        WinPath::Path(p) => PathBuf::from(p),
-        WinPath::DriveRelative { .. } => path.to_path_buf(),
-        WinPath::Unresolvable(raw) => unresolvable_marker(&raw),
+    match native_os_text(&s) {
+        Some(p) => PathBuf::from(p),
+        None => unresolvable_marker(&s),
     }
+}
+
+/// Win32 semantics for a path Rust produced: verbatim/device prefixes of a drive path are
+/// stripped; UNC and other namespaces are `None` (unresolvable); anything else, including a
+/// drive-less rooted `\x`, is kept as is.
+pub fn native_os_text(s: &str) -> Option<String> {
+    let t = s.replace('/', "\\");
+    for prefix in [r"\\?\", r"\\.\", r"\??\"] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            return (is_drive_prefix(rest) && (rest.len() == 2 || rest.as_bytes()[2] == b'\\'))
+                .then(|| rest.to_string());
+        }
+    }
+    (!t.starts_with(r"\\")).then_some(t)
+}
+
+/// The comparison form of an already-resolved path (no filesystem access): [`native_from_os`],
+/// NTFS aliases folded out of each component, lower-cased. Idempotent; identity on Unix.
+pub fn comparable(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    let native = native_from_os(path);
+    if is_unresolvable(&native) {
+        return native;
+    }
+    let mut folded = PathBuf::new();
+    for comp in native.components() {
+        match comp {
+            std::path::Component::Normal(seg) => match fold_windows_component(&seg.to_string_lossy()) {
+                Some(f) => folded.push(f),
+                None => return unresolvable_marker(&path.to_string_lossy()),
+            },
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    PathBuf::from(windows_case_key(&folded.to_string_lossy()))
 }
 
 /// `true` if `word` is an absolute path. Unix: starts with `/`. Windows also accepts `\` and
@@ -398,6 +434,18 @@ mod tests {
             WinPath::DriveRelative { drive: 'C', rest: "settings.json".into() }
         );
         assert_eq!(sh("d:"), WinPath::DriveRelative { drive: 'D', rest: String::new() });
+    }
+
+    #[test]
+    fn os_paths_keep_win32_meaning() {
+        assert_eq!(native_os_text(r"\\?\C:\x").as_deref(), Some(r"C:\x"));
+        assert_eq!(native_os_text(r"\\.\D:").as_deref(), Some("D:"));
+        assert_eq!(native_os_text("C:/x/y").as_deref(), Some(r"C:\x\y"));
+        assert_eq!(native_os_text(r"\data\bots").as_deref(), Some(r"\data\bots"));
+        assert_eq!(native_os_text("rel/x").as_deref(), Some(r"rel\x"));
+        for unc in [r"\\s\share\x", r"\\?\UNC\s\share", r"\\?\Volume{1}\x", "//s/share"] {
+            assert_eq!(native_os_text(unc), None, "{unc}");
+        }
     }
 
     #[test]

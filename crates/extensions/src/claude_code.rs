@@ -381,6 +381,13 @@ impl ClaudeCodeRuntime {
         // alone doesn't mean idle while background tasks or queued input remain. Undocumented;
         // first seen in Claude Code 2.1.325 (older CLIs ignore it, see `IdleTracker`).
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+        // Windows: Claude Code runs Bash and hooks through Git Bash; point it at the same
+        // install the Horsie gate assumes (/c/ and /tmp mounts) (#HorsieDev/214).
+        if let Some(git_bash) = horsie_core::git_bash::git_bash() {
+            if std::env::var_os(horsie_core::git_bash::GIT_BASH_PATH_ENV).is_none() {
+                cmd.env(horsie_core::git_bash::GIT_BASH_PATH_ENV, &git_bash.bash);
+            }
+        }
         apply_mcp_tool_timeout_env(
             &mut cmd,
             std::env::var_os("MCP_TOOL_TIMEOUT").as_deref(),

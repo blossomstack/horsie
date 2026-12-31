@@ -114,7 +114,7 @@ async fn upload_attachment_send_file_block_and_runtime_receives_it() {
     let on_disk = std::fs::read(source_path).expect("uploaded file should exist on disk");
     assert_eq!(on_disk, payload);
 
-    let expected_dir = std::fs::canonicalize(
+    let expected_dir = dunce::canonicalize(
         dir.path().join("attachments").join(&session.id),
     )
     .expect("canonical session attachments dir");
@@ -278,7 +278,7 @@ async fn malicious_filename_is_sanitized_inside_session_dir() {
 
     assert_eq!(uploaded.filename, "passwd");
     let source_path = PathBuf::from(uploaded.source_path.expect("source_path present"));
-    let expected_dir = std::fs::canonicalize(
+    let expected_dir = dunce::canonicalize(
         dir.path().join("attachments").join(&session.id),
     )
     .expect("canonical session attachments dir");

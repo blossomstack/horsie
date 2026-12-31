@@ -1601,6 +1601,28 @@ fn evaluate_regular_session_bash_inner(
                 );
             }
         }
+        // Windows: also check the backslash-kept reading of every word (see `win_alt`).
+        if cfg!(windows) {
+            let mut push_alts = |parsed: &ParsedStage| {
+                let alts = parsed
+                    .words
+                    .iter()
+                    .filter_map(|w| w.win_alt.as_deref())
+                    .chain(parsed.redirs.iter().filter_map(|r| r.target_win_alt.as_deref()));
+                for alt in alts {
+                    foreign_check_tokens.extend(expand_shell_vars(alt, vars, home, data_dir_str));
+                }
+            };
+            if let Some(stages) = &analyzed_stages {
+                for st in stages {
+                    push_alts(&st.parsed);
+                }
+            } else if let Some(stages) = &stmt.pipe_stages {
+                for stage in stages {
+                    push_alts(&parse_shell_stage(stage));
+                }
+            }
+        }
         let foreign_access_mode = if stmt_has_recursive_traversal {
             AccessMode::TraverseDir
         } else {
@@ -2336,6 +2358,10 @@ struct ParsedWord {
     lhs_quoted: bool,
     /// True if this word contains an unescaped `$` outside single quotes (runtime shell expansion).
     has_unquoted_dollar: bool,
+    /// Windows only: the word with its unquoted backslashes kept (`C:\Users\me` rather than bash's
+    /// `C:Usersme`), when that differs from `text`. Checked as an extra path candidate so a
+    /// native path pasted unquoted is judged as the path it looks like (#HorsieDev/214).
+    win_alt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2345,6 +2371,8 @@ struct ParsedRedir {
     /// True when this redirection targets stdout (fd 1, default `>`/`>>`/`>|`, or `&>`/`&>>`).
     redirects_stdout: bool,
     target: String,
+    /// Windows only: `target` with its unquoted backslashes kept (see [`ParsedWord::win_alt`]).
+    target_win_alt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2386,6 +2414,8 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         let mut has_unquoted_dollar = false;
         let mut seen_eq = false;
         let mut started = false;
+        // Byte offsets in `text` of characters that an unquoted `\` escaped.
+        let mut escaped_at: Vec<usize> = Vec::new();
 
         while *i < chars.len() {
             let ch = chars[*i];
@@ -2460,6 +2490,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 }
                 '\\' => {
                     if *i + 1 < chars.len() {
+                        escaped_at.push(text.len());
                         text.push(chars[*i + 1]);
                         *i += 2;
                     } else {
@@ -2492,11 +2523,22 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         }
 
         if started {
+            let win_alt = (cfg!(windows) && !escaped_at.is_empty()).then(|| {
+                let mut alt = String::with_capacity(text.len() + escaped_at.len());
+                for (idx, c) in text.char_indices() {
+                    if escaped_at.contains(&idx) {
+                        alt.push('\\');
+                    }
+                    alt.push(c);
+                }
+                alt
+            });
             Some(ParsedWord {
                 text,
                 was_quoted,
                 lhs_quoted,
                 has_unquoted_dollar,
+                win_alt,
             })
         } else {
             None
@@ -2578,8 +2620,8 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 }
             }
 
-            let target = read_word(&chars, &mut i, &mut has_dynamic_exec)
-                .map(|w| w.text)
+            let (target, target_win_alt) = read_word(&chars, &mut i, &mut has_dynamic_exec)
+                .map(|w| (w.text, w.win_alt))
                 .unwrap_or_default();
 
             // `>&file` (non-numeric, non-`-`) is actually output redirection to a file in bash.
@@ -2595,6 +2637,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 is_fd_dup,
                 redirects_stdout,
                 target,
+                target_win_alt,
             });
             continue;
         }
@@ -2649,6 +2692,24 @@ fn parse_var_assignment(word: &ParsedWord) -> Option<(&str, &str)> {
         Some((name, rhs))
     } else {
         None
+    }
+}
+
+/// Windows: also records the backslash-kept value of `NAME=C:\x` (see [`ParsedWord::win_alt`]),
+/// so `$NAME/...` is checked under both readings.
+fn record_win_alt_var_value(
+    vars: &mut HashMap<String, Vec<String>>,
+    word: &ParsedWord,
+    ctx: &StageClassifyCtx<'_>,
+) {
+    let Some(alt) = word.win_alt.as_deref() else {
+        return;
+    };
+    if let Some((name, rhs)) = alt.split_once('=') {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        if is_valid_shell_var_name(name) {
+            record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
+        }
     }
 }
 
@@ -3190,6 +3251,7 @@ fn classify_and_track_stage(
                     *ifs_modified = true;
                 }
                 record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
+                record_win_alt_var_value(vars, w, ctx);
                 if is_export {
                     exported_var_names.insert(name.to_string());
                 }
@@ -3222,6 +3284,7 @@ fn classify_and_track_stage(
                 safe_loop_vars.clear();
             }
             record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
+            record_win_alt_var_value(vars, &slice[cmd_idx], ctx);
             cmd_idx += 1;
         } else {
             break;
@@ -3269,10 +3332,15 @@ fn classify_and_track_stage(
                 }
                 break;
             }
+            // Windows: `cd C:\x` unquoted means `cd C:x` to bash, but looks like `C:\x`; which
+            // one was meant is unclear, so the cwd becomes unknown (later writes need approval).
+            let target_has_win_alt = slice
+                .get(cmd_idx + 1 + ai)
+                .is_some_and(|w| w.win_alt.is_some());
             return match args.get(ai).copied() {
                 None | Some("~") => StageOutcome::Cd(CdAction::Home),
                 Some("-") => StageOutcome::Cd(CdAction::Prev),
-                Some(target) if target.contains(CMD_SUBST_PLACEHOLDER) => {
+                Some(target) if target.contains(CMD_SUBST_PLACEHOLDER) || target_has_win_alt => {
                     StageOutcome::Cd(CdAction::Unknown)
                 }
                 Some(target) => StageOutcome::Cd(CdAction::To(target.to_string())),
@@ -5188,14 +5256,23 @@ fn collect_stage_mutation_path_candidates(
             for arg in arg_words {
                 out.extend(extract_path_candidates_with_vars(&arg.text, data_dir, vars));
                 push_windows_word_candidates(&arg.text, vars, home, data_dir_str, out);
+                if let Some(alt) = &arg.win_alt {
+                    push_windows_word_candidates(alt, vars, home, data_dir_str, out);
+                }
             }
             if !invokes_bot_bin {
                 push_windows_word_candidates(&prog_word.text, vars, home, data_dir_str, out);
+                if let Some(alt) = &prog_word.win_alt {
+                    push_windows_word_candidates(alt, vars, home, data_dir_str, out);
+                }
             }
         }
     }
     for word in &slice[..cmd_idx] {
         if let Some((_, rhs)) = parse_var_assignment(word) {
+            push_windows_word_candidates(rhs, vars, home, data_dir_str, out);
+        }
+        if let Some((_, rhs)) = word.win_alt.as_deref().and_then(|a| a.split_once('=')) {
             push_windows_word_candidates(rhs, vars, home, data_dir_str, out);
         }
     }
@@ -5210,6 +5287,9 @@ fn collect_stage_mutation_path_candidates(
                 vars,
             ));
             push_windows_word_candidates(&redir.target, vars, home, data_dir_str, out);
+            if let Some(alt) = &redir.target_win_alt {
+                push_windows_word_candidates(alt, vars, home, data_dir_str, out);
+            }
         }
     }
 }
@@ -5632,7 +5712,6 @@ mod tests {
         )
     }
 
-    #[cfg(unix)] // Unix-only: asserts the gate's allows; off Unix it fails closed (#HorsieDev/211, see gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix)
     #[tokio::test]
     async fn maintainer_full_auto_blocks_workspace_space_memory_and_ti_state_but_allows_own_bot_dir()
     {
@@ -6037,7 +6116,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_protects_ti_data_dir_and_allows_own_workspace_and_memory() {
         let dir = make_temp_dir("ti-cc-gate-regular");
@@ -6215,7 +6293,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn hook_script_end_to_end_allows_blocks_and_fails_closed() {
         let dir = make_temp_dir("ti-cc-gate-e2e");
@@ -6436,7 +6513,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn maintainer_gate_allows_readonly_pipelines_and_own_manifest_bin_and_blocks_escalation() {
         let dir = make_temp_dir("ti-cc-gate-ro-pipelines-bin");
@@ -6562,7 +6638,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: asserts the gate's allows; off Unix it fails closed (#HorsieDev/211, see gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix)
     #[tokio::test]
     async fn regular_session_allows_readonly_protected_refs_dev_null_sinks_and_cd_relative_workspace_paths()
     {
@@ -6684,7 +6759,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_still_blocks_protected_writes_via_var_indirection_and_cd() {
         let dir = make_temp_dir("ti-cc-gate-fp-security");
@@ -6816,7 +6890,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_restricts_bot_bin_exec_and_reads_strictly_to_own_space_bot() {
         let dir = make_temp_dir("ti-cc-gate-cross-space-bin");
@@ -7052,7 +7125,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_blocks_param_expansion_export_env_read_herestring_short_flag_rel_and_unknown_cd()
     {
@@ -7158,7 +7230,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_allows_readonly_sed_bare_export_tracking_heredocs_and_compound_own_bin()
     {
@@ -7422,7 +7493,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn maintainer_gate_enforces_arg_pinned_readonly_bin_entries() {
         let dir = make_temp_dir("ti-cc-gate-arg-pinned-ro-bin");
@@ -7626,7 +7696,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: needs a Write that reaches the approval prompt; off Unix the gate blocks it first (#HorsieDev/211)
     #[tokio::test]
     async fn server_side_approval_timeout_returns_clear_error_and_clears_pending() {
         let dir = make_temp_dir("horsie-gate-timeout-test");
@@ -7694,7 +7763,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_allows_readonly_cd_own_bin_verify_cmds_and_blocks_bypasses() {
         let dir = make_temp_dir("horsie-gate-ro-verify");
@@ -8002,7 +8070,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_printf_echo_literal_data_allowed_and_adversarial_sinks_blocked() {
         let dir = make_temp_dir("horsie-cc-gate-printf-literal");
@@ -8308,7 +8375,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&gate_dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     /// Regression tests for `#HorsieDev/180` (S-1..S-8 shell/path bypasses).
     #[tokio::test]
     async fn regular_session_blocks_symlink_cd_glob_expansion_and_traversal_bypasses() {
