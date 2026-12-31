@@ -56,7 +56,12 @@ export function feedItemMatchesFilters(
   threadFilter?: string | null,
 ): boolean {
   const sp = spaceFilter?.trim();
-  if (sp && item.senderSpaceId !== sp && item.recipientSpaceId !== sp) {
+  if (
+    sp &&
+    item.senderSpaceId !== sp &&
+    item.recipientSpaceId !== sp &&
+    item.recipientAlias.trim().toLowerCase() !== "@all"
+  ) {
     return false;
   }
   const th = threadFilter?.trim();

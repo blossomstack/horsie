@@ -14,6 +14,7 @@ import { CommsComposer } from "./CommsComposer";
 import { CommsMessageBubble } from "./CommsMessageBubble";
 import {
   applyLiveFeedItem,
+  feedItemMatchesFilters,
   replaceFeedItems,
 } from "./commsUtils";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
@@ -35,6 +36,9 @@ export function CommsView() {
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const nearBottomRef = useRef<boolean>(true);
+  const itemIdsRef = useRef<Set<string>>(new Set());
+  const fetchSeqRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const spaceFilterRef = useRef<string>(spaceFilter);
   const threadFilterRef = useRef<string | null>(threadFilter);
   spaceFilterRef.current = spaceFilter;
@@ -43,37 +47,78 @@ export function CommsView() {
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
     const el = feedRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior });
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
     nearBottomRef.current = true;
     setUnseenCount(0);
   }, []);
 
   const fetchFeed = useCallback(
     async (opts?: { silent?: boolean }) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const seq = ++fetchSeqRef.current;
+
       if (opts?.silent) {
         setRefreshing(true);
       } else {
         setLoading(true);
+        setUnseenCount(0);
+        nearBottomRef.current = true;
       }
       try {
         const res = await listCommsFeed({
           spaceId: spaceFilterRef.current || undefined,
           threadId: threadFilterRef.current || undefined,
           limit: 120,
+          signal: controller.signal,
         });
-        setItems(replaceFeedItems(res.items));
+        if (seq !== fetchSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        const prevIds = itemIdsRef.current;
+        const nextItems = replaceFeedItems(res.items);
+        const newlyArrived = opts?.silent
+          ? nextItems.filter((item) => !prevIds.has(item.id)).length
+          : 0;
+        itemIdsRef.current = new Set(nextItems.map((item) => item.id));
+        setItems(nextItems);
         setError(null);
-        requestAnimationFrame(() => scrollToBottom("auto"));
+        if (!opts?.silent || nearBottomRef.current) {
+          requestAnimationFrame(() => scrollToBottom("auto"));
+        } else if (newlyArrived > 0) {
+          setUnseenCount((n) => n + newlyArrived);
+        }
       } catch (err) {
+        if (
+          seq !== fetchSeqRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : "Failed to load Comms feed.";
         setError(msg);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [scrollToBottom],
   );
+
+  // Abort any in-flight feed request on unmount.
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   // Clear stale space filter if space is deleted.
   useEffect(() => {
@@ -100,23 +145,20 @@ export function CommsView() {
         const payload = msg.event.value as { item?: CommsFeedItem };
         if (!payload?.item) return;
         const incoming = payload.item;
-        let appended = false;
-        setItems((prev) => {
-          const next = applyLiveFeedItem(
-            prev,
-            incoming,
-            spaceFilterRef.current || null,
-            threadFilterRef.current,
-          );
-          appended = next !== prev;
-          return next;
-        });
-        if (appended) {
-          if (nearBottomRef.current) {
-            requestAnimationFrame(() => scrollToBottom("smooth"));
-          } else {
-            setUnseenCount((n) => n + 1);
-          }
+        const activeSpace = spaceFilterRef.current || null;
+        const activeThread = threadFilterRef.current;
+        if (
+          !feedItemMatchesFilters(incoming, activeSpace, activeThread) ||
+          itemIdsRef.current.has(incoming.id)
+        ) {
+          return;
+        }
+        itemIdsRef.current.add(incoming.id);
+        setItems((prev) => applyLiveFeedItem(prev, incoming, activeSpace, activeThread));
+        if (nearBottomRef.current) {
+          requestAnimationFrame(() => scrollToBottom("smooth"));
+        } else {
+          setUnseenCount((n) => n + 1);
         }
       }
     });
@@ -168,15 +210,17 @@ export function CommsView() {
   const handleDeliveredItems = useCallback(
     (delivered: CommsFeedItem[]) => {
       if (delivered.length === 0) return;
+      const activeSpace = spaceFilterRef.current || null;
+      const activeThread = threadFilterRef.current;
+      for (const item of delivered) {
+        if (feedItemMatchesFilters(item, activeSpace, activeThread)) {
+          itemIdsRef.current.add(item.id);
+        }
+      }
       setItems((prev) => {
         let next = prev;
         for (const item of delivered) {
-          next = applyLiveFeedItem(
-            next,
-            item,
-            spaceFilterRef.current || null,
-            threadFilterRef.current,
-          );
+          next = applyLiveFeedItem(next, item, activeSpace, activeThread);
         }
         return next;
       });

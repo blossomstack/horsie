@@ -155,6 +155,26 @@ describe("commsUtils — feed state, ambiguity chips & filename sanitization", (
     // Matching item appended
     const matching = sampleFeedItem({ id: "c", recipientSpaceId: "sp-eng", threadId: "t-1" });
     expect(applyLiveFeedItem(base, matching, "sp-eng", "t-1").map((i) => i.id)).toEqual(["a", "c"]);
+    // @all broadcast passes active space filter (matching server SSE behavior)
+    const broadcast = sampleFeedItem({
+      id: "d",
+      senderSpaceId: "sp-mkt",
+      recipientSpaceId: undefined,
+      recipientAlias: "@all",
+      threadId: "t-1",
+    });
+    expect(applyLiveFeedItem(base, broadcast, "sp-eng", "t-1").map((i) => i.id)).toEqual([
+      "a",
+      "d",
+    ]);
+    // @all broadcast still respects active thread filter
+    const wrongThreadBroadcast = sampleFeedItem({
+      id: "e",
+      senderSpaceId: "sp-mkt",
+      recipientAlias: "@all",
+      threadId: "t-other",
+    });
+    expect(applyLiveFeedItem(base, wrongThreadBroadcast, "sp-eng", "t-1")).toBe(base);
   });
 
   it("deduplicates ambiguity chips and prepends target cleanly", () => {

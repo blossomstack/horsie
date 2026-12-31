@@ -73,6 +73,7 @@ export interface ListCommsFeedParams {
   spaceId?: string;
   threadId?: string;
   limit?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -96,7 +97,10 @@ export function listCommsFeed(
   if (params?.threadId) search.set("thread_id", params.threadId);
   if (params?.limit != null) search.set("limit", String(params.limit));
   const qs = search.toString();
-  return client.request<CommsFeedResponse>(`/api/v1/comms/feed${qs ? `?${qs}` : ""}`);
+  return client.request<CommsFeedResponse>(
+    `/api/v1/comms/feed${qs ? `?${qs}` : ""}`,
+    params?.signal ? { signal: params.signal } : undefined,
+  );
 }
 
 export function sendCommsMessage(
