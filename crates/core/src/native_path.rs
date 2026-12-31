@@ -348,6 +348,29 @@ pub fn fs_guided_backslash_reading(word: &str) -> Option<String> {
     (cur != word).then_some(cur)
 }
 
+/// Windows: the path-looking words of shell text `raw_cmd` read with their backslashes kept
+/// ([`backslash_kept_words`]), plus the [`fs_guided_backslash_reading`] of each, as extra path
+/// candidates. Empty elsewhere.
+pub fn windows_backslash_readings(raw_cmd: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for word in backslash_kept_words(raw_cmd) {
+        // `--flag=C:\x`, `-C<path>`.
+        let value = match word.split_once('=') {
+            Some((_, v)) if word.starts_with('-') => v.to_string(),
+            _ if word.starts_with("-C") && word.len() > 2 => word[2..].to_string(),
+            _ => word,
+        };
+        if word_has_separator(&value) {
+            out.extend(fs_guided_backslash_reading(&value));
+            out.push(value);
+        }
+    }
+    out
+}
+
 /// `true` if `word` is an absolute path. Unix: starts with `/`. Windows also accepts `\` and
 /// drive-prefixed words (`C:`, which includes drive-relative ones).
 pub fn word_is_absolute(word: &str) -> bool {

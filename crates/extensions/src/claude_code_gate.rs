@@ -45,8 +45,8 @@ use horsie_core::policy::{
     split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
 };
 use horsie_core::native_path::{
-    backslash_kept_words, fs_guided_backslash_reading, is_unresolvable,
-    is_windows_unparsed_shell, program_basename, word_has_separator, word_is_absolute,
+    fs_guided_backslash_reading, is_unresolvable, is_windows_unparsed_shell, program_basename,
+    windows_backslash_readings, word_has_separator, word_is_absolute,
 };
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
@@ -425,27 +425,6 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
     GateDecision::Block(format!(
         "'{program}' is blocked by the Horsie gate: it runs commands the gate can't check. Use Git Bash commands instead."
     ))
-}
-
-/// Windows: path-looking words of `raw_cmd` read with their backslashes kept, plus the
-/// filesystem-guided reading of each (see `native_path`). Empty elsewhere.
-fn windows_backslash_readings(raw_cmd: &str) -> Vec<String> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for word in backslash_kept_words(raw_cmd) {
-        // `--flag=C:\x`, `-C<path>`.
-        let value = match word.split_once('=') {
-            Some((_, v)) if word.starts_with('-') => v.to_string(),
-            _ => word,
-        };
-        if word_has_separator(&value) {
-            out.extend(fs_guided_backslash_reading(&value));
-            out.push(value);
-        }
-    }
-    out
 }
 
 /// Commands that run their arguments as another command (`env cmd /c`, `xargs pwsh`, `find

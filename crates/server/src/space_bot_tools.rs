@@ -323,6 +323,16 @@ fn canonical_dir(path: &Path) -> PathBuf {
     resolve_path(path, ".")
 }
 
+/// Resolves a native tool's `path` argument. Windows: a literal (Win32) path, so Git Bash-only
+/// spellings like `/c/x` are unresolvable and fail closed (#HorsieDev/214). Unix: unchanged.
+fn resolve_tool_path(working_dir: &Path, raw: &str) -> PathBuf {
+    if cfg!(windows) {
+        horsie_core::policy::resolve_literal_path(working_dir, raw)
+    } else {
+        resolve_path(working_dir, raw)
+    }
+}
+
 fn is_space_tool_name(name: &str) -> bool {
     matches!(name, "space_sessions" | "space_issues")
 }
@@ -333,6 +343,10 @@ fn is_within_dir(resolved_target: &Path, allowed_dir: &Path) -> bool {
 }
 
 fn is_other_space_or_bot_path(store: &SessionStore, bot: &BotMeta, resolved: &Path) -> bool {
+    // Windows: a UNC/device path can't be pinned down, so it may be another space's.
+    if horsie_core::native_path::is_unresolvable(resolved) {
+        return true;
+    }
     let spaces_root = canonical_dir(store.spaces_dir());
     let own_space_dir = canonical_dir(&store.space_dir(&bot.space_id));
     if resolved.starts_with(&spaces_root) && !resolved.starts_with(&own_space_dir) {
@@ -583,7 +597,7 @@ impl Hook for SpaceBotGateHook {
                         "Missing required argument: path".to_string(),
                     ));
                 };
-                let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
+                let resolved = resolve_tool_path(&self.store.workspace_dir(&bot.space_id), path_str);
                 let allowed = is_within_dir(&resolved, &bot.bot_dir);
                 if !allowed {
                     return Ok(HookAction::Block(format!(
@@ -614,7 +628,8 @@ impl Hook for SpaceBotGateHook {
             }
             "read" => {
                 if let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                    let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
+                    let resolved =
+                        resolve_tool_path(&self.store.workspace_dir(&bot.space_id), path_str);
                     if is_other_space_or_bot_path(&self.store, &bot, &resolved) {
                         return Ok(HookAction::Block(
                             "Access denied: Space Maintainer Bot cannot read files belonging to other spaces or bots."
@@ -657,7 +672,11 @@ impl Hook for SpaceBotGateHook {
                             .to_string(),
                     ));
                 };
-                for token in path_args {
+                // Windows: also the backslash-kept readings of native paths left unquoted.
+                for token in path_args
+                    .into_iter()
+                    .chain(horsie_core::native_path::windows_backslash_readings(raw_cmd))
+                {
                     let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), &token);
                     if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
                         return Ok(HookAction::Block(
