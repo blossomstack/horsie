@@ -12221,7 +12221,7 @@ impl TiApp {
                                                     )))
                                                     .cursor_pointer()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.accent)
+                                                    .text_color(theme.link)
                                                     .hover(|s| s.opacity(0.85))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -12395,7 +12395,7 @@ impl TiApp {
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.accent)
+                                                    .text_color(theme.link)
                                                     .hover(|s| s.opacity(0.85))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -12619,7 +12619,7 @@ impl TiApp {
                                                 .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.accent)
+                                                .text_color(theme.link)
                                                 .hover(|s| s.opacity(0.85))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.comms.toggle_expanded(&toggle_id);
@@ -12914,7 +12914,7 @@ impl TiApp {
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.accent)
+                                                    .text_color(theme.link)
                                                     .hover(|s| s.border_color(theme.accent))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
