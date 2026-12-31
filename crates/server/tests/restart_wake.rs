@@ -1,5 +1,5 @@
-//! After a restart the space maintainer gets a turn for `app_started` and its interval schedules
-//! fire again; a wake-up whose turn fails (e.g. a usage limit) is delivered again (#HorsieDev/29).
+//! After a restart that cut off its turn, the space maintainer gets a turn for `app_started` and
+//! its interval schedules fire again; a wake-up whose turn fails (e.g. a usage limit) is delivered again (#HorsieDev/29).
 
 use chrono::Utc;
 use std::os::unix::fs::PermissionsExt;
@@ -174,7 +174,7 @@ async fn restart_mid_turn_wakes_the_maintainer_and_schedules_fire_again() {
         .send_or_queue_message(&bot.session_id, "work".into(), None, false)
         .unwrap();
     wait_for("the bot turn to start", 10, || {
-        first.state.is_session_running(&bot.session_id)
+        first.state.is_session_running(&bot.session_id) && in_flight(&first, &bot.session_id)
     })
     .await;
     let now = Utc::now();
@@ -400,15 +400,33 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
     let data = TempDir::new("ti-wake-kill-data");
     let bin = TempDir::new("ti-wake-kill-bin");
 
-    // Set up a maintainer that runs on the fake CLI.
+    // Set up a maintainer that runs on the fake CLI and is mid-turn at shutdown, so the next
+    // start's `app_started` wakes it (an idle space's doesn't).
     let setup = start(&data.0).await;
     use_fake_claude(&setup, &bin.0);
     let bot = space_bot(&setup);
+    std::fs::write(bin.0.join("HANG"), "").unwrap();
+    setup
+        .state
+        .send_or_queue_message(&bot.session_id, "work".into(), None, false)
+        .unwrap();
+    wait_for("the setup turn to start", 10, || {
+        setup.state.is_session_running(&bot.session_id) && in_flight(&setup, &bot.session_id)
+    })
+    .await;
     setup.shutdown().await.expect("shutdown");
+    for pid in std::fs::read_to_string(bin.0.join("pids.log"))
+        .unwrap_or_default()
+        .lines()
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+    let _ = std::fs::remove_file(bin.0.join("pids.log"));
 
     // A real `ti-server` process: its `app_started` wake-up hangs mid-turn, and an event that
     // arrives meanwhile is queued behind it.
-    std::fs::write(bin.0.join("HANG"), "").unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_horsie-server"))
         .args(["--bind", "127.0.0.1:0", "--token", "kill-test"])
         .arg("--data-dir")
@@ -618,4 +636,198 @@ async fn pausing_a_wake_turn_redelivers_it_on_resume() {
     })
     .await;
     handle.shutdown().await.expect("shutdown");
+}
+
+fn last_text(handle: &ServerHandle, session_id: &str) -> String {
+    transcript(handle, session_id)
+        .last()
+        .map(|(_, t)| t.clone())
+        .unwrap_or_default()
+}
+
+fn in_flight(handle: &ServerHandle, session_id: &str) -> bool {
+    handle
+        .state
+        .store
+        .in_flight_turns()
+        .unwrap()
+        .iter()
+        .any(|(id, _)| id == session_id)
+}
+
+fn restart_interruptions(handle: &ServerHandle, bot: &BotMeta) -> Vec<horsie_core::InboxMessage> {
+    handle
+        .state
+        .store
+        .list_bot_inbox_messages(&bot.id, true, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|m| {
+            m.event_type == "session_interrupted" && m.metadata_json.contains("server_restart")
+        })
+        .collect()
+}
+
+/// A coding session's turn is marked in flight while it runs; a normal end, an error, or a Stop
+/// clears the marker. A turn cut off by a restart wakes its maintainer once with an urgent
+/// `session_interrupted` (even with `app_started` muted), while an idle space's maintainer only
+/// gets a `Low` `app_started` and stays asleep.
+#[tokio::test]
+async fn turn_cut_off_by_restart_wakes_its_maintainer_once() {
+    let data = TempDir::new("ti-interrupted-data");
+    let bin = TempDir::new("ti-interrupted-bin");
+    let first = start(&data.0).await;
+    use_fake_claude(&first, &bin.0);
+    let store = &first.state.store;
+    let busy = store.create_space("Busy").unwrap();
+    let busy_bot = store
+        .ensure_space_bot(&busy.id, ThinkingLevel::Medium)
+        .unwrap();
+    let idle = store.create_space("Idle").unwrap();
+    let idle_bot = store
+        .ensure_space_bot(&idle.id, ThinkingLevel::Medium)
+        .unwrap();
+    // Keep the busy maintainer asleep during the first run.
+    let quiet = [
+        "app_started",
+        "session_finished",
+        "session_failed",
+        "session_interrupted",
+    ];
+    store
+        .update_bot_inbox_settings(
+            &busy_bot.id,
+            None,
+            None,
+            Some(quiet.iter().map(|s| s.to_string()).collect()),
+            None,
+        )
+        .unwrap();
+    let session = store
+        .create_session_with_target(
+            &busy.id,
+            Some("Refactor".into()),
+            AgentTarget::claude_code(None),
+        )
+        .unwrap();
+    let sid = session.id.clone();
+    let send = |text: &str| {
+        first
+            .state
+            .send_or_queue_message(&sid, text.into(), None, false)
+            .unwrap();
+    };
+
+    // Normal end.
+    send("hello");
+    wait_for("a normal turn", 15, || {
+        !first.state.is_session_running(&sid) && last_text(&first, &sid) == "ok"
+    })
+    .await;
+    assert!(!in_flight(&first, &sid));
+
+    // Error.
+    std::fs::write(bin.0.join("LIMIT"), "").unwrap();
+    send("fail");
+    wait_for("a failed turn", 15, || {
+        !first.state.is_session_running(&sid) && last_text(&first, &sid).contains("5-hour limit")
+    })
+    .await;
+    assert!(!in_flight(&first, &sid));
+    std::fs::remove_file(bin.0.join("LIMIT")).unwrap();
+
+    // Stop.
+    std::fs::write(bin.0.join("HANG"), "").unwrap();
+    send("stop me");
+    wait_for("the turn to be marked in flight", 10, || {
+        first.state.is_session_running(&sid) && in_flight(&first, &sid)
+    })
+    .await;
+    assert!(first.state.interrupt_session(&sid));
+    wait_for("the stopped turn to end", 10, || {
+        !first.state.is_session_running(&sid) && !in_flight(&first, &sid)
+    })
+    .await;
+
+    // Shutdown mid-turn keeps the marker.
+    send("long running work");
+    wait_for("the last turn to start", 10, || {
+        first.state.is_session_running(&sid) && in_flight(&first, &sid)
+    })
+    .await;
+    store
+        .update_bot_inbox_settings(
+            &busy_bot.id,
+            None,
+            None,
+            Some(vec!["app_started".into()]),
+            None,
+        )
+        .unwrap();
+    first.shutdown().await.expect("shutdown");
+    for pid in std::fs::read_to_string(bin.0.join("pids.log"))
+        .unwrap_or_default()
+        .lines()
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+    assert!(
+        horsie_extensions::SessionStore::open(&data.0)
+            .unwrap()
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == sid),
+        "a turn cut off by shutdown stays marked"
+    );
+
+    // Restart.
+    std::fs::remove_file(bin.0.join("HANG")).unwrap();
+    let second = start(&data.0).await;
+    assert!(
+        second
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .all(|(id, _)| *id != sid)
+    );
+    let reported = restart_interruptions(&second, &busy_bot);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].severity, InboxSeverity::Urgent);
+    assert!(reported[0].body.contains(&sid));
+    let idle_started: Vec<_> = second
+        .state
+        .store
+        .list_bot_inbox_messages(&idle_bot.id, true, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "app_started")
+        .collect();
+    assert_eq!(idle_started.len(), 1);
+    assert_eq!(idle_started[0].severity, InboxSeverity::Low);
+
+    wait_for(
+        "the busy maintainer to wake for session_interrupted",
+        15,
+        || answered_wakes(&second, &busy_bot, "session_interrupted") >= 1,
+    )
+    .await;
+    // Past a digest interval, the idle maintainer still hasn't been woken.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        transcript(&second, &idle_bot.session_id)
+            .iter()
+            .all(|(r, t)| !(*r == Role::User && t.contains("][app_started]"))),
+        "an idle space's maintainer must not be woken by a restart"
+    );
+    second.shutdown().await.expect("shutdown");
+
+    // A further restart doesn't report it again.
+    let third = start(&data.0).await;
+    assert_eq!(restart_interruptions(&third, &busy_bot).len(), 1);
+    third.shutdown().await.expect("shutdown");
 }

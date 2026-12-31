@@ -1954,7 +1954,7 @@ pub struct InboxMessage {
     pub bot_id: String,
     /// Origin of the message: `"session_event" | "issue_event" | "schedule" | "user" | "bot" | "system"`.
     pub source: String,
-    /// Event category: `"app_started" | "schedule_fired" | "session_created" | "session_finished" | "session_failed" | "message"`.
+    /// Event category, e.g. `"app_started" | "schedule_fired" | "session_created" | "session_finished" | "session_failed" | "session_interrupted" | "message"`.
     pub event_type: String,
     pub severity: InboxSeverity,
     pub title: String,

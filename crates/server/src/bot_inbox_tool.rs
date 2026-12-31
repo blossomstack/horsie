@@ -442,6 +442,36 @@ pub fn enqueue_session_turn_outcome_with_forwarded(
     }
 }
 
+/// Enqueues an `Urgent` `session_interrupted` event for a session whose turn was still running
+/// when the server last stopped (crash, restart, or deploy), so the space maintainer wakes up and
+/// resumes the cut-off work, even when it muted `app_started`. Same skips and root-bot forwarding
+/// as [`enqueue_space_session_event_with_forwarded`].
+pub fn enqueue_session_interrupted_by_restart(
+    store: &SessionStore,
+    session: &SessionMeta,
+    turn_started_at: DateTime<Utc>,
+    restarted_at: DateTime<Utc>,
+) -> EnqueuedSpaceEvent {
+    let started = turn_started_at.format("%Y-%m-%d %H:%M:%S UTC");
+    let restarted = restarted_at.format("%Y-%m-%d %H:%M:%S UTC");
+    enqueue_space_session_event_with_forwarded(
+        store,
+        session,
+        SESSION_INTERRUPTED_EVENT_TYPE,
+        InboxSeverity::Urgent,
+        &format!("Session interrupted: {}", session.title),
+        &format!(
+            "Session '{}' (id: {}) was cut off mid-turn by a Horsie restart: its turn started at {started} and Horsie restarted at {restarted}. The session is now idle; check its last output and resume or re-run the unfinished work.",
+            session.title, session.id
+        ),
+        json!({
+            "reason": "server_restart",
+            "turn_started_at": turn_started_at.to_rfc3339(),
+            "restarted_at": restarted_at.to_rfc3339(),
+        }),
+    )
+}
+
 /// Maximum length of an approval brief or question prompt embedded in a `session_waiting_for_input`
 /// inbox event.
 pub const SESSION_WAITING_BRIEF_MAX_CHARS: usize = 300;
@@ -1001,18 +1031,33 @@ impl AppStartedMetadata {
     }
 }
 
-/// Enqueues an `app_started` inbox event to every Space Maintainer Bot's inbox so bots can
-/// immediately resume pending work on Horsie startup.
+/// Severity of the `app_started` event for `space_id`'s maintainer.
+///
+/// A restart only wakes a bot with something to recover: the Horsie root bot (fleet oversight) and the
+/// maintainers of `wake_spaces` (spaces with a turn cut off by the restart, which also get an
+/// urgent `session_interrupted` per session) get `Urgent`. Everyone else gets `Low`: kept in the
+/// inbox and delivered with the next wake-up, but never waking the bot on its own. (`Info` would
+/// still start a digest wake-up for an idle bot.)
+pub fn app_started_severity(
+    space_id: &str,
+    wake_spaces: &std::collections::HashSet<String>,
+) -> InboxSeverity {
+    if space_id == ROOT_SPACE_ID || wake_spaces.contains(space_id) {
+        InboxSeverity::Urgent
+    } else {
+        InboxSeverity::Low
+    }
+}
+
+/// Enqueues an `app_started` inbox event to every Space Maintainer Bot's inbox on startup.
 ///
 /// Targets every space's maintainer bot (`store.list_spaces()`), the root space's built-in Horsie root bot
-/// included.
-///
-/// Uses `InboxSeverity::Urgent` so bots wake immediately under default `BotInboxSettings`
-/// (`immediate_min_severity = Urgent`), while respecting each bot's `muted_event_types`
-/// (e.g., if `"app_started"` is muted) and dropping events for paused bots (`bot.paused == true`).
+/// included, at [`app_started_severity`], while respecting each bot's `muted_event_types` (e.g.,
+/// if `"app_started"` is muted) and dropping events for paused bots (`bot.paused == true`).
 pub fn enqueue_app_started_events(
     store: &SessionStore,
     meta: &AppStartedMetadata,
+    wake_spaces: &std::collections::HashSet<String>,
 ) -> Vec<InboxMessage> {
     let Ok(spaces) = store.list_spaces() else {
         return Vec::new();
@@ -1056,7 +1101,7 @@ pub fn enqueue_app_started_events(
             &bot.id,
             "system",
             APP_STARTED_EVENT_TYPE,
-            InboxSeverity::Urgent,
+            app_started_severity(&space.id, wake_spaces),
             &title,
             &body,
             &metadata_json,
@@ -2192,7 +2237,8 @@ mod tests {
             git_commit: Some("abc1234".to_string()),
         };
 
-        let enqueued = enqueue_app_started_events(&store, &meta);
+        let wake_spaces = std::collections::HashSet::from([space_a.id.clone()]);
+        let enqueued = enqueue_app_started_events(&store, &meta, &wake_spaces);
         assert_eq!(enqueued.len(), 4);
 
         let enqueued_bot_ids: Vec<&str> = enqueued.iter().map(|m| m.bot_id.as_str()).collect();
@@ -2204,6 +2250,10 @@ mod tests {
         let ti_msgs = store.list_bot_inbox_messages(&ti_bot.id, true, 10).unwrap();
         assert_eq!(ti_msgs.len(), 1);
         assert!(ti_msgs[0].body.contains("space 'Horsie'"));
+        assert_eq!(ti_msgs[0].severity, InboxSeverity::Urgent);
+        // A space with nothing to recover gets it at `Low`.
+        let bot_b_msgs = store.list_bot_inbox_messages(&bot_b.id, true, 10).unwrap();
+        assert_eq!(bot_b_msgs[0].severity, InboxSeverity::Low);
 
         // Verify payload & metadata for one Space Maintainer bot
         let bot_a_msgs = store.list_bot_inbox_messages(&bot_a.id, true, 10).unwrap();
@@ -2229,7 +2279,7 @@ mod tests {
     }
 
     #[test]
-    fn app_started_wakes_immediately_under_default_settings() {
+    fn app_started_wakes_a_space_with_interrupted_work_immediately() {
         let dir = temp_dir("app_started_immediate_default");
         let store = SessionStore::open(&dir).unwrap();
         let space = store.create_space("Work").unwrap();
@@ -2248,7 +2298,8 @@ mod tests {
             version: "0.1.0".to_string(),
             git_commit: None,
         };
-        let enqueued = enqueue_app_started_events(&store, &meta);
+        let wake_spaces = std::collections::HashSet::from([space.id.clone()]);
+        let enqueued = enqueue_app_started_events(&store, &meta, &wake_spaces);
         assert!(enqueued.iter().any(|m| m.bot_id == bot.id));
 
         let now = Utc::now();
@@ -2277,6 +2328,124 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_started_does_not_wake_an_idle_space() {
+        let dir = temp_dir("app_started_idle_space");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Idle").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let meta = AppStartedMetadata {
+            started_at: Utc::now(),
+            pid: 1002,
+            version: "0.1.0".to_string(),
+            git_commit: None,
+        };
+        let enqueued = enqueue_app_started_events(&store, &meta, &Default::default());
+        let msg = enqueued
+            .iter()
+            .find(|m| m.bot_id == bot.id)
+            .expect("queued");
+        assert_eq!(msg.severity, InboxSeverity::Low);
+
+        // Neither an immediate nor a digest wake-up, even for an idle bot, long after.
+        let later = Utc::now() + chrono::Duration::hours(1);
+        for mode in [BotInboxWakeupMode::Immediate, BotInboxWakeupMode::Digest] {
+            assert!(
+                claim_bot_inbox_wakeup(&store, &bot.id, mode, true, later)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // It rides along with the next real wake-up.
+        store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "user",
+                "message",
+                InboxSeverity::Urgent,
+                "t",
+                "b",
+                "{}",
+            )
+            .unwrap();
+        let wakeup =
+            claim_bot_inbox_wakeup(&store, &bot.id, BotInboxWakeupMode::Immediate, true, later)
+                .unwrap()
+                .expect("urgent message wakes the bot");
+        assert!(
+            wakeup
+                .messages
+                .iter()
+                .any(|m| m.event_type == APP_STARTED_EVENT_TYPE)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_interrupted_by_restart_wakes_maintainer_even_with_app_started_muted() {
+        let dir = temp_dir("session_interrupted_restart");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Busy").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        store
+            .update_bot_inbox_settings(&bot.id, None, None, Some(vec!["app_started".into()]), None)
+            .unwrap();
+        let session = store
+            .create_session_in_space(&space.id, Some("Refactor".to_string()), "openai", "gpt-4o")
+            .unwrap();
+        let started = Utc::now() - chrono::Duration::minutes(5);
+        let restarted = Utc::now();
+
+        let msg = enqueue_session_interrupted_by_restart(&store, &session, started, restarted)
+            .maintainer
+            .expect("queued for the maintainer");
+        assert_eq!(msg.bot_id, bot.id);
+        assert_eq!(msg.event_type, SESSION_INTERRUPTED_EVENT_TYPE);
+        assert_eq!(msg.severity, InboxSeverity::Urgent);
+        assert_eq!(msg.title, "Session interrupted: Refactor");
+        assert!(msg.body.contains(&session.id));
+        assert!(msg.body.contains("restart"));
+        let meta: Value = serde_json::from_str(&msg.metadata_json).unwrap();
+        assert_eq!(meta["session_id"], session.id);
+        assert_eq!(meta["space_id"], space.id);
+        assert_eq!(meta["reason"], "server_restart");
+        assert_eq!(meta["turn_started_at"], started.to_rfc3339());
+
+        let wake_spaces = std::collections::HashSet::from([space.id.clone()]);
+        enqueue_app_started_events(&store, &AppStartedMetadata::current(), &wake_spaces);
+        let wakeup = claim_bot_inbox_wakeup(
+            &store,
+            &bot.id,
+            BotInboxWakeupMode::Immediate,
+            true,
+            Utc::now(),
+        )
+        .unwrap()
+        .expect("session_interrupted wakes the maintainer");
+        assert!(!wakeup.is_digest);
+        let types: Vec<&str> = wakeup
+            .messages
+            .iter()
+            .map(|m| m.event_type.as_str())
+            .collect();
+        assert_eq!(types, vec![SESSION_INTERRUPTED_EVENT_TYPE]);
+
+        // A bot's own backing session is never reported.
+        let bot_session = store.get_session(&bot.session_id).unwrap().unwrap();
+        assert!(
+            enqueue_session_interrupted_by_restart(&store, &bot_session, started, restarted)
+                .maintainer
+                .is_none()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2314,7 +2483,9 @@ mod tests {
             version: "0.1.0".to_string(),
             git_commit: None,
         };
-        let enqueued = enqueue_app_started_events(&store, &meta);
+        let wake_spaces =
+            std::collections::HashSet::from([muted_space.id.clone(), paused_space.id.clone()]);
+        let enqueued = enqueue_app_started_events(&store, &meta, &wake_spaces);
         assert!(enqueued.iter().any(|m| m.bot_id == muted_bot.id));
         assert!(
             !enqueued.iter().any(|m| m.bot_id == paused_bot.id),

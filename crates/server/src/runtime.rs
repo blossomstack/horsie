@@ -4,7 +4,8 @@ use crate::convert::{
     to_api_thinking_level,
 };
 use crate::bot_inbox_tool::{
-    BotInboxExtension, SessionTurnOutcome, WaitingForInputKind,
+    AppStartedMetadata, BotInboxExtension, SessionTurnOutcome, WaitingForInputKind,
+    enqueue_app_started_events, enqueue_session_interrupted_by_restart,
     enqueue_session_turn_outcome_with_forwarded,
     enqueue_session_waiting_for_input_with_forwarded, format_approval_brief,
 };
@@ -2485,6 +2486,7 @@ impl ServerState {
                 .lock()
                 .expect("resume_requests mutex poisoned")
                 .remove(&session_id);
+            let in_flight = InFlightTurnMarker::mark(&self.store, &session_id, &self.shutdown);
             let outcome = match self.runtimes.get_for_target(&sess.target) {
                 Ok(runtime) => {
                     match runtime
@@ -2500,6 +2502,7 @@ impl ServerState {
                         }
                         // Nothing ran (an empty wake-up turn whose CLI hadn't woken).
                         Err(horsie_core::AgentError::NoTurn) => {
+                            in_flight.finish();
                             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
                             continue;
                         }
@@ -2532,6 +2535,12 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
+            // A turn cut off by shutdown is reported on the next start; any other ending clears it.
+            if self.shutdown.is_cancelled() && !matches!(outcome, SessionTurnOutcome::Finished) {
+                in_flight.keep();
+            } else {
+                in_flight.finish();
+            }
             // Settle bot wake-ups immediately once the turn result is known to narrow the
             // crash window between the turn's persisted messages and the settle commit.
             let (turn_reports, wake_triggered_by_human) = self
@@ -3343,9 +3352,10 @@ impl ServerState {
         self.evaluate_bot_working_hours(&mut last_working_hours);
         self.log_bot_startup_overview();
 
-        // Emit `app_started` inbox events once on server startup so unpaused Space Maintainer Bots
-        // wake up immediately and resume pending work.
-        self.emit_app_started_events();
+        // Report turns the previous process cut off, then `app_started`, which only wakes the Horsie
+        // root bot and spaces with interrupted work.
+        let interrupted_spaces = self.report_turns_interrupted_by_restart();
+        self.emit_app_started_events(&interrupted_spaces);
         self.process_bot_inbox_wakeups(Utc::now());
 
         tokio::spawn(async move {
@@ -3378,81 +3388,84 @@ impl ServerState {
         });
     }
 
-    /// Enqueues an `app_started` inbox event for every unpaused space maintainer bot (the Ti bot included)
-    /// (respecting `muted_event_types` via `enqueue_bot_inbox_message`), emits `BotInboxUpdated`,
-    /// and returns the list of `(space_id, bot_id)` pairs that received the event.
-    pub fn emit_app_started_events(&self) -> Vec<(String, String)> {
-        let Ok(spaces) = self.store.list_spaces() else {
-            return Vec::new();
+    /// Takes the in-flight turn markers left by the previous process (startup only, before any
+    /// turn runs) and queues an urgent `session_interrupted` for each cut-off coding session in
+    /// its space maintainer's inbox (skipping subagent and archived sessions). A maintainer's own
+    /// cut-off turn gets no event, but its space still counts. Returns the spaces with work cut
+    /// off by the restart, whose `app_started` should wake the maintainer.
+    pub fn report_turns_interrupted_by_restart(&self) -> HashSet<String> {
+        let turns = match self.store.take_in_flight_turns() {
+            Ok(turns) => turns,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to read in-flight turns at startup");
+                return HashSet::new();
+            }
         };
-
-        let started_at = Utc::now();
-        let started_at_rfc3339 = started_at.to_rfc3339();
-        let started_at_human = started_at.format("%Y-%m-%d %H:%M:%S UTC");
-        let version = env!("CARGO_PKG_VERSION");
-        let git_commit = option_env!("TI_GIT_COMMIT")
-            .or(option_env!("GIT_COMMIT"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let version_display = match git_commit {
-            Some(commit) => format!("v{version} ({commit})"),
-            None => format!("v{version}"),
-        };
-        let pid = std::process::id();
-
-        let mut delivered = Vec::new();
-        for space in spaces {
-            let Ok(Some(bot)) = self.store.get_space_bot(&space.id) else {
+        let restarted_at = Utc::now();
+        let mut spaces = HashSet::new();
+        for (session_id, turn_started_at) in turns {
+            let Ok(Some(sess)) = self.store.get_session(&session_id) else {
                 continue;
             };
-            if bot.paused {
-                tracing::info!(
-                    space_id = %space.id,
-                    bot_id = %bot.id,
-                    "app_started not sent: the bot is paused"
-                );
+            if sess.archived_at.is_some() {
                 continue;
             }
-
-            let title = format!("Horsie started ({version_display})");
-            let body = format!(
-                "Horsie {version_display} started at {started_at_human} (PID {pid}). Review any in-progress work, open issues, or pending sessions in space '{}' and resume as needed.",
-                space.name
-            );
-
-            let mut payload = serde_json::Map::new();
-            payload.insert("event".to_string(), serde_json::json!("app_started"));
-            payload.insert("started_at".to_string(), serde_json::json!(started_at_rfc3339));
-            payload.insert("pid".to_string(), serde_json::json!(pid));
-            payload.insert("version".to_string(), serde_json::json!(version));
-            if let Some(commit) = git_commit {
-                payload.insert("git_commit".to_string(), serde_json::json!(commit));
-            }
-            payload.insert("space_id".to_string(), serde_json::json!(space.id));
-            payload.insert("space_name".to_string(), serde_json::json!(space.name));
-            let metadata_json = serde_json::Value::Object(payload).to_string();
-
-            if let Ok(Some(_msg)) = self.store.enqueue_bot_inbox_message(
-                &bot.id,
-                "system",
-                "app_started",
-                InboxSeverity::Urgent,
-                &title,
-                &body,
-                &metadata_json,
-            ) {
-                tracing::info!(space_id = %space.id, bot_id = %bot.id, "app_started enqueued");
-                self.emit_bot_inbox_updated(space.id.clone(), bot.id.clone());
-                delivered.push((space.id, bot.id));
-            } else {
+            if let Ok(Some(bot)) = self.store.get_bot_by_session_id(&sess.id) {
                 tracing::info!(
-                    space_id = %space.id,
                     bot_id = %bot.id,
-                    "app_started not enqueued (muted or failed)"
+                    space_id = %bot.space_id,
+                    "maintainer turn cut off by the restart"
                 );
+                spaces.insert(bot.space_id);
+                continue;
+            }
+            let queued = enqueue_session_interrupted_by_restart(
+                &self.store,
+                &sess,
+                turn_started_at,
+                restarted_at,
+            );
+            if let Some(msg) = &queued.forwarded {
+                if let Ok(Some(ti)) = self.store.get_bot(&msg.bot_id) {
+                    self.emit_bot_inbox_updated(ti.space_id, ti.id);
+                }
+            }
+            if let Some(msg) = queued.maintainer {
+                tracing::info!(
+                    session_id = %sess.id,
+                    space_id = %sess.space_id,
+                    bot_id = %msg.bot_id,
+                    "session_interrupted enqueued for a turn cut off by the restart"
+                );
+                self.emit_bot_inbox_updated(sess.space_id.clone(), msg.bot_id);
+                spaces.insert(sess.space_id);
             }
         }
+        spaces
+    }
 
+    /// Enqueues an `app_started` inbox event for every unpaused space maintainer bot (the Horsie
+    /// root bot included), respecting `muted_event_types`. It is `Urgent` only for the root bot and spaces in
+    /// `wake_spaces`; idle spaces get it at `Low`, so a restart doesn't wake them
+    /// ([`crate::bot_inbox_tool::app_started_severity`]). Emits `BotInboxUpdated` and returns the
+    /// `(space_id, bot_id)` pairs that received the event.
+    pub fn emit_app_started_events(&self, wake_spaces: &HashSet<String>) -> Vec<(String, String)> {
+        let mut delivered = Vec::new();
+        for msg in
+            enqueue_app_started_events(&self.store, &AppStartedMetadata::current(), wake_spaces)
+        {
+            let Ok(Some(bot)) = self.store.get_bot(&msg.bot_id) else {
+                continue;
+            };
+            tracing::info!(
+                space_id = %bot.space_id,
+                bot_id = %bot.id,
+                severity = ?msg.severity,
+                "app_started enqueued"
+            );
+            self.emit_bot_inbox_updated(bot.space_id.clone(), bot.id.clone());
+            delivered.push((bot.space_id, bot.id));
+        }
         delivered
     }
 
@@ -4182,6 +4195,87 @@ impl ServerState {
             .copied()
             .unwrap_or_else(|| self.settings.read(|s| s.thinking_level));
         to_api_thinking_level(level)
+    }
+}
+
+/// Persists "this session has a turn running" for the duration of one turn, so a turn cut off by
+/// a crash or restart is reported as `session_interrupted` on the next start
+/// ([`ServerState::report_turns_interrupted_by_restart`]).
+///
+/// [`Self::finish`] clears the marker; [`Self::keep`] leaves it for the next start. Dropping it
+/// without either (an early return or `continue`) clears it too, unless server shutdown has
+/// started or the thread is panicking: a turn still pending when shutdown gives up waiting is
+/// dropped together with the tokio runtime, and must still be reported on the next start.
+struct InFlightTurnMarker {
+    store: Arc<SessionStore>,
+    session_id: String,
+    shutdown: CancellationToken,
+    armed: bool,
+}
+
+impl InFlightTurnMarker {
+    fn mark(store: &Arc<SessionStore>, session_id: &str, shutdown: &CancellationToken) -> Self {
+        let armed = match store.mark_turn_in_flight(session_id, Utc::now()) {
+            Ok(armed) => armed,
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "failed to set in-flight turn marker; a restart won't report this turn"
+                );
+                false
+            }
+        };
+        Self {
+            store: store.clone(),
+            session_id: session_id.to_string(),
+            shutdown: shutdown.clone(),
+            armed,
+        }
+    }
+
+    /// Leaves the marker in place: the turn was cut off by server shutdown.
+    fn keep(mut self) {
+        self.armed = false;
+    }
+
+    /// Clears the marker: the turn ended on its own (finished, failed, or stopped by the user).
+    fn finish(mut self) {
+        self.clear();
+    }
+
+    /// Deletes the marker without ever panicking (a poisoned sqlite mutex panics in the store),
+    /// so a guard dropped during unwinding can't abort the process.
+    fn clear(&mut self) {
+        if !std::mem::take(&mut self.armed) || std::thread::panicking() {
+            return;
+        }
+        let store = &self.store;
+        let session_id = &self.session_id;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.clear_turn_in_flight(session_id)
+        })) {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(
+                session_id = %session_id,
+                error = %err,
+                "failed to clear in-flight turn marker"
+            ),
+            Err(_) => tracing::warn!(
+                session_id = %session_id,
+                "failed to clear in-flight turn marker: session store panicked"
+            ),
+        }
+    }
+}
+
+impl Drop for InFlightTurnMarker {
+    fn drop(&mut self) {
+        // Shutdown started: the turn didn't end on its own, so keep the marker for the next start.
+        if self.shutdown.is_cancelled() {
+            self.armed = false;
+        }
+        self.clear();
     }
 }
 
@@ -5322,6 +5416,75 @@ mod wake_tests {
         assert!(
             !state.is_pause_cancelled(&bot.session_id),
             "resume_or_finish_run must clear pause_cancels while removing active_runs"
+        );
+
+        let _ = handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #HorsieDev/194 review: a turn still pending when shutdown stops waiting is dropped with the
+    /// tokio runtime. Its marker must survive so the next start reports `session_interrupted`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_flight_marker_dropped_during_shutdown_is_kept_and_reported() {
+        let dir = std::env::temp_dir().join(format!(
+            "horsie-in-flight-shutdown-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = crate::start_server(crate::ServerConfig::local_ephemeral(
+            dir.clone(),
+            Some("in-flight-shutdown-token".into()),
+        ))
+        .await
+        .expect("start server");
+        let state = handle.state.clone();
+        let space = state.store.create_space("InFlightShutdown").unwrap();
+        let bot = state
+            .store
+            .create_bot(
+                &space.id,
+                "InFlightBot",
+                "bot",
+                "You are a test bot.",
+                None,
+                horsie_core::ThinkingLevel::Off,
+            )
+            .unwrap();
+        let session = state
+            .store
+            .create_session_in_space(&space.id, Some("Work".to_string()), "p", "m")
+            .unwrap();
+        let in_flight = || state.store.in_flight_turns().unwrap();
+
+        // Not shutting down: dropping or finishing the guard clears the marker.
+        let running = CancellationToken::new();
+        drop(InFlightTurnMarker::mark(&state.store, &session.id, &running));
+        assert!(in_flight().is_empty());
+        InFlightTurnMarker::mark(&state.store, &session.id, &running).finish();
+        assert!(in_flight().is_empty());
+
+        // Shutting down: dropping the guard keeps the marker, but a finished turn still clears it.
+        let shutting_down = CancellationToken::new();
+        shutting_down.cancel();
+        InFlightTurnMarker::mark(&state.store, &session.id, &shutting_down).finish();
+        assert!(in_flight().is_empty());
+        drop(InFlightTurnMarker::mark(&state.store, &session.id, &shutting_down));
+        let kept = in_flight();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, session.id);
+
+        // The next start reports it as `session_interrupted` and wakes the space.
+        let wake_spaces = state.report_turns_interrupted_by_restart();
+        assert!(wake_spaces.contains(&space.id));
+        assert!(in_flight().is_empty());
+        let inbox = state
+            .store
+            .list_bot_inbox_messages(&bot.id, true, 10)
+            .unwrap();
+        assert!(
+            inbox.iter().any(|m| m.event_type == "session_interrupted"
+                && m.severity == InboxSeverity::Urgent),
+            "expected an urgent session_interrupted, got {inbox:?}"
         );
 
         let _ = handle.shutdown().await;

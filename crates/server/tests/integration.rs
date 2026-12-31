@@ -1230,7 +1230,9 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
         .ensure_builtin_ti_bot(horsie_core::ThinkingLevel::Off)
         .expect("ensure Horsie root bot");
 
-    let delivered = handle.state.emit_app_started_events();
+    let delivered = handle
+        .state
+        .emit_app_started_events(&std::collections::HashSet::new());
 
     // Active bot must receive app_started
     assert!(
@@ -1246,7 +1248,8 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
         .expect("list active inbox");
     assert_eq!(active_inbox.len(), 1);
     assert_eq!(active_inbox[0].event_type, "app_started");
-    assert_eq!(active_inbox[0].severity, horsie_core::InboxSeverity::Urgent);
+    // Nothing was cut off by the restart, so it doesn't wake the maintainer.
+    assert_eq!(active_inbox[0].severity, horsie_core::InboxSeverity::Low);
     assert!(
         active_inbox[0].title.starts_with("Horsie started (v"),
         "unexpected title: {}",
@@ -1275,6 +1278,17 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
             .iter()
             .any(|(sid, bid)| sid == horsie_extensions::ROOT_SPACE_ID && *bid == ti_bot.id),
         "the Horsie root bot must receive app_started"
+    );
+    let root_inbox = handle
+        .state
+        .store
+        .list_bot_inbox_messages(&ti_bot.id, true, 10)
+        .expect("list root bot inbox");
+    assert!(
+        root_inbox
+            .iter()
+            .any(|m| m.event_type == "app_started"
+                && m.severity == horsie_core::InboxSeverity::Urgent)
     );
 
     handle.shutdown().await.expect("shutdown");
