@@ -141,6 +141,61 @@ pub fn clear_graceful_shutdown_request(data_dir: &Path) {
     let _ = std::fs::remove_file(shutdown_request_path(data_dir));
 }
 
+/// Lock file whose OS lock marks the data dir as owned by one running app.
+pub const INSTANCE_LOCK_FILENAME: &str = "horsie.lock";
+
+/// Written by a second launch to ask the running instance to show its window.
+pub const SHOW_REQUEST_FILENAME: &str = "horsie.show";
+
+/// Test hook (only read with `HORSIE_TEST_HOOKS=1`): a tray command name to run, as if picked
+/// from the tray menu.
+pub const TRAY_COMMAND_REQUEST_FILENAME: &str = "horsie.tray-command";
+
+/// Exclusive OS lock on `<data_dir>/horsie.lock`, held for the life of the app so two
+/// processes never share one data dir (#HorsieDev/213). It is an advisory `flock` on Unix and
+/// a `LockFileEx` lock on Windows, so the OS releases it when the process exits or crashes:
+/// a stale lock file never blocks the next launch. The PID file stays a plain readable file.
+#[derive(Debug)]
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+impl InstanceLock {
+    /// Takes the lock, or returns `Ok(None)` when another process holds it.
+    pub fn try_acquire(data_dir: &Path) -> std::io::Result<Option<Self>> {
+        std::fs::create_dir_all(data_dir)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(data_dir.join(INSTANCE_LOCK_FILENAME))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(err),
+        }
+    }
+}
+
+/// Asks the instance that owns `data_dir` to show its main window.
+pub fn request_show(data_dir: &Path) -> std::io::Result<()> {
+    std::fs::write(data_dir.join(SHOW_REQUEST_FILENAME), b"")
+}
+
+/// Consumes a pending show request; `true` when there was one.
+pub fn take_show_request(data_dir: &Path) -> bool {
+    std::fs::remove_file(data_dir.join(SHOW_REQUEST_FILENAME)).is_ok()
+}
+
+/// Consumes a pending test-hook tray command (see [`TRAY_COMMAND_REQUEST_FILENAME`]).
+pub fn take_tray_command_request(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(TRAY_COMMAND_REQUEST_FILENAME);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(raw.trim().to_string())
+}
+
 /// RAII guard that records the current process PID in `<data_dir>/ti.pid` on startup,
 /// clears any stale `<data_dir>/ti.shutdown` marker, and removes the PID file on drop.
 #[derive(Debug)]
@@ -432,6 +487,28 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!("horsie-lock-test-{}", crate::new_id()));
+        let first = InstanceLock::try_acquire(&dir)
+            .expect("lock")
+            .expect("first holder gets the lock");
+        assert!(
+            InstanceLock::try_acquire(&dir).expect("lock").is_none(),
+            "a second holder is refused while the first lives"
+        );
+        drop(first);
+        let again = InstanceLock::try_acquire(&dir).expect("lock");
+        assert!(again.is_some(), "the lock is free again after the holder exits");
+
+        assert!(!take_show_request(&dir));
+        request_show(&dir).expect("write show request");
+        assert!(take_show_request(&dir));
+        assert!(!take_show_request(&dir), "a request is consumed once");
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn data_dir_precedence_cli_over_env_over_default() {

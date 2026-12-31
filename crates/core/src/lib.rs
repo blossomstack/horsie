@@ -42,8 +42,9 @@ pub use metrics::{
     format_duration_secs,
 };
 pub use paths::{
-    CliOverrides, DATA_DIR_ENV, DB_FILENAME, DEFAULT_WINDOW_TITLE, InstanceConfig,
-    InstancePidGuard, LEGACY_DATA_DIR_ENV, LEGACY_DB_FILENAME, LEGACY_WINDOW_TITLE_ENV,
+    CliOverrides, DATA_DIR_ENV, DB_FILENAME, DEFAULT_WINDOW_TITLE, INSTANCE_LOCK_FILENAME,
+    InstanceConfig, InstanceLock, InstancePidGuard, LEGACY_DATA_DIR_ENV, SHOW_REQUEST_FILENAME,
+    TRAY_COMMAND_REQUEST_FILENAME, request_show, take_show_request, take_tray_command_request, LEGACY_DB_FILENAME, LEGACY_WINDOW_TITLE_ENV,
     PID_FILENAME, SHUTDOWN_REQUEST_FILENAME, WINDOW_TITLE_ENV, clear_graceful_shutdown_request,
     data_dir, expand_and_normalize_path, has_graceful_shutdown_request, parse_cli_overrides,
     pid_file_path, read_pid_file, remove_pid_file, resolve_data_dir, resolve_data_dir_with,
