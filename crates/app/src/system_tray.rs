@@ -12,9 +12,13 @@ pub fn mark_allow_quit() {
     ALLOW_QUIT.store(true, Ordering::SeqCst);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
+    /// Linux: "Show" from the tray with the host's XDG activation token, which Wayland
+    /// compositors (Mutter, KWin) require before they raise and focus the window.
+    #[cfg(target_os = "linux")]
+    ShowWindowWithActivationToken(String),
     OpenQuickSwitcher,
     NewSession,
     OpenSettings,
@@ -25,10 +29,17 @@ pub enum TrayCommand {
 const SUPER_SHIFT_J: &str = "Win+Shift+J";
 #[cfg(not(target_os = "windows"))]
 const SUPER_SHIFT_J: &str = "Super+Shift+J";
+// Super+Space / Win+Space switch input sources on GNOME and Windows, and the Shift variant
+// switches back; Ctrl+Space toggles many input methods (IBus, Fcitx, Windows IMEs); Alt+Space
+// opens the window menu. They stay selectable, labelled.
 #[cfg(target_os = "windows")]
-const SUPER_SHIFT_SPACE: &str = "Win+Shift+Space";
+const SUPER_SHIFT_SPACE: &str = "Win+Shift+Space (may clash with input switching)";
 #[cfg(not(target_os = "windows"))]
-const SUPER_SHIFT_SPACE: &str = "Super+Shift+Space";
+const SUPER_SHIFT_SPACE: &str = "Super+Shift+Space (may clash with input switching)";
+#[cfg(target_os = "windows")]
+const SUPER_SHIFT_SPACE_BADGE: &str = "Win+Shift+Space";
+#[cfg(not(target_os = "windows"))]
+const SUPER_SHIFT_SPACE_BADGE: &str = "Super+Shift+Space";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -57,9 +68,15 @@ impl GlobalHotkeyPreset {
         use crate::platform_ui::shortcut;
         match self {
             Self::CmdShiftJ => shortcut("⌘⇧J (Cmd+Shift+J)", SUPER_SHIFT_J),
-            Self::OptionSpace => shortcut("⌥Space (Option+Space)", "Alt+Space"),
+            Self::OptionSpace => shortcut(
+                "⌥Space (Option+Space)",
+                "Alt+Space (clashes with the window menu)",
+            ),
             Self::CmdShiftSpace => shortcut("⌘⇧Space (Cmd+Shift+Space)", SUPER_SHIFT_SPACE),
-            Self::CtrlSpace => shortcut("⌃Space (Ctrl+Space)", "Ctrl+Space"),
+            Self::CtrlSpace => shortcut(
+                "⌃Space (Ctrl+Space)",
+                "Ctrl+Space (may clash with input methods)",
+            ),
             Self::Disabled => "Disabled",
         }
     }
@@ -69,7 +86,7 @@ impl GlobalHotkeyPreset {
         match self {
             Self::CmdShiftJ => shortcut("⌘⇧J", SUPER_SHIFT_J),
             Self::OptionSpace => shortcut("⌥Space", "Alt+Space"),
-            Self::CmdShiftSpace => shortcut("⌘⇧Space", SUPER_SHIFT_SPACE),
+            Self::CmdShiftSpace => shortcut("⌘⇧Space", SUPER_SHIFT_SPACE_BADGE),
             Self::CtrlSpace => shortcut("⌃Space", "Ctrl+Space"),
             Self::Disabled => "Off",
         }
@@ -646,8 +663,8 @@ mod desktop {
         let _ = preset;
     }
 
-    /// Windows hides the window (it stays reachable from the tray); Linux minimizes it, as
-    /// GPUI has no unmap there.
+    /// Windows hides the window (it stays reachable from the tray).
+    #[cfg(not(target_os = "linux"))]
     pub fn hide_main_windows() {
         defer_with_main_window(|window| {
             #[cfg(target_os = "windows")]
@@ -657,11 +674,62 @@ mod desktop {
         });
     }
 
+    /// Linux minimizes the window, as GPUI has no unmap there. Compositors that don't minimize
+    /// (sway, Hyprland, i3, …) would leave a close that does nothing, so the app quits instead:
+    /// right away when the compositor says it can't minimize (xdg-shell `wm_capabilities`),
+    /// or when the window still has focus shortly after the request.
+    #[cfg(target_os = "linux")]
+    pub fn hide_main_windows() {
+        let Some((cx, handle)) = MAIN_WINDOW.with(|slot| slot.borrow().clone()) else {
+            return;
+        };
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let minimizing = cx
+                .update_window(handle, |_, window, _| {
+                    let can_minimize = window.window_controls().minimize;
+                    if can_minimize {
+                        window.minimize_window();
+                    }
+                    can_minimize
+                })
+                .unwrap_or(false);
+            if minimizing {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(750))
+                    .await;
+                let still_focused = cx
+                    .update_window(handle, |_, window, _| window.is_window_active())
+                    .unwrap_or(false);
+                if !still_focused {
+                    return;
+                }
+                tracing::info!("window close: the compositor ignored minimize; quitting");
+            } else {
+                tracing::info!("window close: the compositor can't minimize windows; quitting");
+            }
+            send(TrayCommand::Quit);
+        })
+        .detach();
+    }
+
     pub fn show_main_windows() {
         defer_with_main_window(|window| {
             #[cfg(target_os = "windows")]
             super::windows_tray::show_window(window);
             window.activate_window();
+        });
+    }
+
+    /// Wayland only raises and focuses a window for a valid XDG activation token (GPUI's own
+    /// `activate` has no input serial to get one from a tray click). Falls back to the
+    /// plain activation on X11 or when the token can't be used.
+    #[cfg(target_os = "linux")]
+    pub fn show_main_windows_with_activation_token(token: String) {
+        defer_with_main_window(move |window| {
+            if let Err(err) = super::wayland_activation::activate(window, &token) {
+                tracing::debug!(reason = %err, "activation token not used");
+                window.activate_window();
+            }
         });
     }
 
@@ -690,7 +758,8 @@ mod desktop {
 }
 
 /// Global quick-switcher hotkey on X11 and Windows via `global-hotkey` (macOS uses Carbon
-/// above). Wayland has no global key grabs for X11 clients, so it is marked unsupported.
+/// above). Wayland has no global key grabs (that needs the GlobalShortcuts portal), so it is
+/// marked unsupported there.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod hotkey {
     use super::desktop::{send, set_hotkey_note};
@@ -713,7 +782,8 @@ mod hotkey {
 
     /// Cmd maps to Super and Option to Alt, matching the labels off macOS.
     pub(super) fn hotkey_for(preset: GlobalHotkeyPreset) -> Option<HotKey> {
-        let super_shift = Modifiers::SUPER | Modifiers::SHIFT;
+        // META is the Super/Windows key (`SUPER` is the deprecated alias).
+        let super_shift = Modifiers::META | Modifiers::SHIFT;
         match preset {
             GlobalHotkeyPreset::CmdShiftJ => Some(HotKey::new(Some(super_shift), Code::KeyJ)),
             GlobalHotkeyPreset::OptionSpace => Some(HotKey::new(Some(Modifiers::ALT), Code::Space)),
@@ -725,8 +795,9 @@ mod hotkey {
         }
     }
 
-    /// A Wayland session: `XDG_SESSION_TYPE=wayland` or a `WAYLAND_DISPLAY`. The app itself
-    /// runs through XWayland there, where X11 key grabs only see keys sent to X11 windows.
+    /// A Wayland session: `XDG_SESSION_TYPE=wayland` or a `WAYLAND_DISPLAY`. GPUI then runs
+    /// as a native Wayland client, and `global-hotkey`'s X11 grabs (through XWayland, if any)
+    /// would only see keys typed into other X11 windows.
     pub(super) fn is_wayland_session(
         xdg_session_type: Option<&str>,
         wayland_display: Option<&str>,
@@ -808,7 +879,7 @@ mod hotkey {
 
         #[test]
         fn presets_map_cmd_to_super_and_option_to_alt() {
-            let super_shift = Modifiers::SUPER | Modifiers::SHIFT;
+            let super_shift = Modifiers::META | Modifiers::SHIFT;
             assert_eq!(
                 hotkey_for(GlobalHotkeyPreset::CmdShiftJ),
                 Some(HotKey::new(Some(super_shift), Code::KeyJ))
@@ -961,10 +1032,21 @@ mod linux_tray {
     fn menu_item(label: String, cmd: TrayCommand) -> ksni::MenuItem<HorsieTray> {
         ksni::menu::StandardItem {
             label,
-            activate: Box::new(move |_: &mut HorsieTray, _| send(cmd)),
+            activate: Box::new(move |_: &mut HorsieTray, token| match cmd {
+                TrayCommand::ShowWindow => send(show_command(token)),
+                _ => send(cmd.clone()),
+            }),
             ..Default::default()
         }
         .into()
+    }
+
+    /// "Show" carries the host's XDG activation token when it sent one (Wayland hosts do).
+    pub(super) fn show_command(xdg_token: Option<String>) -> TrayCommand {
+        match xdg_token.filter(|t| !t.is_empty()) {
+            Some(token) => TrayCommand::ShowWindowWithActivationToken(token),
+            None => TrayCommand::ShowWindow,
+        }
     }
 
     impl ksni::Tray for HorsieTray {
@@ -1000,8 +1082,8 @@ mod linux_tray {
             "99".into()
         }
 
-        fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
-            send(TrayCommand::ShowWindow);
+        fn activate(&mut self, _x: i32, _y: i32, xdg_token: Option<String>) {
+            send(show_command(xdg_token));
         }
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -1291,6 +1373,105 @@ mod windows_tray {
             }
         }
     }
+}
+
+/// `xdg_activation_v1.activate(token, surface)` for the main window, on GPUI's own libwayland
+/// connection (reached through raw-window-handle) with a private event queue, since GPUI has
+/// no API to activate an existing window with an outside token.
+#[cfg(target_os = "linux")]
+mod wayland_activation {
+    use gpui::Window;
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    use wayland_backend::client::{Backend, ObjectId};
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{wl_registry, wl_surface::WlSurface};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::{
+        self, XdgActivationV1,
+    };
+
+    struct State;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<XdgActivationV1, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &XdgActivationV1,
+            _: xdg_activation_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    pub fn activate(window: &Window, token: &str) -> Result<(), String> {
+        let display = HasDisplayHandle::display_handle(window)
+            .map_err(|e| e.to_string())?
+            .as_raw();
+        let surface = HasWindowHandle::window_handle(window)
+            .map_err(|e| e.to_string())?
+            .as_raw();
+        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) =
+            (display, surface)
+        else {
+            return Err("not a Wayland window".into());
+        };
+        // SAFETY: GPUI's live `wl_display`; a foreign display is not disconnected on drop.
+        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+        let conn = Connection::from_backend(backend);
+        let (globals, queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
+        let activation: XdgActivationV1 = globals
+            .bind(&queue.handle(), 1..=1, ())
+            .map_err(|e| e.to_string())?;
+        // SAFETY: the window's live `wl_surface` proxy, owned by GPUI on this connection.
+        let surface_id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.surface.as_ptr().cast()) }
+                .map_err(|e| e.to_string())?;
+        let surface = WlSurface::from_id(&conn, surface_id).map_err(|e| e.to_string())?;
+        activation.activate(token.to_string(), &surface);
+        activation.destroy();
+        conn.flush().map_err(|e| e.to_string())?;
+        tracing::info!("raised the window with the tray's XDG activation token");
+        Ok(())
+    }
+}
+
+/// Raises the window with the tray host's XDG activation token (Linux / Wayland).
+#[cfg(target_os = "linux")]
+pub fn show_main_windows_with_activation_token(token: String) {
+    desktop::show_main_windows_with_activation_token(token);
+}
+
+/// Smoke-test hook (`HORSIE_TEST_HOOKS=1`, `horsie.tray-command`): runs a tray command by name
+/// exactly as the tray menu would. Off macOS only; safe from any thread.
+pub fn inject_tray_command(name: &str) {
+    let cmd = match name {
+        "show" => TrayCommand::ShowWindow,
+        "quick_switcher" => TrayCommand::OpenQuickSwitcher,
+        "new_session" => TrayCommand::NewSession,
+        "settings" => TrayCommand::OpenSettings,
+        "quit" => TrayCommand::Quit,
+        other => {
+            tracing::warn!(command = %other, "unknown tray command");
+            return;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    desktop::send(cmd);
+    #[cfg(target_os = "macos")]
+    tracing::warn!(?cmd, "tray command hook is not available on macOS");
 }
 
 pub fn init_system_tray(

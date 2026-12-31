@@ -39,6 +39,12 @@ uuid.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 global-hotkey = "0.11"
 ksni = { version = "0.4", features = ["ayatana"] }
+# Raising the window on Wayland with the tray's XDG activation token, on gpui's own
+# libwayland connection (all already in the tree through gpui).
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey = "0.11"

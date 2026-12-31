@@ -3344,6 +3344,10 @@ impl TiApp {
                     TrayCommand::ShowWindow => {
                         show_main_windows();
                     }
+                    #[cfg(target_os = "linux")]
+                    TrayCommand::ShowWindowWithActivationToken(token) => {
+                        crate::system_tray::show_main_windows_with_activation_token(token);
+                    }
                     TrayCommand::OpenQuickSwitcher => {
                         app.open_floating_quick_switcher(cx);
                     }
@@ -3356,6 +3360,7 @@ impl TiApp {
                         show_main_windows();
                     }
                     TrayCommand::Quit => {
+                        tracing::info!("tray: quit");
                         app.flush_drafts_now();
                         horsie_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
@@ -3389,14 +3394,29 @@ impl TiApp {
         // Graceful shutdown file watcher (`<data_dir>/ti.shutdown`).
         // All background scheduler / working-hours / inbox digest / idle autocompact loops
         // run strictly inside `ti-server` (`ServerState::spawn_background_loops`).
+        // Also `<data_dir>/horsie.show`, written by a second launch (single instance,
+        // #HorsieDev/213), and, with HORSIE_TEST_HOOKS=1, `horsie.tray-command` for the smoke
+        // test to drive tray commands.
         let shutdown_data_dir = data_dir.clone();
         let (shutdown_tx, mut shutdown_rx) = futures_mpsc::unbounded::<()>();
+        let (show_tx, mut show_rx) = futures_mpsc::unbounded::<()>();
+        let test_hooks = std::env::var("HORSIE_TEST_HOOKS").is_ok_and(|v| v == "1");
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let current_pid = std::process::id();
             loop {
                 ticker.tick().await;
+                if horsie_core::take_show_request(&shutdown_data_dir) {
+                    tracing::info!("show request from a second launch: showing the main window");
+                    let _ = show_tx.unbounded_send(());
+                }
+                if test_hooks
+                    && let Some(name) = horsie_core::take_tray_command_request(&shutdown_data_dir)
+                {
+                    tracing::info!(command = %name, "test hook: tray command");
+                    crate::system_tray::inject_tray_command(&name);
+                }
                 if horsie_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
                     && shutdown_tx.unbounded_send(()).is_err()
                 {
@@ -3404,6 +3424,12 @@ impl TiApp {
                 }
             }
         });
+        cx.spawn_in(window, async move |_this, _cx| {
+            while show_rx.next().await.is_some() {
+                show_main_windows();
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             while shutdown_rx.next().await.is_some() {
                 let _ = this.update_in(cx, |app, _window, cx| {
@@ -23046,9 +23072,9 @@ impl TiApp {
                                 .text_color(theme.muted_foreground)
                                 .child(if crate::system_tray::tray_available() {
                                     if cfg!(target_os = "windows") {
-                                        "Closing the window hides Horsie to the system tray. Press Ctrl+Q to quit."
+                                        "Closing the window hides Horsie to the system tray; bring it back from the tray icon or by launching Horsie again. Press Ctrl+Q to quit."
                                     } else {
-                                        "Closing the window minimizes Horsie; reopen it from the tray icon. Press Ctrl+Q to quit."
+                                        "Closing the window minimizes Horsie (or quits, if the desktop can't minimize); reopen it from the tray icon or by launching Horsie again. Press Ctrl+Q to quit."
                                     }
                                 } else {
                                     "No system tray is available, so closing the window quits Horsie."

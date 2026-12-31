@@ -469,9 +469,12 @@ mod macos {
 const APP_IDENTIFIER: &str = "com.blossomstack.horsie";
 
 /// The `userInfo` of a notification, carried in GPUI's notification tag (the only field that
-/// comes back on a click) as `{"info": [[key, value], …]}`. The tag is deterministic: a
-/// repeat for the same space, session, request and event replaces the earlier notification
-/// instead of piling up (GPUI's Windows backend keeps every live toast by tag).
+/// comes back on a click) as `{"info": [[key, value], …]}`. The tag is deterministic. On
+/// Windows a repeat for the same space, session, request and event replaces the earlier toast
+/// (GPUI keeps every live toast by tag, so unique tags would pile up). On Linux GPUI doesn't
+/// send the tag to the notification server, so repeats don't replace there, and each shown
+/// notification holds a thread and a D-Bus connection until it closes (tracked on
+/// #HorsieDev/213).
 #[cfg(any(not(target_os = "macos"), test))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn encode_click_tag(user_info: &[(String, String)]) -> String {
