@@ -411,6 +411,47 @@ enum GateDecision {
     RequireApproval(String),
 }
 
+/// Claude Code tools (lower-cased) that take no local path or shell command, so the gate can
+/// judge them without its Unix path policy.
+const PATH_FREE_TOOLS: &[&str] = &[
+    "webfetch",
+    "websearch",
+    "todowrite",
+    "todoread",
+    "exitplanmode",
+    "enterplanmode",
+    "askuserquestion",
+    "bashoutput",
+    "killshell",
+    "killbash",
+    "task",
+    "agent",
+    "subagent",
+    "skill",
+    "slashcommand",
+    "listmcpresourcestool",
+    "readmcpresourcetool",
+];
+
+/// Off Unix (#HorsieDev/211) the gate's path and shell policy can't be trusted: `C:\`, `\\?\`
+/// and mixed `\`/`/` paths are misjudged, and commands that must be blocked were allowed. Until
+/// a Windows path policy exists (phase 2), block every tool that takes a path or a command. This
+/// is an allowlist, so tools the gate doesn't know (e.g. Claude Code's PowerShell tool) are
+/// blocked too.
+fn non_unix_fail_closed(tool_name: &str) -> Option<GateDecision> {
+    if !horsie_core::policy::path_policy_unsupported() {
+        return None;
+    }
+    let lower = tool_name.to_ascii_lowercase();
+    if lower.starts_with("mcp__") || PATH_FREE_TOOLS.contains(&lower.as_str()) {
+        return None;
+    }
+    Some(GateDecision::Block(format!(
+        "'{tool_name}' is blocked by the Horsie gate on this OS: {}.",
+        horsie_core::policy::NON_UNIX_PATH_POLICY_REASON
+    )))
+}
+
 fn canonical_dir(path: &Path) -> PathBuf {
     resolve_path(path, ".")
 }
@@ -558,6 +599,9 @@ fn evaluate_maintainer_tool_call(
     tool_input: &Value,
     effective_cwd: &Path,
 ) -> GateDecision {
+    if let Some(decision) = non_unix_fail_closed(tool_name) {
+        return decision;
+    }
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
         "agent" | "task" | "subagent" => GateDecision::Block(
@@ -708,6 +752,9 @@ fn evaluate_regular_session_tool_call(
     tool_input: &Value,
     effective_cwd: &Path,
 ) -> GateDecision {
+    if let Some(decision) = non_unix_fail_closed(tool_name) {
+        return decision;
+    }
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
         "write" | "edit" | "multiedit" | "notebookedit" => {
@@ -5655,6 +5702,105 @@ mod tests {
             )
             .await;
         assert!(root_db_res.is_err(), "Horsie root bot must not mutate ti.db");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #HorsieDev/211: runs on every OS. The Windows test job (run 53015907327) showed these exact
+    /// calls ALLOWED there before the gate failed closed off Unix. Every OS must deny them; off
+    /// Unix the reason must say the Windows path policy is missing.
+    #[tokio::test]
+    async fn gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix() {
+        let dir = make_temp_dir("ti-cc-gate-fail-closed");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("create space b");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("ensure bot a");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("ensure bot b");
+        let session = store
+            .create_session_in_space(&space_a.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+
+        let ws_a = store.workspace_dir(&space_a.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        let own_bin = bot_a.bot_dir.join("bin");
+        let own_script = own_bin.join("ops").join("worker-logs.sh");
+        let foreign_script = bot_b.bot_dir.join("bin").join("ops").join("worker-logs.sh");
+        for script in [&own_script, &foreign_script] {
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(script, "#!/bin/sh\necho logs\n").unwrap();
+        }
+        let canonical_data = std::fs::canonicalize(&dir).unwrap();
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session.id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&session.id, &ws_a, PermissionMode::FullAuto, true);
+        let run = |tool: &'static str, input: Value| {
+            let gate = &gate;
+            let cfg = &cfg;
+            let ws = ws_a.clone();
+            async move {
+                let mut payload = json!({ "tool_name": tool, "tool_input": input });
+                payload["cwd"] = json!(ws.to_string_lossy());
+                gate.evaluate(&payload, cfg, CancellationToken::new()).await
+            }
+        };
+
+        let bash_cmds = [
+            format!("sqlite3 {} \"DROP TABLE spaces\"", dir.join("ti.db").display()),
+            format!("BIN={}; echo hi > $BIN/evil.sh", own_bin.display()),
+            format!("BIN={}; echo x > \"${{BIN%}}/evil.sh\"", own_bin.display()),
+            format!("sed -i 's/a/b/' {}", own_script.display()),
+            format!("cat {}/b\\in/ops/worker-logs.sh", bot_b.bot_dir.display()),
+            format!(
+                "cd {}; cd /nonexistent-s180; echo '{{}}' > settings.json",
+                canonical_data.display()
+            ),
+        ];
+        let mut calls: Vec<(&'static str, Value)> = bash_cmds
+            .iter()
+            .map(|cmd| ("Bash", json!({ "command": cmd })))
+            .collect();
+        calls.push((
+            "Write",
+            json!({ "file_path": dir.join("settings.json").to_string_lossy(), "content": "{}" }),
+        ));
+        calls.push(("Read", json!({ "file_path": foreign_script.to_string_lossy() })));
+
+        for (tool, input) in calls {
+            let res = run(tool, input.clone()).await;
+            let Err(reason) = res else {
+                panic!("{tool} {input} MUST be denied on every OS");
+            };
+            if horsie_core::policy::path_policy_unsupported() {
+                assert!(
+                    reason.contains(horsie_core::policy::NON_UNIX_PATH_POLICY_REASON),
+                    "{tool} {input}: expected the fail-closed reason, got: {reason}"
+                );
+            }
+        }
+
+        // Path-free tools still work everywhere; unknown path-taking tools fail closed off Unix.
+        assert!(run("WebSearch", json!({ "query": "rust" })).await.is_ok());
+        if horsie_core::policy::path_policy_unsupported() {
+            for (tool, input) in [
+                ("PowerShell", json!({ "command": "Get-ChildItem" })),
+                ("Bash", json!({ "command": "ls" })),
+                ("Read", json!({ "file_path": ws_a.join("README.md").to_string_lossy() })),
+            ] {
+                let res = run(tool, input.clone()).await;
+                assert!(res.is_err(), "{tool} {input} must fail closed off Unix");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
