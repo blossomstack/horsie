@@ -189,6 +189,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
     pub server: ServerConnectionConfig,
 }
 
@@ -199,6 +201,7 @@ impl Default for AppSettings {
             global_hotkey: GlobalHotkeyPreset::default(),
             desktop_notifications_enabled: true,
             onboarding_completed: false,
+            sidebar_collapsed: false,
             server: ServerConnectionConfig::default(),
         }
     }
@@ -243,6 +246,7 @@ mod tests {
         assert_eq!(parsed.theme, "light");
         assert_eq!(parsed.global_hotkey, GlobalHotkeyPreset::CmdShiftJ);
         assert!(parsed.desktop_notifications_enabled);
+        assert!(!parsed.sidebar_collapsed);
         assert_eq!(parsed.server, ServerConnectionConfig::default());
         assert_eq!(parsed.server.mode, ServerMode::Local);
     }
@@ -252,6 +256,7 @@ mod tests {
         let dir = temp_dir("server");
         let mut settings = AppSettings::default();
         settings.theme = "light".to_string();
+        settings.sidebar_collapsed = true;
         settings.server = ServerConnectionConfig {
             mode: ServerMode::Remote,
             remote_url: "http://100.64.0.10:7420".to_string(),
@@ -262,6 +267,7 @@ mod tests {
 
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.theme, "light");
+        assert!(loaded.sidebar_collapsed);
         assert_eq!(loaded.server.mode, ServerMode::Remote);
         assert_eq!(loaded.server.remote_url, "http://100.64.0.10:7420");
         assert_eq!(loaded.server.remote_token.as_deref(), Some("ti_secret_token"));

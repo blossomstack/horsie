@@ -131,6 +131,8 @@ actions!(
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
+        ToggleSidebar,
+        ToggleRightSidebar,
         NextSpace,
         PrevSpace,
         SwitchSpace1,
@@ -1691,6 +1693,8 @@ pub struct TiApp {
     subagent_scroll_handle: ScrollHandle,
     subagent_panel_width: f32,
     resizing_subagent_panel: bool,
+    sidebar_collapsed: bool,
+    subagent_panel_collapsed: bool,
 
     // Bots (persistent background agents scoped to a space)
     bots: Vec<BotMeta>,
@@ -1946,6 +1950,8 @@ impl TiApp {
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-m", MinimizeWindow, None),
             KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+            KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-b", ToggleRightSidebar, None),
         ];
         #[cfg(not(target_os = "macos"))]
         let app_keys = [
@@ -1955,6 +1961,8 @@ impl TiApp {
             KeyBinding::new("ctrl-w", CloseWindow, None),
             KeyBinding::new("alt-f9", MinimizeWindow, None),
             KeyBinding::new("f11", ToggleFullScreen, None),
+            KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-shift-b", ToggleRightSidebar, None),
         ];
         cx.bind_keys(app_keys);
         cx.bind_keys([
@@ -2002,6 +2010,9 @@ impl TiApp {
                 MenuItem::action("Close Window", CloseWindow),
             ]),
             Menu::new("View").items([
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Right Panel", ToggleRightSidebar),
+                MenuItem::separator(),
                 MenuItem::action("Toggle Full Screen", ToggleFullScreen),
                 MenuItem::separator(),
                 MenuItem::action("Next Space", NextSpace),
@@ -2050,6 +2061,8 @@ impl TiApp {
                 }
             });
         }
+
+        let initial_sidebar_collapsed = AppSettings::load(&data_dir).sidebar_collapsed;
         // 3 lines tall by default, grows up to 8 lines
         let composer_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -3748,6 +3761,8 @@ impl TiApp {
             subagent_scroll_handle: ScrollHandle::new(),
             subagent_panel_width: 460.0,
             resizing_subagent_panel: false,
+            sidebar_collapsed: initial_sidebar_collapsed,
+            subagent_panel_collapsed: false,
             bots,
             active_bot,
             settings_bot_id: None,
@@ -6770,6 +6785,7 @@ impl TiApp {
         let active_idx = pv.active_section_index;
         let active_section = pv.active_section().cloned();
         let updated_banner = pv.updated_banner_version;
+        let toc_collapsed = pv.toc_collapsed;
         let qa_open = pv.qa_panel_open;
         let qa_chip = pv.qa_context_chip.clone();
         let qa_messages = pv.qa_messages.clone();
@@ -7260,9 +7276,37 @@ impl TiApp {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
+                    .items_center()
+                    .gap_2()
                     .child(
+                        Button::new("page-viewer-toggle-toc")
+                            .ghost()
+                            .xsmall()
+                            .icon(if toc_collapsed {
+                                gpui_kit::assets::IconName::PanelLeftOpen
+                            } else {
+                                gpui_kit::assets::IconName::PanelLeftClose
+                            })
+                            .tooltip(if toc_collapsed {
+                                "Show sections sidebar"
+                            } else {
+                                "Hide sections sidebar"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut pv) = this.active_page_viewer {
+                                    pv.toc_collapsed = !pv.toc_collapsed;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
                         div()
                             .flex()
                             .items_center()
@@ -7344,6 +7388,7 @@ impl TiApp {
                                 .child(page.summary.clone()),
                         )
                     }),
+                ),
             )
             .child(
                 div()
@@ -7403,7 +7448,7 @@ impl TiApp {
                             .w_full()
                             .flex()
                             .overflow_hidden()
-                            .child(left_rail)
+                            .when(!toc_collapsed, |el| el.child(left_rail))
                             .child(center_pane)
                             .when(qa_open, |el| el.child(qa_pane)),
                     ),
@@ -10540,7 +10585,11 @@ impl TiApp {
         }
     }
 
-    fn render_user_inbox_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_user_inbox_view(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let visible_items: Vec<UserInboxItem> = self
             .user_inbox
@@ -10562,7 +10611,8 @@ impl TiApp {
         let now_utc = chrono::Utc::now();
 
         let header = div()
-            .px_5()
+            .pl(self.detail_header_pl(window))
+            .pr_5()
             .py_3()
             .min_h(px(52.0))
             .bg(theme.background)
@@ -10579,6 +10629,12 @@ impl TiApp {
                     .items_center()
                     .gap_2p5()
                     .flex_wrap()
+                    .child(self.render_detail_header_leading(
+                        "inbox-collapsed-drag-inset",
+                        "inbox-toggle-sidebar-btn",
+                        window,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -12011,7 +12067,11 @@ impl TiApp {
         )
     }
 
-    fn render_comms_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_comms_view(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let visible_items: Vec<CommsFeedItem> = self
             .comms
@@ -12029,7 +12089,8 @@ impl TiApp {
         let is_sending = self.comms.sending;
 
         let header = div()
-            .px_5()
+            .pl(self.detail_header_pl(window))
+            .pr_5()
             .py_3()
             .min_h(px(52.0))
             .bg(theme.background)
@@ -12046,6 +12107,12 @@ impl TiApp {
                     .items_center()
                     .gap_2p5()
                     .flex_wrap()
+                    .child(self.render_detail_header_leading(
+                        "comms-collapsed-drag-inset",
+                        "comms-toggle-sidebar-btn",
+                        window,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -14645,6 +14712,7 @@ impl TiApp {
                 .desktop_notifications_enabled
                 .load(std::sync::atomic::Ordering::Relaxed),
             onboarding_completed: existing_local.onboarding_completed,
+            sidebar_collapsed: self.sidebar_collapsed,
             server: self.server_config.clone(),
         };
         match settings.save(&self.data_dir) {
@@ -16353,6 +16421,7 @@ impl TiApp {
             let sub_meta = from_api_session(view.session);
             let messages: Vec<Message> = view.messages.into_iter().map(from_api_message).collect();
             self.active_subagent_session = Some(sub_meta);
+            self.subagent_panel_collapsed = false;
             self.subagent_messages = messages;
             self.subagent_scroll_handle.scroll_to_bottom();
             cx.notify();
@@ -16370,6 +16439,7 @@ impl TiApp {
         self.active_subagent_session = None;
         self.subagent_messages.clear();
         self.resizing_subagent_panel = false;
+        self.subagent_panel_collapsed = false;
     }
 
     fn active_server_url(&self) -> String {
@@ -17497,6 +17567,140 @@ impl TiApp {
             .into_any_element()
     }
 
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut pv) = self.active_page_viewer {
+            pv.toc_collapsed = !pv.toc_collapsed;
+            cx.notify();
+            return;
+        }
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.sidebar_collapsed = self.sidebar_collapsed;
+        let _ = persisted.save(&self.data_dir);
+        cx.notify();
+    }
+
+    fn toggle_right_sidebar(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut pv) = self.active_page_viewer {
+            pv.qa_panel_open = !pv.qa_panel_open;
+            cx.notify();
+            return;
+        }
+        if self.active_subagent_session.is_some()
+            && matches!(self.active_view, ActiveView::Chat | ActiveView::Bot)
+        {
+            self.subagent_panel_collapsed = !self.subagent_panel_collapsed;
+            if self.subagent_panel_collapsed {
+                self.resizing_subagent_panel = false;
+            }
+            cx.notify();
+        }
+    }
+
+    fn render_sidebar_toggle_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (icon, tooltip) = if self.sidebar_collapsed {
+            #[cfg(target_os = "macos")]
+            let tip = "Show sidebar (⌘B)";
+            #[cfg(not(target_os = "macos"))]
+            let tip = "Show sidebar (Ctrl+B)";
+            (gpui_kit::assets::IconName::PanelLeftOpen, tip)
+        } else {
+            #[cfg(target_os = "macos")]
+            let tip = "Hide sidebar (⌘B)";
+            #[cfg(not(target_os = "macos"))]
+            let tip = "Hide sidebar (Ctrl+B)";
+            (gpui_kit::assets::IconName::PanelLeftClose, tip)
+        };
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(icon)
+            .tooltip(tooltip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+    }
+
+    /// Leading traffic-light clearance (when collapsed on macOS windowed mode) + sidebar toggle button.
+    fn render_detail_header_leading(
+        &self,
+        drag_id: &'static str,
+        toggle_id: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let traffic_light_inset = macos_collapsed_header_left_inset(
+            cfg!(target_os = "macos"),
+            window.is_fullscreen(),
+            self.sidebar_collapsed,
+        );
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .when(traffic_light_inset > 0.0, |el| {
+                el.child(
+                    div()
+                        .id(drag_id)
+                        .w(px(traffic_light_inset))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        }),
+                )
+            })
+            .child(self.render_sidebar_toggle_button(toggle_id, cx))
+    }
+
+    fn detail_header_pl(&self, window: &Window) -> Pixels {
+        let traffic_light_inset = macos_collapsed_header_left_inset(
+            cfg!(target_os = "macos"),
+            window.is_fullscreen(),
+            self.sidebar_collapsed,
+        );
+        if traffic_light_inset > 0.0 {
+            px(0.0)
+        } else {
+            px(DETAIL_HEADER_DEFAULT_LEFT_INSET)
+        }
+    }
+
+    fn render_subagent_reexpand_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.active_subagent_session.is_none() || !self.subagent_panel_collapsed {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let tip = "Show subagent panel (⌘⇧B)";
+        #[cfg(not(target_os = "macos"))]
+        let tip = "Show subagent panel (Ctrl+Shift+B)";
+        Some(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(gpui_kit::assets::IconName::PanelRightOpen)
+                .label("Subagent")
+                .tooltip(tip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.subagent_panel_collapsed = false;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// Column 1 — Global Rail (~200px): HQ entries (`Horsie`, `Inbox`, `Comms`),
     /// always-visible non-root Spaces list with circular avatars, and bottom Settings trigger.
     fn render_global_rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -17858,7 +18062,11 @@ impl TiApp {
                             .gap_0p5()
                             .children(non_root_spaces.into_iter().map(|space| {
                                 let is_selected = space.id == self.active_space_id
-                                    && should_show_space_rail(self.active_view, active_is_root);
+                                    && should_show_space_rail(
+                                        self.active_view,
+                                        active_is_root,
+                                        self.sidebar_collapsed,
+                                    );
                                 let sp_id = space.id.clone();
                                 let avatar_path = if space.id == self.active_space_id {
                                     self.bots
@@ -23457,17 +23665,45 @@ impl TiApp {
     }
 
     fn render_bot_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let Some(bot) = self.active_bot.clone() else {
             return div()
                 .flex_1()
                 .h_full()
+                .min_w_0()
+                .min_h_0()
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Select a bot from the sidebar or create a new one.")
+                .flex_col()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pl(self.detail_header_pl(window))
+                        .pr_5()
+                        .py_3()
+                        .min_h(px(52.0))
+                        .bg(theme.background)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.render_detail_header_leading(
+                            "bot-empty-collapsed-drag-inset",
+                            "bot-empty-toggle-sidebar-btn",
+                            window,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Select a bot from the sidebar or create a new one."),
+                )
                 .into_any_element();
         };
 
@@ -23534,7 +23770,8 @@ impl TiApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_5()
+                    .pl(self.detail_header_pl(window))
+                    .pr_5()
                     .py_3()
                     .min_h(px(52.0))
                     .bg(theme.background)
@@ -23552,6 +23789,12 @@ impl TiApp {
                             .items_center()
                             .gap_2()
                             .overflow_hidden()
+                            .child(self.render_detail_header_leading(
+                                "bot-collapsed-drag-inset",
+                                "bot-toggle-sidebar-btn",
+                                window,
+                                cx,
+                            ))
                             .child(render_bot_avatar(
                                 SharedString::from(format!("bot-header-avatar-{}", bot.id)),
                                 self.bot_avatar_path(&bot),
@@ -23671,6 +23914,10 @@ impl TiApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_bot_settings(window, cx);
                                     })),
+                            )
+                            .when_some(
+                                self.render_subagent_reexpand_button("bot-reexpand-subagent-btn", cx),
+                                |el, btn| el.child(btn),
                             ),
                     ),
             )
@@ -26527,8 +26774,12 @@ impl TiApp {
             .into_any_element()
     }
 
-    fn render_issues_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_issues_view(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let selected_issue = self
             .selected_issue_id
             .as_ref()
@@ -26568,7 +26819,8 @@ impl TiApp {
             // Top Kanban Toolbar
             .child(
                 div()
-                    .px_5()
+                    .pl(self.detail_header_pl(window))
+                    .pr_5()
                     .py_3()
                     .min_h(px(52.0))
                     .bg(theme.background)
@@ -26584,6 +26836,12 @@ impl TiApp {
                             .items_center()
                             .gap_2()
                             .min_w_0()
+                            .child(self.render_detail_header_leading(
+                                "issues-collapsed-drag-inset",
+                                "issues-toggle-sidebar-btn",
+                                window,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -29355,13 +29613,20 @@ impl TiApp {
         });
 
         let theme = cx.theme().clone();
-        let subagent_reserved = if self.active_subagent_session.is_some() {
+        let subagent_reserved = if subagent_panel_is_visible(
+            self.active_view,
+            self.active_subagent_session.is_some(),
+            self.subagent_panel_collapsed,
+        ) {
             px(self.subagent_panel_width + 4.0)
         } else {
             px(0.0)
         };
-        let left_rail_width =
-            px(active_left_rail_width(self.active_view, self.active_is_root()));
+        let left_rail_width = px(active_left_rail_width(
+            self.active_view,
+            self.active_is_root(),
+            self.sidebar_collapsed,
+        ));
         let timeline_width = window.viewport_size().width - left_rail_width - subagent_reserved;
         let timeline_side_padding = ((timeline_width - px(760.0)) / 2.0).max(px(24.0));
 
@@ -29376,7 +29641,8 @@ impl TiApp {
                 el.child(
                 // Minimal Chat Top Bar
                 div()
-                    .px_5()
+                    .pl(self.detail_header_pl(window))
+                    .pr_5()
                     .py_3()
                     .min_h(px(52.0))
                     .bg(theme.background)
@@ -29388,8 +29654,21 @@ impl TiApp {
                     .gap_3()
                     .child(
                         div()
-                            .group("session-title-bar")
                             .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.render_detail_header_leading(
+                                "chat-collapsed-drag-inset",
+                                "chat-toggle-sidebar-btn",
+                                window,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .group("session-title-bar")
+                                    .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -29488,6 +29767,7 @@ impl TiApp {
                                     .text_color(theme.muted_foreground)
                                     .child(header_meta),
                             ),
+                        ),
                     )
                     .child(
                         div()
@@ -29516,7 +29796,14 @@ impl TiApp {
                                         .text_color(gpui::Hsla::from(rgb(0xd29922)))
                                         .child("Running…"),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                self.render_subagent_reexpand_button(
+                                    "chat-reexpand-subagent-btn",
+                                    cx,
+                                ),
+                                |el, btn| el.child(btn),
+                            ),
                     ),
                 )
             })
@@ -30545,13 +30832,33 @@ impl TiApp {
                             ),
                     )
                     .child(
-                        Button::new("close-subagent-panel")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_subagent_panel(cx);
-                            })),
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("collapse-subagent-panel")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(gpui_kit::assets::IconName::PanelRightClose)
+                                    .tooltip("Collapse subagent panel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.subagent_panel_collapsed = true;
+                                        this.resizing_subagent_panel = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("close-subagent-panel")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close subagent panel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_subagent_panel(cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -32206,6 +32513,12 @@ impl Render for TiApp {
             .on_action(|_: &ToggleFullScreen, window, _| {
                 window.toggle_fullscreen();
             })
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightSidebar, _, cx| {
+                this.toggle_right_sidebar(cx);
+            }))
             .on_action(cx.listener(|this, _: &NextSpace, window, cx| {
                 this.switch_space_by_offset(1, window, cx);
             }))
@@ -32250,7 +32563,11 @@ impl Render for TiApp {
                 if this.resizing_subagent_panel {
                     let viewport_w: f32 = window.viewport_size().width.into();
                     let pointer_x: f32 = event.position.x.into();
-                    let left_rail = active_left_rail_width(this.active_view, this.active_is_root());
+                    let left_rail = active_left_rail_width(
+                        this.active_view,
+                        this.active_is_root(),
+                        this.sidebar_collapsed,
+                    );
                     let max_w = (viewport_w - left_rail - 320.0).clamp(280.0, 900.0);
                     let new_w = (viewport_w - pointer_x).clamp(280.0, max_w);
                     if (this.subagent_panel_width - new_w).abs() > 0.5 {
@@ -32289,17 +32606,24 @@ impl Render for TiApp {
                     .flex()
                     .child(self.render_settings_page(window, cx))
             } else {
-                let show_space_rail =
-                    should_show_space_rail(self.active_view, self.active_is_root());
+                let show_global_rail =
+                    should_show_global_rail(self.active_view, self.sidebar_collapsed);
+                let show_space_rail = should_show_space_rail(
+                    self.active_view,
+                    self.active_is_root(),
+                    self.sidebar_collapsed,
+                );
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
                     .flex()
-                    // Column 1 — Global Rail
-                    .child(self.render_global_rail(window, cx))
-                    // Column 2 — Space Elements (hidden on root Horsie chat, Inbox, Comms)
+                    // Column 1 — Global Rail (collapsible)
+                    .when(show_global_rail, |el| {
+                        el.child(self.render_global_rail(window, cx))
+                    })
+                    // Column 2 — Space Elements (hidden when collapsed, or on root Horsie chat, Inbox, Comms)
                     .when(show_space_rail, |el| el.child(self.render_space_rail(cx)))
                     // Column 3 — Detail Canvas
                     .child(
@@ -32318,17 +32642,23 @@ impl Render for TiApp {
                                     self.render_bot_view(window, cx).into_any_element()
                                 }
                                 ActiveView::Issues => {
-                                    self.render_issues_view(cx).into_any_element()
+                                    self.render_issues_view(window, cx).into_any_element()
                                 }
-                                ActiveView::Comms => self.render_comms_view(cx).into_any_element(),
+                                ActiveView::Comms => {
+                                    self.render_comms_view(window, cx).into_any_element()
+                                }
                                 ActiveView::UserInbox => {
-                                    self.render_user_inbox_view(cx).into_any_element()
+                                    self.render_user_inbox_view(window, cx).into_any_element()
                                 }
                                 ActiveView::Settings => unreachable!(),
                             }),
                     )
                     .when_some(
-                        if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
+                        if subagent_panel_is_visible(
+                            self.active_view,
+                            self.active_subagent_session.is_some(),
+                            self.subagent_panel_collapsed,
+                        ) {
                             self.active_subagent_session.clone()
                         } else {
                             None
@@ -34459,21 +34789,55 @@ const SPACE_RAIL_WIDTH: f32 = 230.0;
 /// Top drag inset reserved for native macOS traffic lights when windowed/zoomed.
 const MACOS_TRAFFIC_LIGHT_INSET: f32 = 38.0;
 
+/// Horizontal left inset on macOS windowed mode when the left sidebars are collapsed so the
+/// detail-header re-expand button clears the red/yellow/green traffic-light buttons.
+const MACOS_TRAFFIC_LIGHT_LEFT_INSET: f32 = 76.0;
+
+/// Default horizontal left padding (`px_5`) for detail view top headers.
+const DETAIL_HEADER_DEFAULT_LEFT_INSET: f32 = 20.0;
+
+/// Returns `true` when Column 1 (Global Rail) should be visible.
+fn should_show_global_rail(active_view: ActiveView, sidebar_collapsed: bool) -> bool {
+    active_view != ActiveView::Settings && !sidebar_collapsed
+}
+
 /// Returns `true` when Column 2 (Space Elements Rail) should be visible:
-/// only when a non-root space is selected and viewing space-scoped content.
-fn should_show_space_rail(active_view: ActiveView, active_is_root: bool) -> bool {
-    !active_is_root
+/// only when sidebars are expanded, a non-root space is selected, and viewing space-scoped content.
+fn should_show_space_rail(
+    active_view: ActiveView,
+    active_is_root: bool,
+    sidebar_collapsed: bool,
+) -> bool {
+    !sidebar_collapsed
+        && !active_is_root
         && matches!(
             active_view,
             ActiveView::Chat | ActiveView::Bot | ActiveView::Issues
         )
 }
 
+/// Returns `true` when the right-hand subagent inspector panel should be rendered.
+fn subagent_panel_is_visible(
+    active_view: ActiveView,
+    has_subagent: bool,
+    subagent_collapsed: bool,
+) -> bool {
+    has_subagent
+        && !subagent_collapsed
+        && matches!(active_view, ActiveView::Chat | ActiveView::Bot)
+}
+
 /// Total width of the visible left-hand navigation rail(s) for layout offset math.
-fn active_left_rail_width(active_view: ActiveView, active_is_root: bool) -> f32 {
+fn active_left_rail_width(
+    active_view: ActiveView,
+    active_is_root: bool,
+    sidebar_collapsed: bool,
+) -> f32 {
     if active_view == ActiveView::Settings {
         SETTINGS_SIDEBAR_WIDTH
-    } else if should_show_space_rail(active_view, active_is_root) {
+    } else if sidebar_collapsed {
+        0.0
+    } else if should_show_space_rail(active_view, active_is_root, false) {
         GLOBAL_RAIL_WIDTH + SPACE_RAIL_WIDTH
     } else {
         GLOBAL_RAIL_WIDTH
@@ -34497,12 +34861,27 @@ fn macos_top_drag_inset(is_macos: bool, is_fullscreen: bool) -> f32 {
     }
 }
 
+/// Horizontal left clearance in detail headers when the left sidebars are collapsed on macOS
+/// windowed mode, preventing the re-expand toggle button from overlapping traffic lights.
+fn macos_collapsed_header_left_inset(
+    is_macos: bool,
+    is_fullscreen: bool,
+    sidebar_collapsed: bool,
+) -> f32 {
+    if is_macos && !is_fullscreen && sidebar_collapsed {
+        MACOS_TRAFFIC_LIGHT_LEFT_INSET
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod shell_layout_tests {
     use super::{
-        ActiveView, GLOBAL_RAIL_WIDTH, MACOS_TRAFFIC_LIGHT_INSET, SETTINGS_SIDEBAR_WIDTH,
-        SPACE_RAIL_WIDTH, active_left_rail_width, macos_top_drag_inset,
-        normalize_root_bot_autonomy, should_show_space_rail,
+        ActiveView, GLOBAL_RAIL_WIDTH, MACOS_TRAFFIC_LIGHT_INSET, MACOS_TRAFFIC_LIGHT_LEFT_INSET,
+        SETTINGS_SIDEBAR_WIDTH, SPACE_RAIL_WIDTH, active_left_rail_width,
+        macos_collapsed_header_left_inset, macos_top_drag_inset, normalize_root_bot_autonomy,
+        should_show_global_rail, should_show_space_rail, subagent_panel_is_visible,
     };
 
     #[test]
@@ -34517,34 +34896,92 @@ mod shell_layout_tests {
 
     #[test]
     fn space_rail_visibility_hides_on_root_and_global_views() {
-        assert!(!should_show_space_rail(ActiveView::Bot, true));
-        assert!(!should_show_space_rail(ActiveView::Chat, true));
-        assert!(!should_show_space_rail(ActiveView::Issues, true));
-        assert!(!should_show_space_rail(ActiveView::Comms, false));
-        assert!(!should_show_space_rail(ActiveView::UserInbox, false));
-        assert!(!should_show_space_rail(ActiveView::Settings, false));
-        assert!(should_show_space_rail(ActiveView::Bot, false));
-        assert!(should_show_space_rail(ActiveView::Chat, false));
-        assert!(should_show_space_rail(ActiveView::Issues, false));
+        assert!(!should_show_space_rail(ActiveView::Bot, true, false));
+        assert!(!should_show_space_rail(ActiveView::Chat, true, false));
+        assert!(!should_show_space_rail(ActiveView::Issues, true, false));
+        assert!(!should_show_space_rail(ActiveView::Comms, false, false));
+        assert!(!should_show_space_rail(ActiveView::UserInbox, false, false));
+        assert!(!should_show_space_rail(ActiveView::Settings, false, false));
+        assert!(should_show_space_rail(ActiveView::Bot, false, false));
+        assert!(should_show_space_rail(ActiveView::Chat, false, false));
+        assert!(should_show_space_rail(ActiveView::Issues, false, false));
     }
 
     #[test]
-    fn left_rail_width_tracks_visible_columns() {
-        assert_eq!(active_left_rail_width(ActiveView::Bot, true), GLOBAL_RAIL_WIDTH);
-        assert_eq!(active_left_rail_width(ActiveView::Comms, false), GLOBAL_RAIL_WIDTH);
-        assert_eq!(active_left_rail_width(ActiveView::UserInbox, false), GLOBAL_RAIL_WIDTH);
+    fn collapsing_sidebar_hides_both_left_rails_across_main_views() {
+        for view in [
+            ActiveView::Chat,
+            ActiveView::Bot,
+            ActiveView::Issues,
+            ActiveView::Comms,
+            ActiveView::UserInbox,
+        ] {
+            assert!(should_show_global_rail(view, false));
+            assert!(!should_show_global_rail(view, true));
+            assert!(!should_show_space_rail(view, false, true));
+            assert!(!should_show_space_rail(view, true, true));
+        }
+        assert!(!should_show_global_rail(ActiveView::Settings, false));
+        assert!(!should_show_global_rail(ActiveView::Settings, true));
+    }
+
+    #[test]
+    fn left_rail_width_tracks_visible_columns_and_collapsed_state() {
         assert_eq!(
-            active_left_rail_width(ActiveView::Chat, false),
+            active_left_rail_width(ActiveView::Bot, true, false),
+            GLOBAL_RAIL_WIDTH
+        );
+        assert_eq!(
+            active_left_rail_width(ActiveView::Comms, false, false),
+            GLOBAL_RAIL_WIDTH
+        );
+        assert_eq!(
+            active_left_rail_width(ActiveView::UserInbox, false, false),
+            GLOBAL_RAIL_WIDTH
+        );
+        assert_eq!(
+            active_left_rail_width(ActiveView::Chat, false, false),
             GLOBAL_RAIL_WIDTH + SPACE_RAIL_WIDTH
         );
         assert_eq!(
-            active_left_rail_width(ActiveView::Issues, false),
+            active_left_rail_width(ActiveView::Issues, false, false),
             GLOBAL_RAIL_WIDTH + SPACE_RAIL_WIDTH
         );
         assert_eq!(
-            active_left_rail_width(ActiveView::Settings, false),
+            active_left_rail_width(ActiveView::Settings, false, false),
             SETTINGS_SIDEBAR_WIDTH
         );
+
+        // When collapsed, all main views reclaim 100% of left rail width while Settings keeps its nav.
+        assert_eq!(active_left_rail_width(ActiveView::Chat, false, true), 0.0);
+        assert_eq!(active_left_rail_width(ActiveView::Bot, false, true), 0.0);
+        assert_eq!(active_left_rail_width(ActiveView::Bot, true, true), 0.0);
+        assert_eq!(active_left_rail_width(ActiveView::Issues, false, true), 0.0);
+        assert_eq!(active_left_rail_width(ActiveView::Comms, false, true), 0.0);
+        assert_eq!(
+            active_left_rail_width(ActiveView::UserInbox, false, true),
+            0.0
+        );
+        assert_eq!(
+            active_left_rail_width(ActiveView::Settings, false, true),
+            SETTINGS_SIDEBAR_WIDTH
+        );
+    }
+
+    #[test]
+    fn subagent_panel_visibility_respects_view_presence_and_collapsed_state() {
+        assert!(subagent_panel_is_visible(ActiveView::Chat, true, false));
+        assert!(subagent_panel_is_visible(ActiveView::Bot, true, false));
+        assert!(!subagent_panel_is_visible(ActiveView::Chat, true, true));
+        assert!(!subagent_panel_is_visible(ActiveView::Bot, true, true));
+        assert!(!subagent_panel_is_visible(ActiveView::Chat, false, false));
+        assert!(!subagent_panel_is_visible(ActiveView::Issues, true, false));
+        assert!(!subagent_panel_is_visible(ActiveView::Comms, true, false));
+        assert!(!subagent_panel_is_visible(
+            ActiveView::UserInbox,
+            true,
+            false
+        ));
     }
 
     #[test]
@@ -34552,6 +34989,17 @@ mod shell_layout_tests {
         assert_eq!(macos_top_drag_inset(true, false), MACOS_TRAFFIC_LIGHT_INSET);
         assert_eq!(macos_top_drag_inset(true, true), 0.0);
         assert_eq!(macos_top_drag_inset(false, false), 0.0);
+    }
+
+    #[test]
+    fn macos_collapsed_header_inset_clears_traffic_lights_only_when_needed() {
+        assert_eq!(
+            macos_collapsed_header_left_inset(true, false, true),
+            MACOS_TRAFFIC_LIGHT_LEFT_INSET
+        );
+        assert_eq!(macos_collapsed_header_left_inset(true, false, false), 0.0);
+        assert_eq!(macos_collapsed_header_left_inset(true, true, true), 0.0);
+        assert_eq!(macos_collapsed_header_left_inset(false, false, true), 0.0);
     }
 }
 
