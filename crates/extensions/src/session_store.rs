@@ -826,6 +826,26 @@ fn storage_err(e: impl std::fmt::Display) -> AgentError {
     AgentError::Storage(e.to_string())
 }
 
+/// Logs a pending message that is being dropped because it can't be parsed, with a bounded
+/// preview of the raw payload so it stays recoverable from logs.
+fn warn_unparseable_pending_message(
+    session_id: &str,
+    message_id: &str,
+    raw: &str,
+    err: &serde_json::Error,
+) {
+    const PREVIEW_CHARS: usize = 2048;
+    let preview: String = raw.chars().take(PREVIEW_CHARS).collect();
+    tracing::warn!(
+        session_id,
+        message_id,
+        error = %err,
+        raw_len = raw.len(),
+        raw_preview = %preview,
+        "dropping unparseable pending message"
+    );
+}
+
 impl SessionStore {
     pub(crate) fn lock_db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().expect("sqlite mutex poisoned")
@@ -835,7 +855,9 @@ impl SessionStore {
     /// returns `Ok`; rolls back on `Err`. Every read-check-write sequence goes through here so no
     /// other writer (in this process or another) can interleave between the check and the write.
     /// `f` must not call back into `SessionStore` methods that lock the connection (it would
-    /// deadlock); use the `*_conn` / `*_tx` helpers instead.
+    /// deadlock); use the `*_conn` / `*_tx` helpers instead. If `f` panics, the transaction is
+    /// rolled back on drop but the mutex is poisoned, so every later call on this store panics
+    /// with "sqlite mutex poisoned".
     pub(crate) fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.lock_db();
         let tx = write_tx(&mut conn)
@@ -3446,10 +3468,15 @@ impl SessionStore {
     }
 
     /// Deletes schedules whose session no longer exists. Returns how many were removed.
+    ///
+    /// A schedule still owned by a live bot is kept even if its `sessions` row is gone: builds
+    /// before #162 could delete a bot's session row without the bot, and wiping that bot's
+    /// schedules on upgrade would silently stop it.
     fn delete_orphaned_schedules_conn(conn: &Connection) -> rusqlite::Result<usize> {
         conn.execute(
             "DELETE FROM schedules
-             WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = schedules.session_id)",
+             WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = schedules.session_id)
+               AND NOT EXISTS (SELECT 1 FROM bots WHERE bots.session_id = schedules.session_id)",
             [],
         )
     }
@@ -5403,12 +5430,7 @@ impl SessionStore {
                     .map_err(storage_err)?;
                 match parsed {
                     Ok(msg) => return Ok(Some((msg, unattended != 0))),
-                    Err(err) => tracing::warn!(
-                        session_id,
-                        message_id = %id,
-                        error = %err,
-                        "dropping unparseable pending message"
-                    ),
+                    Err(err) => warn_unparseable_pending_message(session_id, &id, &raw, &err),
                 }
             }
         })
@@ -5510,12 +5532,7 @@ impl SessionStore {
                     .map_err(storage_err)?;
                 match serde_json::from_str::<Message>(&raw) {
                     Ok(msg) => out.push(msg),
-                    Err(err) => tracing::warn!(
-                        session_id,
-                        message_id = %id,
-                        error = %err,
-                        "dropping unparseable pending message"
-                    ),
+                    Err(err) => warn_unparseable_pending_message(session_id, &id, &raw, &err),
                 }
             }
             Ok(out)
@@ -10207,6 +10224,43 @@ mod tests {
         drop(store);
         let reopened = SessionStore::open(&dir).unwrap();
         assert_eq!(schedule_count(&reopened), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s1_startup_sweep_keeps_schedules_of_live_bot_without_session_row() {
+        let dir = writetx_test_dir("s1-bot-no-session");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let bot = store
+            .create_bot(&space.id, "Helper", "🤖", "", None, ThinkingLevel::Medium)
+            .unwrap();
+        // Simulate a pre-#162 build that deleted the bot's session row but kept the bot.
+        store
+            .lock_db()
+            .execute("DELETE FROM sessions WHERE id = ?1", params![bot.session_id])
+            .unwrap();
+        let past = Utc::now() - Duration::seconds(5);
+        let every = ScheduleKind::Interval { interval_secs: 60 };
+        store
+            .create_schedule(&test_schedule("bot", &bot.session_id, every.clone(), past))
+            .unwrap();
+        store
+            .create_schedule(&test_schedule("orphan", "no-such-session", every, past))
+            .unwrap();
+        assert_eq!(schedule_count(&store), 2);
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        let remaining: Vec<String> = reopened
+            .lock_db()
+            .prepare("SELECT id FROM schedules ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(remaining, vec!["bot".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
