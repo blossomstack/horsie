@@ -422,21 +422,19 @@ pub fn sender_display_name(item: &CommsFeedItem) -> String {
 /// Returns whether the `→ @recipient` routing target should be shown in a Comms bubble header.
 ///
 /// Omits redundant `→ @You` (case-insensitive, with or without leading `@`) on non-user bubbles
-/// and empty recipients on any bubble. Keeps agent→agent routing (`Marketing → @Engineering`) and
-/// user→agent targets (`→ @Engineering, @Marketing`).
+/// and empty recipients on any bubble. Keeps agent→agent routing (`Marketing → @Engineering`).
+/// The user's own bubbles show no target (their @mentions already name it), except when Horsie
+/// auto-routed the message: the user picked no target then, so the bubble shows where it went.
 pub fn should_show_recipient(item: &CommsFeedItem) -> bool {
     let raw = item.recipient_alias.trim();
     if raw.is_empty() {
         return false;
     }
-    let is_user = item.sender_type.trim().eq_ignore_ascii_case("user");
-    if !is_user {
-        let normalized = raw.trim_start_matches('@').trim();
-        if normalized.is_empty() || normalized.eq_ignore_ascii_case("you") {
-            return false;
-        }
+    if item.sender_type.trim().eq_ignore_ascii_case("user") {
+        return is_auto_routed_item(item);
     }
-    true
+    let normalized = raw.trim_start_matches('@').trim();
+    !normalized.is_empty() && !normalized.eq_ignore_ascii_case("you")
 }
 
 /// Build the clickable inline `@alias` recipient pill text.
@@ -1226,6 +1224,9 @@ mod tests {
 
         item.sender_type = "user".to_string();
         item.recipient_alias = "@Engineering".to_string();
+        assert!(!should_show_recipient(&item));
+
+        item.routed_by = Some("auto".to_string());
         assert!(should_show_recipient(&item));
 
         item.recipient_alias = "  ".to_string();

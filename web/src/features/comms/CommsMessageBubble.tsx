@@ -200,16 +200,17 @@ export function CommsMessageBubble({
   ) : null;
 
   if (isUser) {
-    // No visible "You → @target" line on the user's own bubbles; the target stays in the
-    // accessible name (and in the body's @mentions).
-    const ariaLabel = showRecipient
+    // No visible "You → @target" line on the user's own bubbles (only auto-routed ones show
+    // where Horsie sent them); the target stays in the accessible name.
+    const ariaLabel = item.recipientAlias.trim()
       ? `Your message to ${recipientPillLabel(item)}`
       : "Your message";
     return (
       <div role="group" aria-label={ariaLabel} className="flex justify-end px-1">
         <div className="flex max-w-[82%] flex-col items-end gap-1 sm:max-w-[74%]">
-          {(autoRouted || item.createdAt) && (
+          {(recipientControl || autoRouted || item.createdAt) && (
             <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+              {recipientControl}
               {autoRouted && (
                 <span
                   className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"

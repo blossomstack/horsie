@@ -332,6 +332,24 @@ describe("CommsMessageBubble — sender/target labels", () => {
     expect(screen.queryByRole("button", { name: "@Engineering" })).not.toBeInTheDocument();
   });
 
+  it("shows where Horsie auto-routed a user message", () => {
+    renderBubble(
+      makeItem("m-auto", {
+        sourceKind: "user_to_maintainer",
+        senderType: "user",
+        senderName: "",
+        senderSpaceId: undefined,
+        recipientAlias: "@Engineering",
+        recipientSpaceId: "sp-eng",
+        routedBy: "auto",
+        body: "can someone fix the build?",
+      }),
+    );
+    expect(screen.getByRole("group", { name: "Your message to @Engineering" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "@Engineering" })).toBeInTheDocument();
+    expect(screen.queryByText("You")).not.toBeInTheDocument();
+  });
+
   it("keeps the sender and target label on agent messages", () => {
     renderBubble(makeItem("m-agent", { recipientAlias: "@Marketing", recipientSpaceId: "sp-mkt" }));
     expect(screen.getByText("Engineering")).toBeInTheDocument();
