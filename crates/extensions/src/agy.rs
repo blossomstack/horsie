@@ -26,6 +26,7 @@ use crate::agy_auth::check_agy_auth_status;
 use crate::claude_code::ExternalAgentConfigResolver;
 use crate::cli_probe::{
     CLI_PROBE_TIMEOUT, parse_agy_models, parse_agy_version, resolve_cli_binary, run_cli_capture,
+    version_check_failed_message,
 };
 use crate::mcp::{DiscoveredMcpServer, McpTransportConfig, discover_mcp_servers_from_store};
 use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
@@ -1448,7 +1449,9 @@ impl AgentRuntime for AgyRuntime {
             version: ver.as_deref().ok().and_then(parse_agy_version),
             discovered_models,
             default_model,
-            error: ver.err(),
+            error: ver
+                .err()
+                .map(|err| version_check_failed_message("agy", &binary, &err)),
         }
     }
 
