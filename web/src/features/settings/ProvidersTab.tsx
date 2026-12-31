@@ -1,0 +1,448 @@
+import { useCallback, useEffect, useState } from "react";
+import { KeyRound, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, X } from "lucide-react";
+import {
+  addProviderModel,
+  createCustomProvider,
+  deleteCustomProvider,
+  discoverProviderModels,
+  listProviderConfigs,
+  removeProviderModel,
+  testProviderAuth,
+  updateProviderConfig,
+  type ProviderConfig,
+  type UpdateProviderConfigRequest,
+} from "../../api/settings";
+import { useAppStore } from "../../state";
+import {
+  BTN_DANGER,
+  BTN_PRIMARY,
+  BTN_SECONDARY,
+  FieldLabel,
+  InlineBanner,
+  INPUT_CLASS,
+  SaveBar,
+  SettingsCard,
+  SettingsPageHeader,
+  StatusBadge,
+  ToggleSwitch,
+} from "./shared";
+
+interface ProviderDraft {
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  projectId: string;
+  location: string;
+  includeThoughts: boolean;
+}
+
+export function createProviderDraft(p: ProviderConfig): ProviderDraft {
+  return {
+    name: p.name,
+    baseUrl: p.baseUrl,
+    apiKey: "",
+    projectId: p.projectId ?? "",
+    location: p.location ?? "",
+    includeThoughts: p.includeThoughts ?? false,
+  };
+}
+
+/** Minimal PATCH body for a provider draft; the API key is only sent when typed. */
+export function buildProviderUpdate(
+  p: ProviderConfig,
+  d: ProviderDraft,
+): UpdateProviderConfigRequest | null {
+  const req: UpdateProviderConfigRequest = {};
+  if (p.kind === "CustomOpenAi" && d.name.trim() && d.name.trim() !== p.name) req.name = d.name.trim();
+  if (d.baseUrl.trim() !== p.baseUrl) req.baseUrl = d.baseUrl.trim();
+  if (d.apiKey.trim()) req.apiKey = d.apiKey.trim();
+  if (p.kind === "Vertex") {
+    if (d.projectId.trim() !== (p.projectId ?? "")) req.projectId = d.projectId.trim();
+    if (d.location.trim() !== (p.location ?? "")) req.location = d.location.trim();
+  }
+  if (d.includeThoughts !== (p.includeThoughts ?? false)) req.includeThoughts = d.includeThoughts;
+  return Object.keys(req).length > 0 ? req : null;
+}
+
+export function ProvidersTab({ onProvidersChanged }: { onProvidersChanged?: () => void }) {
+  const { api } = useAppStore();
+  const [providers, setProviders] = useState<ProviderConfig[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await listProviderConfigs(api);
+      setProviders(res.providers);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load providers");
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const replace = (next: ProviderConfig) => {
+    setProviders((prev) => prev.map((p) => (p.id === next.id ? next : p)));
+    onProvidersChanged?.();
+  };
+
+  const onCreate = async () => {
+    setCreating(true);
+    setError(null);
+    try {
+      const created = await createCustomProvider(api);
+      setProviders((prev) => [...prev, created]);
+      onProvidersChanged?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to add provider");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      <SettingsPageHeader
+        title="Native Providers"
+        description="API keys, endpoints, and curated models for Horsie's built-in runtime. Keys are write-only."
+        actions={
+          <>
+            <button type="button" className={BTN_SECONDARY} onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              Refresh
+            </button>
+            <button type="button" className={BTN_PRIMARY} onClick={() => void onCreate()} disabled={creating}>
+              <Plus className="h-3.5 w-3.5" />
+              Custom Provider
+            </button>
+          </>
+        }
+      />
+      {error && <InlineBanner tone="error" message={error} onDismiss={() => setError(null)} />}
+      {loading && providers.length === 0 && (
+        <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading providers…
+        </div>
+      )}
+      {providers.map((p) => (
+        <ProviderCard
+          key={p.id}
+          provider={p}
+          onUpdated={replace}
+          onDeleted={() => {
+            setProviders((prev) => prev.filter((x) => x.id !== p.id));
+            onProvidersChanged?.();
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function ProviderCard({
+  provider,
+  onUpdated,
+  onDeleted,
+}: {
+  provider: ProviderConfig;
+  onUpdated: (next: ProviderConfig) => void;
+  onDeleted: () => void;
+}) {
+  const { api } = useAppStore();
+  const [draft, setDraft] = useState<ProviderDraft>(() => createProviderDraft(provider));
+  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState<"discover" | "test" | "delete" | "model" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [newModel, setNewModel] = useState("");
+  const [discovered, setDiscovered] = useState<string[]>([]);
+
+  useEffect(() => {
+    setDraft(createProviderDraft(provider));
+  }, [provider]);
+
+  const update = buildProviderUpdate(provider, draft);
+  const idp = `provider-${provider.id}`;
+
+  const run = async <T,>(kind: typeof busy, fn: () => Promise<T>): Promise<T | undefined> => {
+    setBusy(kind);
+    setError(null);
+    setNotice(null);
+    try {
+      return await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Request failed");
+      return undefined;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onSave = async () => {
+    if (!update) return;
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await updateProviderConfig(api, provider.id, update);
+      onUpdated(next);
+      setNotice("Saved");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save provider");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addModel = async (modelId: string) => {
+    const id = modelId.trim();
+    if (!id || provider.models.includes(id)) return;
+    const next = await run("model", () => addProviderModel(api, provider.id, id));
+    if (next) {
+      onUpdated(next);
+      setNewModel("");
+      setDiscovered((d) => d.filter((m) => m !== id));
+    }
+  };
+
+  return (
+    <SettingsCard
+      title={provider.name}
+      description={`${provider.kind}${provider.baseUrl ? ` · ${provider.baseUrl}` : ""}`}
+      badge={
+        <>
+          {provider.active ? (
+            <StatusBadge tone="success">Active</StatusBadge>
+          ) : (
+            <StatusBadge tone="neutral">Inactive</StatusBadge>
+          )}
+          {provider.apiKeySet && (
+            <StatusBadge tone="accent">
+              <KeyRound className="h-3 w-3" /> Key set
+            </StatusBadge>
+          )}
+          {provider.adcStatus && <StatusBadge tone="neutral">{provider.adcStatus}</StatusBadge>}
+        </>
+      }
+      actions={
+        <>
+          <button
+            type="button"
+            className={BTN_SECONDARY}
+            disabled={busy !== null}
+            onClick={() =>
+              void run("test", async () => {
+                const res = await testProviderAuth(api, provider.id);
+                if (res.ok) setNotice(res.message || "Authentication OK");
+                else setError(res.message || "Authentication failed");
+              })
+            }
+          >
+            {busy === "test" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+            Test
+          </button>
+          {provider.kind === "CustomOpenAi" && (
+            <button
+              type="button"
+              className={BTN_DANGER}
+              disabled={busy !== null}
+              onClick={() => {
+                if (!window.confirm(`Delete provider “${provider.name}”?`)) return;
+                void run("delete", async () => {
+                  await deleteCustomProvider(api, provider.id);
+                  onDeleted();
+                });
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete
+            </button>
+          )}
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        {error && <InlineBanner tone="error" message={error} onDismiss={() => setError(null)} />}
+        {notice && <InlineBanner tone="success" message={notice} onDismiss={() => setNotice(null)} />}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          {provider.kind === "CustomOpenAi" && (
+            <FieldLabel label="Name" htmlFor={`${idp}-name`}>
+              <input
+                id={`${idp}-name`}
+                className={INPUT_CLASS}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              />
+            </FieldLabel>
+          )}
+          {provider.kind !== "Vertex" && (
+            <FieldLabel label="Base URL" htmlFor={`${idp}-url`}>
+              <input
+                id={`${idp}-url`}
+                className={INPUT_CLASS}
+                value={draft.baseUrl}
+                placeholder="https://api.example.com/v1"
+                onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
+              />
+            </FieldLabel>
+          )}
+          {provider.kind !== "Vertex" && (
+            <FieldLabel
+              label="API Key"
+              hint={provider.apiKeySet ? "Leave blank to keep the current key" : undefined}
+              htmlFor={`${idp}-key`}
+            >
+              <input
+                id={`${idp}-key`}
+                type="password"
+                autoComplete="off"
+                className={INPUT_CLASS}
+                value={draft.apiKey}
+                placeholder={provider.apiKeySet ? "••••••••" : "Paste API key"}
+                onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
+              />
+            </FieldLabel>
+          )}
+          {provider.kind === "Vertex" && (
+            <>
+              <FieldLabel label="GCP Project ID" htmlFor={`${idp}-project`}>
+                <input
+                  id={`${idp}-project`}
+                  className={INPUT_CLASS}
+                  value={draft.projectId}
+                  onChange={(e) => setDraft({ ...draft, projectId: e.target.value })}
+                />
+              </FieldLabel>
+              <FieldLabel label="Location" htmlFor={`${idp}-location`}>
+                <input
+                  id={`${idp}-location`}
+                  className={INPUT_CLASS}
+                  value={draft.location}
+                  placeholder="us-central1"
+                  onChange={(e) => setDraft({ ...draft, location: e.target.value })}
+                />
+              </FieldLabel>
+            </>
+          )}
+        </div>
+
+        {(provider.kind === "Vertex" || provider.includeThoughts !== undefined) && (
+          <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--text-secondary)]">
+            <ToggleSwitch
+              ariaLabel={`Include thoughts for ${provider.name}`}
+              checked={draft.includeThoughts}
+              onChange={(v) => setDraft({ ...draft, includeThoughts: v })}
+            />
+            Include model thoughts in transcripts
+          </label>
+        )}
+
+        <SaveBar
+          dirty={update !== null}
+          saving={saving}
+          onSave={() => void onSave()}
+          onRevert={() => setDraft(createProviderDraft(provider))}
+        />
+
+        <div className="border-t border-[var(--border-subtle)] pt-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h4 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+              Models ({provider.models.length})
+            </h4>
+            <button
+              type="button"
+              className={BTN_SECONDARY}
+              disabled={busy !== null}
+              onClick={() =>
+                void run("discover", async () => {
+                  const res = await discoverProviderModels(api, provider.id, {
+                    baseUrl: draft.baseUrl.trim() || undefined,
+                    apiKey: draft.apiKey.trim() || undefined,
+                  });
+                  const fresh = res.models.filter((m) => !provider.models.includes(m));
+                  setDiscovered(fresh);
+                  setNotice(
+                    fresh.length > 0
+                      ? `Discovered ${fresh.length} new model${fresh.length === 1 ? "" : "s"}`
+                      : "No new models found",
+                  );
+                })
+              }
+            >
+              {busy === "discover" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+              Discover
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {provider.models.map((m) => (
+              <span
+                key={m}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-kbd)] px-2 py-0.5 text-[12px] text-[var(--text-primary)]"
+              >
+                {m}
+                <button
+                  type="button"
+                  aria-label={`Remove model ${m}`}
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void run("model", async () => {
+                      const next = await removeProviderModel(api, provider.id, m);
+                      onUpdated(next);
+                    })
+                  }
+                  className="text-[var(--text-muted)] hover:text-[var(--status-danger-text)] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+            {provider.models.length === 0 && (
+              <span className="text-[12px] text-[var(--text-muted)]">No models curated yet.</span>
+            )}
+          </div>
+          {discovered.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {discovered.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void addModel(m)}
+                  className="inline-flex items-center gap-1 rounded-md border border-dashed border-[var(--border-strong)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" /> {m}
+                </button>
+              ))}
+            </div>
+          )}
+          <form
+            className="mt-2 flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void addModel(newModel);
+            }}
+          >
+            <input
+              aria-label={`Add model to ${provider.name}`}
+              className={INPUT_CLASS}
+              value={newModel}
+              placeholder="model-id"
+              onChange={(e) => setNewModel(e.target.value)}
+            />
+            <button type="submit" className={BTN_SECONDARY} disabled={!newModel.trim() || busy !== null}>
+              <Plus className="h-3.5 w-3.5" /> Add
+            </button>
+          </form>
+        </div>
+      </div>
+    </SettingsCard>
+  );
+}
