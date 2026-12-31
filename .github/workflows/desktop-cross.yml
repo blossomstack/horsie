@@ -88,6 +88,35 @@ jobs:
           key: desktop-test
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
+      # Linux notifications on a real session bus (#HorsieDev/216): with no notification
+      # daemon (must fail softly), then with dunst (needs an X display): two notifications with
+      # the same tag must get the same id (replaced), and the signal listener must route a click.
+      # Installed here, after the first run, so D-Bus activation can't start dunst early.
+      - name: Notifications on a session bus (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          dbus-run-session -- env HORSIE_NOTIFY_IT=no-daemon \
+            cargo test --locked --workspace --bins linux_session_bus -- --ignored --nocapture
+          sudo apt-get install -y --no-install-recommends dunst
+          dbus-run-session -- xvfb-run --auto-servernum bash -c '
+            set -euo pipefail
+            dunst > /tmp/dunst.log 2>&1 &
+            for _ in $(seq 50); do
+              owned=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+                string:org.freedesktop.Notifications || true)
+              [[ $owned == *"boolean true"* ]] && break
+              sleep 0.2
+            done
+            dbus-send --session --print-reply --dest=org.freedesktop.Notifications \
+              /org/freedesktop/Notifications org.freedesktop.Notifications.GetServerInformation
+            HORSIE_NOTIFY_IT=daemon \
+              cargo test --locked --workspace --bins linux_session_bus -- --ignored --nocapture
+          ' || { cat /tmp/dunst.log; exit 1; }
+          # D-Bus activation: nothing starts dunst; the bus does, from dunst's .service file, on
+          # the first Notify. Xvfb is outside the bus here so the activated dunst gets DISPLAY.
+          xvfb-run --auto-servernum dbus-run-session -- env HORSIE_NOTIFY_IT=activation \
+            cargo test --locked --workspace --bins linux_session_bus -- --ignored --nocapture
 
   build:
     name: build + smoke (${{ matrix.os }})
