@@ -50,6 +50,8 @@ pub enum WinPath {
     Path(String),
     /// `X:rest`: relative to drive X's current directory.
     DriveRelative { drive: char, rest: String },
+    /// `\rest` in a shell word: a Win32 path on the current directory's drive.
+    CwdDriveRooted(String),
     /// Can't be pinned to one local path; the reason is kept for messages.
     Unresolvable(String),
 }
@@ -81,11 +83,26 @@ fn drive_path(letter: &str, rest: &str) -> String {
 
 /// Windows semantics for `raw`, on any host. See the module docs.
 pub fn windows_text_to_native(raw: &str, syntax: PathSyntax, mounts: &MsysMounts) -> WinPath {
+    // Lookalikes that Win32's best-fit ANSI conversion can turn into `:`, `\` or `/`
+    // (full-width colon/solidus/backslash, division slash, set minus, yen and won signs).
+    if raw.contains([
+        '\u{FF1A}', '\u{FF3C}', '\u{FF0F}', '\u{2215}', '\u{2216}', '\u{00A5}', '\u{20A9}',
+    ]) {
+        return WinPath::Unresolvable(raw.to_string());
+    }
     let s = raw.replace('/', "\\");
     // Verbatim / device / NT-object prefixes.
     for prefix in [r"\\?\", r"\\.\", r"\??\"] {
         if let Some(rest) = s.strip_prefix(prefix) {
             if is_drive_prefix(rest) && (rest.len() == 2 || rest.as_bytes()[2] == b'\\') {
+                // Win32 doesn't strip trailing dots and spaces from verbatim paths, so `j.` is
+                // a different name from `j` there (e.g. a junction) and can't be folded.
+                let unfoldable = rest.split('\\').skip(1).any(|seg| {
+                    seg != "." && seg != ".." && seg.ends_with(['.', ' '])
+                });
+                if unfoldable {
+                    return WinPath::Unresolvable(raw.to_string());
+                }
                 return windows_text_to_native(rest, syntax, mounts);
             }
             return WinPath::Unresolvable(raw.to_string());
@@ -111,6 +128,11 @@ pub fn windows_text_to_native(raw: &str, syntax: PathSyntax, mounts: &MsysMounts
     };
     if syntax == PathSyntax::Literal {
         return WinPath::Unresolvable(raw.to_string());
+    }
+    // Cygwin/Git Bash treat a path that starts with a backslash as a Win32 path, rooted at
+    // the current directory's drive; only `/`-rooted words go through the mount table.
+    if raw.starts_with('\\') {
+        return WinPath::CwdDriveRooted(posix.to_string());
     }
     let (first, rest) = split_first(posix);
     let lower = first.to_ascii_lowercase();
@@ -192,7 +214,23 @@ pub fn fold_windows_component(seg: &str) -> Option<String> {
 /// compares names case-insensitively; this misses only the rare per-directory case-sensitive
 /// folders).
 pub fn windows_case_key(s: &str) -> String {
-    s.to_lowercase()
+    // NTFS compares names by upper-casing each UTF-16 unit with its $UpCase table (simple
+    // 1:1 mappings), so `bın` (dotless ı) and `ſettings` (long s) name `BIN`/`SETTINGS`.
+    // Fold the same way, then lower-case for display: simple upper, then simple lower.
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            let u = match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            };
+            let mut low = u.to_lowercase();
+            match (low.next(), low.next()) {
+                (Some(l), None) => l,
+                _ => u,
+            }
+        })
+        .collect()
 }
 
 /// `true` on Windows when `path` is the unresolvable marker. Always `false` elsewhere.
@@ -242,18 +280,16 @@ pub fn to_native(working_dir: &Path, raw: &str, syntax: PathSyntax) -> PathBuf {
         WinPath::DriveRelative { drive, rest } if syntax == PathSyntax::Literal => {
             unresolvable_marker(&format!("{drive}:{rest}"))
         }
-        WinPath::DriveRelative { drive, rest } => {
+        // A shell word's `C:rest` on an existing drive: whether Cygwin reads it relative to the
+        // shell's cwd or to the drive root is undocumented (probed in CI, #HorsieDev/214), and
+        // another drive's cwd is unknown anyway, so it can't be pinned down.
+        WinPath::DriveRelative { drive, rest } => unresolvable_marker(&format!("{drive}:{rest}")),
+        WinPath::CwdDriveRooted(rest) => {
             let wd = working_dir.to_string_lossy();
-            let same_drive = wd
-                .as_bytes()
-                .first()
-                .is_some_and(|d| d.eq_ignore_ascii_case(&(drive as u8)))
-                && is_drive_prefix(&wd);
-            if same_drive {
-                working_dir.join(rest)
+            if is_drive_prefix(&wd) {
+                PathBuf::from(format!("{}:\\{rest}", wd.as_bytes()[0].to_ascii_uppercase() as char))
             } else {
-                // Another drive's current directory is unknown.
-                unresolvable_marker(&format!("{drive}:{rest}"))
+                unresolvable_marker(&format!("\\{rest}"))
             }
         }
         WinPath::Unresolvable(raw) => unresolvable_marker(&raw),
@@ -558,6 +594,40 @@ mod tests {
     }
 
     #[test]
+    fn backslash_rooted_words_are_win32_not_mounts() {
+        // F1: `\x` is the cwd drive's `\x`; `/x` (and `/a\b`) go through the mount table.
+        assert_eq!(sh(r"\Users\me\.horsie\ti.db"), WinPath::CwdDriveRooted(r"Users\me\.horsie\ti.db".into()));
+        assert_eq!(sh(r"\etc\profile"), WinPath::CwdDriveRooted(r"etc\profile".into()));
+        assert_eq!(sh(r"/c/Users\me\.horsie\ti.db"), p(r"C:\Users\me\.horsie\ti.db"));
+        assert_eq!(sh(r"/etc\profile"), p(r"C:\Program Files\Git\etc\profile"));
+        assert!(matches!(lit(r"\Users\me\x"), WinPath::Unresolvable(_)));
+    }
+
+    #[test]
+    fn verbatim_trailing_dots_and_best_fit_lookalikes_are_unresolvable() {
+        // F5: `\\?\` keeps trailing dots/spaces, so `j.` can be a different entry than `j`.
+        for raw in [r"\\?\C:\ws\j.\settings.json", r"\\?\C:\ws\j \x", r"\\?\C:\ws\x."] {
+            assert!(matches!(lit(raw), WinPath::Unresolvable(_)), "{raw}");
+            assert!(matches!(sh(raw), WinPath::Unresolvable(_)), "{raw}");
+        }
+        assert_eq!(lit(r"\\?\C:\ws\..\x"), p(r"C:\ws\..\x"));
+        // F7: best-fit ANSI lookalikes of `:`, `\`, `/`.
+        for raw in ["C\u{FF1A}\\x", "C:\\a\u{FF3C}b", "a\u{FF0F}b", "a\u{2215}b", "a\u{2216}b", "C:\\a\u{00A5}b"] {
+            assert!(matches!(sh(raw), WinPath::Unresolvable(_)), "{raw}");
+            assert!(matches!(lit(raw), WinPath::Unresolvable(_)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn case_key_folds_like_ntfs_upcase() {
+        assert_eq!(windows_case_key("B\u{131}N"), "bin");
+        assert_eq!(windows_case_key("\u{17F}ettings.json"), "settings.json");
+        assert_eq!(windows_case_key(r"C:\Users\ME"), r"c:\users\me");
+        // Kelvin sign is folded to `k` too: over-matching is the safe direction.
+        assert_eq!(windows_case_key("wor\u{212A}er"), "worker");
+    }
+
+    #[test]
     fn relative_and_drive_relative() {
         assert_eq!(sh(r"..\..\settings.json"), p(r"..\..\settings.json"));
         assert_eq!(sh("src/main.rs"), p(r"src\main.rs"));
@@ -634,8 +704,18 @@ mod tests {
         assert!(is_windows_unparsed_shell("PowerShell.exe") && is_windows_unparsed_shell("pwsh"));
         assert!(is_unresolvable(&unresolvable_marker(r"\\server\share")));
         let wd = Path::new(r"C:\ws");
-        assert_eq!(to_native(wd, "C:x", PathSyntax::ShellWord), PathBuf::from(r"C:\ws\x"));
+        // F2: Cygwin's reading of `C:x` is undocumented, so an existing drive is unresolvable.
+        assert!(is_unresolvable(&to_native(wd, "C:x", PathSyntax::ShellWord)));
         assert!(is_unresolvable(&to_native(wd, "C:x", PathSyntax::Literal)));
+        // F1: a word starting with one `\` is a Win32 path on the cwd's drive.
+        assert_eq!(
+            to_native(wd, r"\Users\me\.horsie\settings.json", PathSyntax::ShellWord),
+            PathBuf::from(r"C:\Users\me\.horsie\settings.json")
+        );
+        assert_eq!(
+            to_native(Path::new(r"d:\ws"), r"\x", PathSyntax::ShellWord),
+            PathBuf::from(r"D:\x")
+        );
         // A drive that doesn't exist can't reach anything.
         let missing = (b'D'..=b'Z')
             .map(|d| d as char)
