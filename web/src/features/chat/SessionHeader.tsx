@@ -255,7 +255,9 @@ export function SessionHeader({
           )}
 
           {/* Runtime / Model / Thinking selector */}
-          <div className="relative" ref={modelPopoverRef}>
+          {/* In a narrow bar the popover anchors to the whole title bar (the header is the positioned
+              ancestor) so it stays on screen; from @xl it hangs off the button. */}
+          <div className="@xl:relative" ref={modelPopoverRef}>
             <button
               type="button"
               onClick={() => {
@@ -274,7 +276,9 @@ export function SessionHeader({
             </button>
 
             {modelOpen && (
-              <div className="absolute right-0 top-9 z-40 w-72 max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-lg)]">
+              <div
+                data-testid="model-popover"
+                className="absolute top-full right-2 z-40 mt-1 w-72 max-w-[calc(100vw-1rem)] overflow-hidden @xl:top-9 @xl:right-0 @xl:mt-0 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-lg)]">
                 {/* Thinking level */}
                 <div className="border-b border-[var(--border-subtle)] p-2.5">
                   <div className="mb-1.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -498,7 +502,7 @@ export function SessionHeader({
 
           {/* Session actions overflow menu. Without a session it only carries the permission
               modes, which it needs to do only when the title bar hides their selector. */}
-          <div className={`relative ${session ? "" : "@2xl:hidden"}`} ref={menuPopoverRef}>
+          <div className={`@xl:relative ${session ? "" : "@2xl:hidden"}`} ref={menuPopoverRef}>
             <button
               type="button"
               onClick={() => {
@@ -514,7 +518,7 @@ export function SessionHeader({
             </button>
 
             {menuOpen && (
-              <div className="absolute right-0 top-9 z-40 w-48 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-1 shadow-[var(--shadow-lg)]">
+              <div className="absolute top-full right-2 z-40 mt-1 w-48 overflow-hidden @xl:top-9 @xl:right-0 @xl:mt-0 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-1 shadow-[var(--shadow-lg)]">
                 {session && (
                   <>
                     <button

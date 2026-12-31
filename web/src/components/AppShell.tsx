@@ -766,7 +766,8 @@ export function AppShell() {
                         : "var(--status-warning)",
                 }}
               />
-              <span className="hidden @5xl:inline">
+              {/* Always in the accessibility tree; visible once the bar is 48rem wide. */}
+              <span data-testid="live-status" className="sr-only @3xl:not-sr-only">
                 {sseStatus === "connected"
                   ? "Live"
                   : sseStatus === "offline"

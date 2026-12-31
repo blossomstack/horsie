@@ -27,6 +27,28 @@ async function getJson<T>(page: Page, path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** The element's box lies fully inside the viewport horizontally (tappable on a phone). */
+async function expectInsideViewport(page: Page, locator: ReturnType<Page["getByRole"]>, what: string) {
+  const box = await locator.boundingBox();
+  const width = page.viewportSize()!.width;
+  expect(box, `${what} is rendered`).not.toBeNull();
+  expect(box!.x, `${what} left edge on screen`).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width, `${what} right edge on screen`).toBeLessThanOrEqual(width);
+}
+
+/** Opens the model/thinking popover and checks it (and its first option) is on screen. */
+async function checkModelPopover(page: Page, snapName: () => Promise<unknown>) {
+  const header = page.getByTestId("view-header");
+  await header.getByRole("button", { name: "Select model and thinking level" }).click();
+  const popover = page.getByTestId("model-popover");
+  await expect(popover).toBeVisible();
+  await expectInsideViewport(page, popover, "model popover");
+  await expectInsideViewport(page, popover.getByRole("button", { name: "Off", exact: true }), "'Off'");
+  await snapName();
+  await page.keyboard.press("Escape");
+  await expect(popover).toBeHidden();
+}
+
 async function login(page: Page) {
   await page.goto(BASE() + "/");
   await page.getByLabel("Server Token").fill(process.env.HORSIE_E2E_TOKEN!);
@@ -131,7 +153,16 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
           );
           expect(overflow, `no horizontal overflow in ${view.name}`).toBeLessThanOrEqual(0);
         }
+        // Connection status: visible text once the bar is 48rem wide (1440px with both rails
+        // open), screen-reader text otherwise.
+        const live = header.getByTestId("live-status");
+        await expect(live).toHaveText(/^(Live|Syncing|Offline)$/);
+        if (vp.name === "desktop") await expect(live).toBeVisible();
+        else await expect(live).toHaveCSS("position", "absolute");
         await snap(`${vp.name}-${view.name}`);
+        if (vp.name === "phone" && ["horsie", "maintainer", "session"].includes(view.name)) {
+          await checkModelPopover(page, () => snap(`${vp.name}-${view.name}-model`));
+        }
         const more = header.getByRole("button", { name: "More actions" });
         if (vp.name === "phone" && (await more.isVisible())) {
           await more.click();
@@ -145,7 +176,19 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
           await page.locator("body").click({ position: { x: 5, y: vp.height - 5 } });
           await page.keyboard.press("/");
           await expect(page.getByRole("textbox", { name: "Search issues" })).toBeFocused();
-          await page.keyboard.press("Escape");
+          // An on-screen keyboard shrinks the viewport height: the menu must stay open.
+          await page.setViewportSize({ width: vp.width, height: 480 });
+          await page.waitForTimeout(150);
+          await expect(page.getByTestId("view-header-overflow")).toBeVisible();
+          await expect(page.getByRole("textbox", { name: "Search issues" })).toBeFocused();
+          // Crossing to a wide bar closes it, so narrowing again doesn't bring back a stale menu.
+          await page.setViewportSize({ width: 1440, height: vp.height });
+          await expect(header.getByRole("button", { name: "More actions" })).toBeHidden();
+          // (The hidden button is out of the accessibility tree, so select it by attribute.)
+          await expect(header.locator('[aria-label="More actions"]')).toHaveAttribute("aria-expanded", "false");
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+          await expect(header.getByRole("button", { name: "More actions" })).toHaveAttribute("aria-expanded", "false");
+          await expect(page.getByTestId("view-header-overflow")).toBeHidden();
         }
       });
     }
@@ -174,6 +217,27 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
     await snap("desktop-collapsed");
     await header.getByRole("button", { name: "Expand sidebar" }).click();
     await expect(page.getByRole("complementary", { name: "Global navigation" })).toBeVisible();
+  });
+
+  await test.step("settings fail to load: Appearance and Sign Out stay reachable", async () => {
+    await page.route("**/api/v1/settings", (route) =>
+      route.fulfill({ status: 500, contentType: "application/json", body: '{"code":"internal","message":"boom"}' }),
+    );
+    await page.goto(BASE() + "/settings/general");
+    const control = page.getByRole("radiogroup", { name: "Text size" });
+    await expect(control).toBeVisible();
+    await expect(page.getByRole("radiogroup", { name: "Theme preference" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign Out" })).toBeVisible();
+    await control.getByRole("radio", { name: "Large", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-font-size", "large");
+    await snap("settings-load-failed");
+    await control.getByRole("radio", { name: "Default" }).click();
+    await expect(page.locator("html")).not.toHaveAttribute("data-font-size", /.*/);
+    await page.unroute("**/api/v1/settings");
+    // The forced 500 is logged by the browser; it is expected here.
+    for (let i = consoleErrors.length - 1; i >= 0; i--) {
+      if (/status of 500/.test(consoleErrors[i])) consoleErrors.splice(i, 1);
+    }
   });
 
   const rootFontPx = () =>
@@ -220,6 +284,9 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
       await page.goto(BASE() + views.find((v) => v.name === "session")!.path);
       await expect(views[0].ready(page).first()).toBeVisible();
       await snap(`font-${size.label === "Small" ? "small" : "xlarge"}-phone-session`);
+      await checkModelPopover(page, () =>
+        snap(`font-${size.label === "Small" ? "small" : "xlarge"}-phone-model`),
+      );
       await page.setViewportSize({ width: 1440, height: 900 });
     }
     await page.goto(BASE() + "/settings/general");

@@ -55,8 +55,6 @@ export function GeneralTab({
   onOpenSetupWizard,
 }: GeneralTabProps) {
   const { api } = useAppStore();
-  const { preference, setPreference } = useTheme();
-  const [fontSize, setFontSize] = useFontSize();
 
   const [defaultTarget, setDefaultTarget] = useState<AgentTarget | undefined>(
     settings.defaultTarget,
@@ -142,6 +140,94 @@ export function GeneralTab({
         <InlineBanner tone="success" message={savedMsg} onDismiss={() => setSavedMsg(null)} />
       )}
 
+      <AppearanceCard />
+
+      <SettingsCard
+        title="Global Default Runtime & Model"
+        description="Used by new coding sessions and bots that do not specify a space or bot override."
+      >
+        <div className="space-y-4">
+          <TargetSelector
+            value={defaultTarget}
+            onChange={setDefaultTarget}
+            providers={providers}
+            externalAgents={settings.externalAgents}
+            allowInherit={true}
+            inheritLabel="Auto-detect available runtime"
+            idPrefix="global-default"
+          />
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <FieldLabel label="Default Thinking Level" htmlFor="global-thinking">
+              <select
+                id="global-thinking"
+                value={thinkingLevel}
+                onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+                className={SELECT_CLASS}
+              >
+                {THINKING_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+              </select>
+            </FieldLabel>
+
+            <FieldLabel label="Tool Permission Mode" htmlFor="global-permission-mode">
+              <select
+                id="global-permission-mode"
+                value={permissionMode}
+                onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}
+                className={SELECT_CLASS}
+              >
+                {PERMISSION_MODES.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label} — {m.description}
+                  </option>
+                ))}
+              </select>
+            </FieldLabel>
+          </div>
+        </div>
+      </SettingsCard>
+
+      <SettingsCard
+        title="Root Bot Autonomy"
+        description="Controls whether the root Horsie bot asks for confirmation before performing administrative fleet actions."
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
+              Full autonomy mode (<code className="text-[0.75rem]">root_bot_autonomy</code>)
+            </div>
+            <p className="text-[0.75rem] text-[var(--text-secondary)]">
+              {rootBotAutonomy === "full"
+                ? "Full autonomy: Horsie can create spaces, configure bots, and manage fleet settings without asking for confirmation first."
+                : "Confirm first (recommended): Horsie will ask for your confirmation before making sensitive fleet or space-level changes."}
+            </p>
+          </div>
+          <ToggleSwitch
+            id="root-bot-autonomy-toggle"
+            checked={rootBotAutonomy === "full"}
+            onChange={(checked) => setRootBotAutonomy(checked ? "full" : "confirm")}
+            ariaLabel="Toggle full autonomy for root bot"
+          />
+        </div>
+      </SettingsCard>
+
+      <SaveBar dirty={dirty} saving={saving} onSave={() => void handleSave()} onRevert={handleRevert} />
+
+      <BrowserSessionCard />
+    </div>
+  );
+}
+
+// Theme and text size: browser-only, so SettingsView also shows them while the server settings
+// load or after they fail to (e.g. to leave Extra large when Settings is broken).
+export function AppearanceCard() {
+  const { preference, setPreference } = useTheme();
+  const [fontSize, setFontSize] = useFontSize();
+  return (
       <SettingsCard
         title="Appearance"
         description="Choose how Horsie looks in this browser."
@@ -222,84 +308,6 @@ export function GeneralTab({
           </p>
         </div>
       </SettingsCard>
-
-      <SettingsCard
-        title="Global Default Runtime & Model"
-        description="Used by new coding sessions and bots that do not specify a space or bot override."
-      >
-        <div className="space-y-4">
-          <TargetSelector
-            value={defaultTarget}
-            onChange={setDefaultTarget}
-            providers={providers}
-            externalAgents={settings.externalAgents}
-            allowInherit={true}
-            inheritLabel="Auto-detect available runtime"
-            idPrefix="global-default"
-          />
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <FieldLabel label="Default Thinking Level" htmlFor="global-thinking">
-              <select
-                id="global-thinking"
-                value={thinkingLevel}
-                onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
-                className={SELECT_CLASS}
-              >
-                {THINKING_LEVELS.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    {lvl}
-                  </option>
-                ))}
-              </select>
-            </FieldLabel>
-
-            <FieldLabel label="Tool Permission Mode" htmlFor="global-permission-mode">
-              <select
-                id="global-permission-mode"
-                value={permissionMode}
-                onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}
-                className={SELECT_CLASS}
-              >
-                {PERMISSION_MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label} — {m.description}
-                  </option>
-                ))}
-              </select>
-            </FieldLabel>
-          </div>
-        </div>
-      </SettingsCard>
-
-      <SettingsCard
-        title="Root Bot Autonomy"
-        description="Controls whether the root Horsie bot asks for confirmation before performing administrative fleet actions."
-      >
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1">
-            <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
-              Full autonomy mode (<code className="text-[0.75rem]">root_bot_autonomy</code>)
-            </div>
-            <p className="text-[0.75rem] text-[var(--text-secondary)]">
-              {rootBotAutonomy === "full"
-                ? "Full autonomy: Horsie can create spaces, configure bots, and manage fleet settings without asking for confirmation first."
-                : "Confirm first (recommended): Horsie will ask for your confirmation before making sensitive fleet or space-level changes."}
-            </p>
-          </div>
-          <ToggleSwitch
-            id="root-bot-autonomy-toggle"
-            checked={rootBotAutonomy === "full"}
-            onChange={(checked) => setRootBotAutonomy(checked ? "full" : "confirm")}
-            ariaLabel="Toggle full autonomy for root bot"
-          />
-        </div>
-      </SettingsCard>
-
-      <SaveBar dirty={dirty} saving={saving} onSave={() => void handleSave()} onRevert={handleRevert} />
-
-      <BrowserSessionCard />
-    </div>
   );
 }
 

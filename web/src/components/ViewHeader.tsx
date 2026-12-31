@@ -125,6 +125,7 @@ export function revealInViewHeader(el: HTMLElement) {
 function OverflowActions({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const el = ref.current;
@@ -146,12 +147,23 @@ function OverflowActions({ children }: { children: ReactNode }) {
     };
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    // Crossing the breakpoint must not leave a stale open menu behind.
-    window.addEventListener("resize", close);
+    // Close only when the bar crosses the 48rem breakpoint (the More button is hidden from
+    // there on), not on every resize: an on-screen keyboard resizes the window too. Watch the
+    // bar (the size container) itself: a ResizeObserver on the button doesn't fire reliably
+    // when it becomes display:none.
+    const button = buttonRef.current;
+    const bar = ref.current?.closest<HTMLElement>('[class~="@container"]');
+    const observer =
+      button && bar && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (getComputedStyle(button).display === "none") close();
+          })
+        : null;
+    if (bar) observer?.observe(bar);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", close);
+      observer?.disconnect();
     };
   }, [open]);
 
@@ -164,6 +176,7 @@ function OverflowActions({ children }: { children: ReactNode }) {
       }}
     >
       <button
+        ref={buttonRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-label="More actions"
