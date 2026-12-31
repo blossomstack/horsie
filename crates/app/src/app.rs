@@ -1645,9 +1645,9 @@ pub struct TiApp {
     classifier: ClassifierConfig,
     title_model: TitleModelConfig,
     pub(crate) default_target: Option<AgentTarget>,
-    external_agents: ExternalAgentsConfig,
+    pub(crate) external_agents: ExternalAgentsConfig,
     pub(crate) external_agent_probes: HashMap<String, horsie_core::RuntimeProbeInfo>,
-    external_agents_probing: bool,
+    pub(crate) external_agents_probing: bool,
     cc_advanced_expanded: bool,
     pi_advanced_expanded: bool,
     agy_advanced_expanded: bool,
@@ -4322,7 +4322,11 @@ impl TiApp {
         self.sync_external_model_selects(window, cx);
     }
 
-    fn sync_external_model_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_external_model_selects(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_default_target_selects(window, cx);
         let build_candidate_add_opts = |runtime_id: &str,
                                         discovered: Vec<String>,

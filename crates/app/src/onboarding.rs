@@ -1,5 +1,6 @@
 use crate::app::TiApp;
 use crate::bot_avatar::render_bot_avatar;
+use crate::server_bridge::to_api_external_agents_config;
 use crate::settings::AppSettings;
 use crate::settings_ui::{StatusBadgeTone, settings_divider, settings_status_badge};
 use futures::StreamExt;
@@ -12,8 +13,9 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, Theme};
 use horsie_api::settings::{
     ProviderConfig, StartClaudeCodeSignInResponse, UpdateProviderConfigRequest,
+    UpdateSettingsRequest,
 };
-use horsie_core::AgentTarget;
+use horsie_core::{AgentTarget, ExternalAgentsConfig, RuntimeProbeInfo};
 
 pub const DEMO_PROVIDER_ID: &str = "demo";
 pub const DEMO_MODEL_ID: &str = "ti-demo-v1";
@@ -23,6 +25,9 @@ pub const CC_QUICK_MODELS: &[&str] = &["claude-opus-4-6", "sonnet"];
 
 pub const AGY_DEFAULT_MODEL: &str = "gemini-helium-medium";
 pub const AGY_QUICK_MODELS: &[&str] = &["gemini-helium-medium", "gemini-4-neon-medium"];
+
+/// Max model pills shown for Pi (besides "Default"); the full catalog lives in Settings.
+pub const PI_MAX_QUICK_MODELS: usize = 3;
 
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
 pub const OPENAI_DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
@@ -109,6 +114,8 @@ impl ByokProvider {
 pub enum OnboardingRuntimeChoice {
     ClaudeCode { model: String },
     Agy { model: String },
+    /// Pi Agent; an empty `model` keeps Pi's configured/discovered default.
+    Pi { model: String },
     NativeByok { provider: ByokProvider, model: String },
     Demo,
 }
@@ -118,6 +125,7 @@ impl OnboardingRuntimeChoice {
         match self {
             Self::ClaudeCode { model } => AgentTarget::claude_code(non_empty(model)),
             Self::Agy { model } => AgentTarget::agy(non_empty(model)),
+            Self::Pi { model } => AgentTarget::pi(non_empty(model)),
             Self::NativeByok { provider, model } => {
                 let m = non_empty(model).unwrap_or_else(|| provider.default_model().to_string());
                 AgentTarget::native(provider.id(), m)
@@ -130,6 +138,7 @@ impl OnboardingRuntimeChoice {
         match self {
             Self::ClaudeCode { .. } => "Claude Code",
             Self::Agy { .. } => "Antigravity (agy)",
+            Self::Pi { .. } => "Pi Agent",
             Self::NativeByok { provider, .. } => provider.label(),
             Self::Demo => "Offline Demo Mode",
         }
@@ -137,7 +146,7 @@ impl OnboardingRuntimeChoice {
 
     pub fn summary_model(&self) -> String {
         match self {
-            Self::ClaudeCode { model } | Self::Agy { model } => {
+            Self::ClaudeCode { model } | Self::Agy { model } | Self::Pi { model } => {
                 if model.trim().is_empty() {
                     "Default".to_string()
                 } else {
@@ -149,6 +158,125 @@ impl OnboardingRuntimeChoice {
             Self::Demo => format!("{DEMO_PROVIDER_ID} / {DEMO_MODEL_ID}"),
         }
     }
+
+    /// Enables the external runtime this choice runs on, so the server doesn't skip it as the
+    /// default target. Returns `true` if the config changed and needs saving.
+    pub fn enable_runtime(&self, ext: &mut ExternalAgentsConfig) -> bool {
+        let cfg = match self {
+            Self::ClaudeCode { .. } => &mut ext.claude_code,
+            Self::Agy { .. } => &mut ext.agy,
+            Self::Pi { .. } => &mut ext.pi,
+            Self::NativeByok { .. } | Self::Demo => return false,
+        };
+        let changed = !cfg.enabled;
+        cfg.enabled = true;
+        changed
+    }
+}
+
+/// Pi CLI detection state shown in the wizard, derived from the server's runtime probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiDetection {
+    Probing,
+    NotChecked,
+    Found {
+        path: Option<String>,
+        version: Option<String>,
+        /// Non-fatal probe issue, e.g. `pi --list-models` failed.
+        warning: Option<String>,
+    },
+    NotFound,
+    /// The binary resolved, but `pi --version` failed.
+    ProbeError {
+        message: String,
+    },
+}
+
+pub const PI_INSTALL_HINT: &str = "Pi CLI ('pi') not found in PATH or common install locations. \
+     Install Pi (or set its path in Settings → Models → External Agents), then Re-check.";
+
+impl PiDetection {
+    pub fn from_probe(probe: Option<&RuntimeProbeInfo>, probing: bool) -> Self {
+        match probe {
+            None if probing => Self::Probing,
+            None => Self::NotChecked,
+            Some(p) if p.available => Self::Found {
+                path: p.resolved_binary_path.clone(),
+                version: p.version.clone().filter(|v| !v.trim().is_empty()),
+                warning: p.error.clone().filter(|e| !e.trim().is_empty()),
+            },
+            Some(p) if p.resolved_binary_path.is_some() => Self::ProbeError {
+                message: p
+                    .error
+                    .clone()
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or_else(|| "`pi --version` failed.".to_string()),
+            },
+            Some(_) => Self::NotFound,
+        }
+    }
+
+    pub fn is_found(&self) -> bool {
+        matches!(self, Self::Found { .. })
+    }
+
+    pub fn badge(&self) -> (String, StatusBadgeTone) {
+        match self {
+            Self::Probing => ("Detecting…".to_string(), StatusBadgeTone::Muted),
+            Self::NotChecked => ("Not checked".to_string(), StatusBadgeTone::Muted),
+            Self::Found { version, .. } => {
+                let label = match version {
+                    Some(v) => format!("Installed · v{v}"),
+                    None => "Installed".to_string(),
+                };
+                (label, StatusBadgeTone::Success)
+            }
+            Self::NotFound => ("Not installed".to_string(), StatusBadgeTone::Muted),
+            Self::ProbeError { .. } => ("Error".to_string(), StatusBadgeTone::Error),
+        }
+    }
+
+    /// One-line diagnostic under the Pi card header.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Probing => "Detecting the Pi CLI and its models…".to_string(),
+            Self::NotChecked => "Not checked yet. Click Re-check to detect the Pi CLI.".to_string(),
+            Self::Found { path, warning, .. } => {
+                let mut text = match path {
+                    Some(path) => format!("Found 'pi' at {path}"),
+                    None => "Found 'pi' on PATH".to_string(),
+                };
+                if let Some(w) = warning {
+                    text.push_str(&format!(" · Model list unavailable: {w}"));
+                }
+                text
+            }
+            Self::NotFound => PI_INSTALL_HINT.to_string(),
+            Self::ProbeError { message } => message.clone(),
+        }
+    }
+}
+
+/// Quick-pick Pi models (shown next to the "Default" pill): discovered models, deduplicated and
+/// capped at [`PI_MAX_QUICK_MODELS`]. A currently selected model outside that list is kept.
+pub fn pi_quick_models(probe: Option<&RuntimeProbeInfo>, selected: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(p) = probe {
+        for m in &p.discovered_models {
+            let m = m.trim();
+            if out.len() >= PI_MAX_QUICK_MODELS {
+                break;
+            }
+            if !m.is_empty() && !out.iter().any(|o| o == m) {
+                out.push(m.to_string());
+            }
+        }
+    }
+    let selected = selected.trim();
+    if !selected.is_empty() && !out.iter().any(|o| o == selected) {
+        out.push(selected.to_string());
+    }
+    out
 }
 
 fn non_empty(raw: &str) -> Option<String> {
@@ -245,6 +373,8 @@ pub struct OnboardingState {
     pub selected_runtime: Option<OnboardingRuntimeChoice>,
     pub cc_model: String,
     pub agy_model: String,
+    /// Empty = Pi's configured/discovered default.
+    pub pi_model: String,
     pub byok_provider: ByokProvider,
     pub cc_auth_token_configured: Option<bool>,
     pub cc_auth_busy: bool,
@@ -264,6 +394,7 @@ impl Default for OnboardingState {
             selected_runtime: None,
             cc_model: CC_DEFAULT_MODEL.to_string(),
             agy_model: AGY_DEFAULT_MODEL.to_string(),
+            pi_model: String::new(),
             byok_provider: ByokProvider::Anthropic,
             cc_auth_token_configured: None,
             cc_auth_busy: false,
@@ -287,6 +418,9 @@ impl OnboardingState {
 
     pub fn advance(&mut self) {
         self.step = self.step.next();
+        if self.step == OnboardingStep::Ready {
+            self.feedback = None;
+        }
     }
 
     pub fn go_back(&mut self) {
@@ -297,6 +431,17 @@ impl OnboardingState {
         self.selected_runtime = Some(OnboardingRuntimeChoice::Demo);
         self.feedback = None;
         self.step = OnboardingStep::Ready;
+    }
+
+    /// Selects Pi Agent; `model = None` keeps the current `pi_model` choice.
+    pub fn select_pi(&mut self, model: Option<String>) {
+        if let Some(model) = model {
+            self.pi_model = model.trim().to_string();
+        }
+        self.selected_runtime = Some(OnboardingRuntimeChoice::Pi {
+            model: self.pi_model.clone(),
+        });
+        self.feedback = None;
     }
 
     pub fn selected_agent_target(&self) -> AgentTarget {
@@ -412,6 +557,12 @@ impl TiApp {
                 self.onboarding.selected_runtime = Some(OnboardingRuntimeChoice::Agy {
                     model: self.onboarding.agy_model.clone(),
                 });
+            } else if self
+                .external_agent_probes
+                .get(horsie_core::RUNTIME_PI)
+                .is_some_and(|p| p.available)
+            {
+                self.onboarding.select_pi(None);
             }
         }
         self.refresh_onboarding_claude_code_auth(window, cx);
@@ -429,6 +580,9 @@ impl TiApp {
     }
 
     fn finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enable_onboarding_runtime(window, cx) {
+            return;
+        }
         let target = self.onboarding.selected_agent_target();
         self.set_global_default_target(Some(target), window, cx);
         self.mark_onboarding_completed_silently();
@@ -437,6 +591,54 @@ impl TiApp {
         let ti_space_id = self.ti_bot.space_id.clone();
         self.open_ti_space_chat(ti_space_id, window, cx);
         cx.notify();
+    }
+
+    /// Enables the selected external runtime (e.g. `external_agents.pi.enabled`) on the server.
+    /// Returns `false` (and shows the error) if saving failed, so the wizard stays open.
+    fn enable_onboarding_runtime(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(choice) = self.onboarding.selected_runtime.clone() else {
+            return true;
+        };
+        let mut ext = self.external_agents.clone();
+        if !choice.enable_runtime(&mut ext) {
+            return true;
+        }
+        let Some(client) = self.server_client.clone() else {
+            self.onboarding.feedback = Some(("Not connected to server.".to_string(), true));
+            cx.notify();
+            return false;
+        };
+        let req = UpdateSettingsRequest::new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(to_api_external_agents_config(&ext)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        match self.runtime.block_on(client.update_settings(&req)) {
+            Ok(_) => {
+                self.external_agents = ext;
+                self.sync_external_model_selects(window, cx);
+                true
+            }
+            Err(err) => {
+                self.onboarding.feedback = Some((
+                    format!("Failed to enable {}: {err}", choice.summary_title()),
+                    true,
+                ));
+                cx.notify();
+                false
+            }
+        }
     }
 
     fn refresh_onboarding_claude_code_auth(
@@ -928,6 +1130,15 @@ impl TiApp {
             (false, _) => ("Not detected", StatusBadgeTone::Muted),
         };
 
+        let pi_detection = PiDetection::from_probe(
+            self.external_agent_probes.get(horsie_core::RUNTIME_PI),
+            self.external_agents_probing,
+        );
+        let (pi_label, pi_tone) = match &pi_detection {
+            PiDetection::NotFound => ("Not detected".to_string(), StatusBadgeTone::Muted),
+            other => other.badge(),
+        };
+
         let has_native = has_real_native_provider(&self.provider_configs);
         let (native_label, native_tone) = if has_native {
             ("Configured", StatusBadgeTone::Success)
@@ -945,7 +1156,7 @@ impl TiApp {
             theme.foreground,
         );
 
-        let status_row = |icon: IconName, name: &'static str, detail: &'static str, badge_label: &'static str, tone: StatusBadgeTone| {
+        let status_row = |icon: IconName, name: &'static str, detail: &'static str, badge_label: SharedString, tone: StatusBadgeTone| {
             div()
                 .w_full()
                 .flex()
@@ -1042,7 +1253,7 @@ impl TiApp {
                         IconName::SquareTerminal,
                         "Claude Code CLI",
                         "Local coding agent runtime",
-                        cc_label,
+                        cc_label.into(),
                         cc_tone,
                     ))
                     .child(settings_divider(theme))
@@ -1050,15 +1261,23 @@ impl TiApp {
                         IconName::SquareTerminal,
                         "Antigravity (agy)",
                         "Local Gemini coding agent runtime",
-                        agy_label,
+                        agy_label.into(),
                         agy_tone,
+                    ))
+                    .child(settings_divider(theme))
+                    .child(status_row(
+                        IconName::SquareTerminal,
+                        "Pi Agent (pi)",
+                        "Local multi-provider coding agent runtime",
+                        pi_label.into(),
+                        pi_tone,
                     ))
                     .child(settings_divider(theme))
                     .child(status_row(
                         IconName::Settings2,
                         "Native Providers",
                         "Anthropic, OpenAI / Ollama / oMLX, Vertex AI",
-                        native_label,
+                        native_label.into(),
                         native_tone,
                     )),
             )
@@ -1080,6 +1299,10 @@ impl TiApp {
         let agy_selected = matches!(
             self.onboarding.selected_runtime,
             Some(OnboardingRuntimeChoice::Agy { .. })
+        );
+        let pi_selected = matches!(
+            self.onboarding.selected_runtime,
+            Some(OnboardingRuntimeChoice::Pi { .. })
         );
         let byok_selected = matches!(
             self.onboarding.selected_runtime,
@@ -1398,6 +1621,139 @@ impl TiApp {
                 )
             });
 
+        let pi_probe = self.external_agent_probes.get(horsie_core::RUNTIME_PI);
+        let pi_detection = PiDetection::from_probe(pi_probe, self.external_agents_probing);
+        let pi_found = pi_detection.is_found();
+        let (pi_badge_label, pi_badge_tone) = pi_detection.badge();
+        let pi_detail_is_error = matches!(pi_detection, PiDetection::ProbeError { .. });
+        let pi_model_pills = pi_found.then(|| {
+            let current = self.onboarding.pi_model.trim().to_string();
+            // An unset model runs on `external_agents.pi.default_model`, else Pi's own default.
+            let default_label: SharedString = match self
+                .external_agents
+                .pi
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                Some(m) => format!("Default ({m})").into(),
+                None => "Pi default".into(),
+            };
+            let options = std::iter::once((String::new(), default_label)).chain(
+                pi_quick_models(pi_probe, &current)
+                    .into_iter()
+                    .map(|m| (m.clone(), SharedString::from(m))),
+            );
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .children(options.enumerate().map(|(ix, (model_id, label))| {
+                    let mut btn =
+                        Button::new(SharedString::from(format!("onboarding-pi-model-{ix}")))
+                            .xsmall()
+                            .label(label);
+                    btn = if current == model_id {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.onboarding.select_pi(Some(model_id.clone()));
+                        cx.notify();
+                    }))
+                }))
+        });
+
+        let pi_card = div()
+            .w_full()
+            .p_3p5()
+            .rounded_lg()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(if pi_selected {
+                theme.primary
+            } else {
+                theme.border
+            })
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::SquareTerminal).size(px(15.0)).text_color(theme.foreground))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Pi Agent (pi)"),
+                            )
+                            .child(settings_status_badge(pi_badge_label, pi_badge_tone, theme)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("onboarding-pi-recheck-btn")
+                                    .outline()
+                                    .xsmall()
+                                    .label(if self.external_agents_probing {
+                                        "Checking…"
+                                    } else {
+                                        "Re-check"
+                                    })
+                                    .disabled(self.external_agents_probing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.probe_external_agents(window, cx);
+                                    })),
+                            )
+                            .child(
+                                {
+                                    let mut btn = Button::new("onboarding-select-pi-btn")
+                                        .xsmall()
+                                        .label(if pi_selected { "Selected" } else { "Select" })
+                                        .disabled(!pi_found && !pi_selected);
+                                    if pi_selected {
+                                        btn = btn.primary();
+                                    } else {
+                                        btn = btn.outline();
+                                    }
+                                    btn
+                                }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.onboarding.select_pi(None);
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if pi_detail_is_error {
+                        Hsla::from(rgb(0xf85149))
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(pi_detection.detail()),
+            )
+            .children(pi_model_pills);
+
         let active_byok = self.onboarding.byok_provider;
         let byok_pills = div().flex().items_center().gap_1p5().children(
             [
@@ -1536,6 +1892,7 @@ impl TiApp {
             )
             .child(cc_card)
             .child(agy_card)
+            .child(pi_card)
             .child(
                 div()
                     .pt_1()
@@ -1647,6 +2004,19 @@ impl TiApp {
                                     .child(choice.summary_model()),
                             ),
                     ),
+            )
+            .when_some(
+                self.onboarding.feedback.as_ref().filter(|(_, is_err)| *is_err),
+                |el, (msg, _)| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .max_w(px(420.0))
+                            .text_xs()
+                            .text_color(Hsla::from(rgb(0xf85149)))
+                            .child(msg.clone()),
+                    )
+                },
             )
             .into_any_element()
     }
@@ -1852,6 +2222,167 @@ mod tests {
             state.selected_agent_target(),
             AgentTarget::native(DEMO_PROVIDER_ID, DEMO_MODEL_ID)
         );
+    }
+
+    fn pi_probe(
+        available: bool,
+        path: Option<&str>,
+        version: Option<&str>,
+        models: &[&str],
+        default_model: Option<&str>,
+        error: Option<&str>,
+    ) -> RuntimeProbeInfo {
+        RuntimeProbeInfo {
+            runtime_id: horsie_core::RUNTIME_PI.to_string(),
+            available,
+            resolved_binary_path: path.map(str::to_string),
+            version: version.map(str::to_string),
+            discovered_models: models.iter().map(|m| m.to_string()).collect(),
+            default_model: default_model.map(str::to_string),
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn pi_detection_covers_detected_not_found_and_probe_error() {
+        assert_eq!(PiDetection::from_probe(None, true), PiDetection::Probing);
+        assert_eq!(PiDetection::from_probe(None, false), PiDetection::NotChecked);
+        assert!(!PiDetection::NotChecked.is_found());
+
+        let found = pi_probe(true, Some("/Users/me/.local/bin/pi"), Some("1.12.0"), &[], None, None);
+        let det = PiDetection::from_probe(Some(&found), true);
+        assert!(det.is_found());
+        assert_eq!(det.badge(), ("Installed · v1.12.0".to_string(), StatusBadgeTone::Success));
+        assert_eq!(det.detail(), "Found 'pi' at /Users/me/.local/bin/pi");
+
+        let found_warn = pi_probe(true, Some("/opt/pi"), None, &[], None, Some("timed out"));
+        let det = PiDetection::from_probe(Some(&found_warn), false);
+        assert_eq!(det.badge().0, "Installed");
+        assert_eq!(det.detail(), "Found 'pi' at /opt/pi · Model list unavailable: timed out");
+
+        let missing = pi_probe(false, None, None, &[], None, Some("Pi CLI ('pi') not found"));
+        let det = PiDetection::from_probe(Some(&missing), false);
+        assert_eq!(det, PiDetection::NotFound);
+        assert_eq!(det.badge(), ("Not installed".to_string(), StatusBadgeTone::Muted));
+        assert_eq!(det.detail(), PI_INSTALL_HINT);
+
+        let broken = pi_probe(
+            false,
+            Some("/Users/me/.local/bin/pi"),
+            None,
+            &[],
+            None,
+            Some("Found 'pi' at /Users/me/.local/bin/pi, but `pi --version` failed: env: node: No such file or directory"),
+        );
+        let det = PiDetection::from_probe(Some(&broken), false);
+        assert!(!det.is_found());
+        assert_eq!(det.badge(), ("Error".to_string(), StatusBadgeTone::Error));
+        assert!(det.detail().contains("`pi --version` failed: env: node"));
+
+        let broken_no_msg = pi_probe(false, Some("/x/pi"), None, &[], None, None);
+        assert_eq!(
+            PiDetection::from_probe(Some(&broken_no_msg), false).detail(),
+            "`pi --version` failed."
+        );
+    }
+
+    #[test]
+    fn pi_quick_models_dedupe_cap_and_keep_selection() {
+        assert!(pi_quick_models(None, "").is_empty());
+        assert_eq!(pi_quick_models(None, " custom/m "), vec!["custom/m"]);
+
+        let probe = pi_probe(
+            true,
+            Some("/x/pi"),
+            None,
+            &[" openai/gpt-5 ", "openai/gpt-5", "", "anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "x/y"],
+            Some("anthropic/claude-sonnet-4"),
+            None,
+        );
+        assert_eq!(
+            pi_quick_models(Some(&probe), ""),
+            vec!["openai/gpt-5", "anthropic/claude-sonnet-4", "google/gemini-2.5-pro"]
+        );
+        assert_eq!(
+            pi_quick_models(Some(&probe), "x/y"),
+            vec!["openai/gpt-5", "anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "x/y"]
+        );
+        assert_eq!(pi_quick_models(Some(&probe), "openai/gpt-5").len(), PI_MAX_QUICK_MODELS);
+    }
+
+    #[test]
+    fn selecting_pi_and_finishing_yields_enabled_pi_default_target() {
+        let mut state = OnboardingState::default();
+        state.advance();
+
+        // Default model: keeps Pi's configured/discovered default.
+        state.feedback = Some(("stale".to_string(), true));
+        state.select_pi(None);
+        assert!(state.can_continue_from_runtime());
+        assert_eq!(state.feedback, None);
+        assert_eq!(state.selected_agent_target(), AgentTarget::pi(None));
+        let choice = state.selected_runtime.clone().unwrap();
+        assert_eq!(choice.summary_title(), "Pi Agent");
+        assert_eq!(choice.summary_model(), "Default");
+
+        // Explicit model pill.
+        state.select_pi(Some(" openai/gpt-5 ".to_string()));
+        assert_eq!(state.pi_model, "openai/gpt-5");
+        assert_eq!(
+            state.selected_agent_target(),
+            AgentTarget::pi(Some("openai/gpt-5".to_string()))
+        );
+        // Re-selecting the card keeps the chosen model; "Default" pill clears it.
+        state.select_pi(None);
+        assert_eq!(state.pi_model, "openai/gpt-5");
+        state.select_pi(Some(String::new()));
+        assert_eq!(state.selected_agent_target(), AgentTarget::pi(None));
+
+        state.advance();
+        assert_eq!(state.step, OnboardingStep::Ready);
+
+        // Finish enables external_agents.pi exactly once, and nothing else.
+        let mut ext = ExternalAgentsConfig::default();
+        assert!(!ext.pi.enabled);
+        let choice = state.selected_runtime.clone().unwrap();
+        assert!(choice.enable_runtime(&mut ext));
+        assert!(ext.pi.enabled);
+        assert!(!ext.claude_code.enabled);
+        assert!(!ext.agy.enabled);
+        assert!(!choice.enable_runtime(&mut ext));
+
+        // The saved default round-trips as a Pi target.
+        let target = state.selected_agent_target();
+        assert_eq!(target.runtime_id(), horsie_core::RUNTIME_PI);
+        assert!(has_non_demo_default_target(Some(&target)));
+    }
+
+    #[test]
+    fn enable_runtime_only_touches_external_cli_choices() {
+        let mut ext = ExternalAgentsConfig::default();
+        assert!(OnboardingRuntimeChoice::ClaudeCode { model: String::new() }.enable_runtime(&mut ext));
+        assert!(ext.claude_code.enabled);
+        assert!(OnboardingRuntimeChoice::Agy { model: String::new() }.enable_runtime(&mut ext));
+        assert!(ext.agy.enabled);
+
+        let mut ext = ExternalAgentsConfig::default();
+        let before = ext.clone();
+        assert!(!OnboardingRuntimeChoice::Demo.enable_runtime(&mut ext));
+        assert!(!OnboardingRuntimeChoice::NativeByok {
+            provider: ByokProvider::Anthropic,
+            model: String::new(),
+        }
+        .enable_runtime(&mut ext));
+        assert_eq!(ext, before);
+    }
+
+    #[test]
+    fn advancing_to_ready_clears_stale_feedback() {
+        let mut state = OnboardingState::default();
+        state.advance();
+        state.feedback = Some(("Failed to save provider: boom".to_string(), true));
+        state.advance();
+        assert_eq!(state.feedback, None);
     }
 
     #[test]
