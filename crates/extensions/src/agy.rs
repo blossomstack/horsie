@@ -3788,7 +3788,7 @@ while IFS= read -r line; do
     *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
     *'"method":"session/prompt"'*)
       for i in 1 2 3 4; do
-        sleep 0.1
+        sleep 0.3
         echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-stream-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"c$i-\"}}}}"
       done
       echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
@@ -3797,8 +3797,9 @@ done
 "#;
         let script = write_script(&dir, script_body);
         let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
-        // Total stream time ~400ms > 250ms timeout, but gap between chunks (~100ms) < 250ms.
-        runtime.set_idle_hang_timeout(Duration::from_millis(250));
+        // Total stream time ~1.2s > 1s timeout, but gap between chunks (~300ms) < 1s.
+        // Generous margins: slow CI runners can stall the script for a few hundred ms.
+        runtime.set_idle_hang_timeout(Duration::from_millis(1000));
 
         let mut history = Vec::new();
         let stop = runtime
