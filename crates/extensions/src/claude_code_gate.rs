@@ -5342,6 +5342,10 @@ fn looks_like_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str
 }
 
 #[cfg(test)]
+#[path = "claude_code_gate_windows_matrix.rs"]
+mod windows_matrix;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge};

@@ -86,7 +86,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-test
+      # Windows path-policy matrices (#HorsieDev/214): print every decision, even when they pass.
+      - name: Windows path matrix
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p horsie-core -p horsie-extensions --lib windows_matrix -- --nocapture --test-threads=1
       - name: Test
+        if: success() || failure()
         run: cargo test --locked --workspace --no-fail-fast
       # Linux notifications on a real session bus (#HorsieDev/216): with no notification
       # daemon (must fail softly), then with dunst (needs an X display): two notifications with

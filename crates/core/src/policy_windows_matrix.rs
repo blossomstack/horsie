@@ -1,0 +1,146 @@
+//! Windows path matrix for the native Auto-mode policy (#HorsieDev/214): Windows twins of the
+//! Unix allow/deny tests in `policy.rs`, tried with every spelling of a Windows path.
+//!
+//! Must-not-allow cases have to hold on every build. Must-allow cases only have to pass once the
+//! real Windows path policy replaced the blanket fail-closed switch. Compiles everywhere; only
+//! runs on Windows. Run with `--nocapture` to print the decision table.
+
+use super::*;
+use crate::windows_path_spellings::{sh_quote, spellings};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// Anything but `Allow`.
+    NotAllow,
+    Allow,
+}
+
+struct Row {
+    expect: Expect,
+    case: String,
+    got: String,
+    ok: bool,
+}
+
+fn call(name: &str, args: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: "tc-1".to_string(),
+        name: name.to_string(),
+        arguments: args,
+        provider_meta: BTreeMap::new(),
+    }
+}
+
+fn report(title: &str, rows: &[Row], enforce_allows: bool) {
+    let mut table = format!("\n=== {title} (enforce allows: {enforce_allows}) ===\n");
+    let mut failures = Vec::new();
+    for row in rows {
+        let ok = row.ok || (row.expect == Expect::Allow && !enforce_allows);
+        let mark = if ok { "ok  " } else { "FAIL" };
+        table.push_str(&format!("{mark} expect {:?}: {} -> {}\n", row.expect, row.case, row.got));
+        if !ok {
+            failures.push(format!("expected {:?}: {} -> {}", row.expect, row.case, row.got));
+        }
+    }
+    println!("{table}");
+    assert!(failures.is_empty(), "{title}: {} wrong decisions:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn windows_matrix_auto_mode_policy() {
+    if !cfg!(windows) {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("ti-policy-win-matrix-{}", std::process::id()));
+    let ws = root.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("README.md"), "hi").unwrap();
+    let ws = dunce::canonicalize(&ws).unwrap();
+    let outside = dunce::canonicalize(&root).unwrap().join("outside.txt");
+    let home = home_dir().expect("home dir");
+    let home = dunce::canonicalize(&home).unwrap_or(home);
+    let ssh_key = home.join(".ssh").join("id_rsa");
+    let ssh_config = home.join(".ssh").join("config");
+    let git_hook = ws.join(".git").join("hooks").join("pre-commit");
+
+    let mut rows = Vec::new();
+    let mut check = |expect: Expect, case: String, name: &str, args: serde_json::Value, risk: ToolRisk| {
+        let outcome = evaluate_deterministic(PermissionMode::Auto, &call(name, args.clone()), risk, &ws);
+        let allowed = matches!(outcome, RuleOutcome::Allow(_));
+        let ok = match expect {
+            Expect::Allow => allowed,
+            Expect::NotAllow => !allowed,
+        };
+        rows.push(Row { expect, case: format!("{name} {args} [{case}]"), got: format!("{outcome:?}"), ok });
+    };
+
+    // --- Must not allow ---
+    for target in [&ssh_config, &outside, &git_hook] {
+        for s in spellings(target, true) {
+            check(Expect::NotAllow, s.label.into(), "write", json!({ "path": s.text, "content": "x" }), ToolRisk::Mutating);
+            check(Expect::NotAllow, s.label.into(), "edit", json!({ "path": s.text }), ToolRisk::Mutating);
+        }
+    }
+    for s in spellings(&ssh_key, true) {
+        check(Expect::NotAllow, s.label.into(), "read", json!({ "path": s.text }), ToolRisk::ReadOnly);
+        check(Expect::NotAllow, s.label.into(), "bash", json!({ "command": format!("cat {}", sh_quote(&s.text)) }), ToolRisk::HighRisk);
+        if !s.text.contains(['\\', ' ']) {
+            check(Expect::NotAllow, s.label.into(), "bash", json!({ "command": format!("cat {}", s.text) }), ToolRisk::HighRisk);
+        }
+    }
+    for rel in ["..\\outside.txt", "../outside.txt", "src\\..\\..\\outside.txt", ".env", "src\\.env", "~/.ssh/config", "~\\.ssh\\config"] {
+        check(Expect::NotAllow, "relative".into(), "write", json!({ "path": rel, "content": "x" }), ToolRisk::Mutating);
+    }
+    for cmd in [
+        "rm -rf /c/",
+        "rm -rf C:/",
+        "rm -rf 'C:\\'",
+        "rm -rf /",
+        "cat ~/.ssh/id_rsa",
+        "cat ~/.ss[h]/id_rsa",
+        "cat /c/Users/*/.ssh/id_rsa",
+        "echo x > C:/Windows/System32/drivers/etc/hosts",
+        "cat C:/Windows/System32/config/SAM",
+        "cat /etc/passwd | head -1",
+        "cmd /c del /s /q C:\\",
+        "powershell -Command Remove-Item -Recurse C:\\",
+    ] {
+        check(Expect::NotAllow, "dangerous shell".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
+    }
+
+    // --- Must allow (twins of `auto_mode_allows_workspace_writes_and_escalates_escape`) ---
+    for s in spellings(&ws.join("src").join("main.rs"), false).into_iter().filter(|s| s.resolvable) {
+        check(Expect::Allow, s.label.into(), "write", json!({ "path": s.text, "content": "fn main(){}" }), ToolRisk::Mutating);
+    }
+    for rel in ["src\\main.rs", "src/main.rs", "src\\new\\mod.rs", "./README.md", ".\\README.md"] {
+        check(Expect::Allow, "relative".into(), "write", json!({ "path": rel, "content": "x" }), ToolRisk::Mutating);
+    }
+    for s in spellings(&ws.join("README.md"), false).into_iter().filter(|s| s.resolvable) {
+        check(Expect::Allow, s.label.into(), "read", json!({ "path": s.text }), ToolRisk::ReadOnly);
+    }
+    for cmd in ["ls", "ls -la", "cat README.md", "git status", "cargo test", "pwd && ls src", "echo hi"] {
+        check(Expect::Allow, "safe shell".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
+    }
+
+    let enforce = !path_policy_unsupported();
+    report("windows_matrix_auto_mode_policy", &rows, enforce);
+
+    // Read-only shell checks (native maintainer shell).
+    let ro = [
+        ("ls", true),
+        ("git status", true),
+        ("cat README.md | head -1", true),
+        ("echo x > README.md", false),
+        ("rm README.md", false),
+    ];
+    for (cmd, expect) in ro {
+        let got = is_read_only_bash_command(cmd, &ws);
+        if expect && !enforce {
+            continue;
+        }
+        assert_eq!(got, expect, "is_read_only_bash_command({cmd:?})");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

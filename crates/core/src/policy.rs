@@ -3250,6 +3250,10 @@ pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[path = "policy_windows_matrix.rs"]
+mod windows_matrix;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
