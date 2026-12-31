@@ -70,19 +70,19 @@ beforeEach(() => {
 
 describe("SpacesTab Computer Control visibility", () => {
   it("shows the toggle when the server supports it", async () => {
-    renderTab({ computerControl: true }, false);
+    renderTab({ capabilities: { computerControl: true } }, false);
     expect(await screen.findByRole("switch", SWITCH)).toBeInTheDocument();
   });
 
   it("hides the toggle when unsupported", async () => {
-    const f = renderTab({ computerControl: false }, false);
+    const f = renderTab({ capabilities: { computerControl: false } }, false);
     await screen.findByLabelText("Name");
     await healthFetched(f);
     expect(screen.queryByRole("switch", SWITCH)).not.toBeInTheDocument();
   });
 
   it("keeps the toggle when unsupported but already enabled", async () => {
-    const f = renderTab({ computerControl: false }, true);
+    const f = renderTab({ capabilities: { computerControl: false } }, true);
     await healthFetched(f);
     expect(await screen.findByRole("switch", SWITCH)).toHaveAttribute("aria-checked", "true");
   });

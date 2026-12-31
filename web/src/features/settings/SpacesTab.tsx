@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, FolderOpen, Monitor, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import type { AgentTarget, ProviderInfo, Space, ThinkingLevel } from "../../api";
 import {
-  getHealth,
   updateSpacePermissions,
   type FullSettings,
 } from "../../api/settings";
@@ -32,9 +31,10 @@ function useComputerControlSupported(): boolean {
   const [supported, setSupported] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    getHealth(api)
+    api
+      .getHealth()
       .then((h) => {
-        if (!cancelled) setSupported(h.computerControl === true);
+        if (!cancelled) setSupported(h.capabilities?.computerControl === true);
       })
       .catch(() => {
         if (!cancelled) setSupported(false);
