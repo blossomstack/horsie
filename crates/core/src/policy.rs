@@ -514,6 +514,14 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
                 // Reads are left to the normal rules (the Git root is a sensitive dir: ask).
                 return None;
             }
+            // A mutating command run in or above a user-named root: bare names (`mv Programs
+            // P2`) aren't path-like, so the cwd itself decides (M1).
+            if let Some(r) = root.as_ref().filter(|_| !admin_only) {
+                let wd = PathRef::literal(canonicalize_best_effort(working_dir));
+                if wd.could_reach_or_be_ancestor_of(r) {
+                    return deny(root_msg(r));
+                }
+            }
             let mut words = crate::native_path::shell_words(cmd, false);
             words.extend(crate::native_path::shell_words(cmd, true));
             words.extend(crate::native_path::scan_native_paths(cmd));

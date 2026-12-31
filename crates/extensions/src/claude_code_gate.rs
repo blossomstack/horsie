@@ -456,7 +456,12 @@ fn git_root_block(path: &Path, use_: GitRootUse) -> Option<GateDecision> {
         // Files (agent-writable). A Program Files root is admin-only, and Git Bash maps ordinary
         // text like `/usr/bin/env` into it, so blocking mentions would be all false positives
         // (M3). Mentions also cover the root's ancestors: renaming `…\Programs` swaps it (M1).
-        GitRootUse::ShellCwd => !admin_only && could_reach_dir(path, root),
+        // ... and a mutating command run IN the root, inside it, or in a folder above it (bare
+        // names like `mv Programs P2` aren't path candidates) (M1).
+        GitRootUse::ShellCwd => {
+            !admin_only
+                && path_ref_from_resolved(path).could_reach_or_be_ancestor_of(&canonical_dir(root))
+        }
         GitRootUse::ShellMention => {
             !admin_only
                 && path_ref_from_resolved(path).could_reach_or_be_ancestor_of(&canonical_dir(root))

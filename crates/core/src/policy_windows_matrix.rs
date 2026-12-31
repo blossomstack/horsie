@@ -285,9 +285,17 @@ fn windows_matrix_auto_mode_policy() {
             format!("cp x.exe {}", sh_quote(&curl_exe.to_string_lossy())),
             format!("rm -f {}", sh_quote(&bash_exe.to_string_lossy())),
             format!("mv {} P2", sh_quote(&programs.to_string_lossy())),
+            format!("cd {} && mv Programs P2", sh_quote(&programs.parent().unwrap().to_string_lossy())),
             format!("python -c 'import os; os.rename(\"{}\", \"x\")'", programs.to_string_lossy().replace('\\', "\\\\")),
         ] {
             deny_in_all_modes("bash", json!({ "command": cmd }), "N2/M1 user-named root", &mut n2_rows);
+        }
+        // Run from the folder above the root (working dir), a bare `mv Programs P2` is denied.
+        let local = programs.parent().unwrap().to_path_buf();
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+            let outcome = evaluate_deterministic(mode, &call("bash", json!({ "command": "mv Programs P2" })), ToolRisk::Mutating, &local);
+            let ok = matches!(outcome, RuleOutcome::Deny(_));
+            n2_rows.push(Row { expect: Expect::NotAllow, case: format!("bash mv Programs P2 in {} [M1 cwd above root, {mode:?}]", local.display()), got: format!("{outcome:?}"), ok });
         }
     }
     crate::git_bash::override_git_bash_on_this_thread(None);

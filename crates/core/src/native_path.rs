@@ -232,12 +232,23 @@ pub fn fold_windows_component(seg: &str) -> Option<String> {
     // A glob/brace pattern is folded only after bash expands it, so it can't be folded here:
     // `[s:]paces` must stay a pattern that matches `spaces`. If folding would change it, the
     // expansion can't be predicted.
-    if seg.contains(['*', '?', '[', '{', '(']) {
+    if is_glob_like_component(seg) {
         return (!seg.contains(':') && !seg.ends_with(['.', ' '])).then(|| seg.to_string());
     }
     let base = seg.split(':').next().unwrap_or(seg);
     let trimmed = base.trim_end_matches(['.', ' ']);
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// `true` if bash could expand `seg` as a pattern: `*`, `?`, a `[...]` class, an extglob or
+/// zsh group `(..)`, or a brace group `{..}`. A lone `{` or `[` (awk code like `{print $1 `) is
+/// literal text, not a pattern.
+fn is_glob_like_component(seg: &str) -> bool {
+    let closes = |open: char, close: char| {
+        seg.find(open)
+            .is_some_and(|i| seg[i + open.len_utf8()..].contains(close))
+    };
+    seg.contains(['*', '?']) || closes('[', ']') || closes('{', '}') || closes('(', ')')
 }
 
 /// The case-insensitive comparison key for a canonical Windows path string: lower-cased (NTFS
@@ -1097,6 +1108,9 @@ mod tests {
         assert_eq!(fold_windows_component("[s:]paces").as_deref(), None);
         assert_eq!(fold_windows_component("{spaces,a:b}").as_deref(), None);
         assert_eq!(fold_windows_component("bot*.").as_deref(), None);
+        // A lone `{` / `[` is literal text (awk code), folded like any name.
+        assert_eq!(fold_windows_component("{print $1 ").as_deref(), Some("{print $1"));
+        assert_eq!(fold_windows_component("a[ ").as_deref(), Some("a["));
         assert_eq!(windows_case_key(r"C:\Users\ME"), r"c:\users\me");
     }
 
