@@ -24,6 +24,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 futures = { workspace = true }
 reqwest = { workspace = true }
 ring = "0.17"
+rust-embed = { version = "8", features = ["include-exclude"] }
 horsie-api = { path = "../api" }
 horsie-client = { path = "../client" }
 horsie-core = { path = "../core" }
