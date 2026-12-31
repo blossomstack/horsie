@@ -411,8 +411,11 @@ async fn kill_9_mid_delivery_redelivers_each_event_once_after_restart() {
         .state
         .send_or_queue_message(&bot.session_id, "work".into(), None, false)
         .unwrap();
-    wait_for("the setup turn to start", 10, || {
-        setup.state.is_session_running(&bot.session_id) && in_flight(&setup, &bot.session_id)
+    // Once `HUNG` exists, the CLI's pid is in `pids.log`, so it gets killed below.
+    wait_for("the setup turn to hang", 10, || {
+        setup.state.is_session_running(&bot.session_id)
+            && in_flight(&setup, &bot.session_id)
+            && bin.0.join("HUNG").exists()
     })
     .await;
     setup.shutdown().await.expect("shutdown");

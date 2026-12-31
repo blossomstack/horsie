@@ -4829,15 +4829,15 @@ mod wake_tests {
                 horsie_core::ThinkingLevel::Off,
             )
             .unwrap();
+        let mut muted = state
+            .store
+            .get_bot_inbox_settings(&bot.id)
+            .unwrap()
+            .muted_event_types;
+        muted.push("issue_assigned".into());
         state
             .store
-            .update_bot_inbox_settings(
-                &bot.id,
-                None,
-                None,
-                Some(vec!["issue_assigned".into()]),
-                None,
-            )
+            .update_bot_inbox_settings(&bot.id, None, None, Some(muted), None)
             .unwrap();
         bot
     }
