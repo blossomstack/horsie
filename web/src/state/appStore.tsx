@@ -52,6 +52,7 @@ export interface AppStoreValue {
   sidebarCollapsed: boolean;
   mobileDrawerOpen: boolean;
   quickSwitcherOpen: boolean;
+  setupWizardOpen: boolean;
   createSpaceOpen: boolean;
   signIn: (token: string) => Promise<void>;
   signOut: () => Promise<void>;
@@ -65,6 +66,7 @@ export interface AppStoreValue {
   setSidebarCollapsed: (collapsed: boolean) => void;
   setMobileDrawerOpen: (open: boolean) => void;
   setQuickSwitcherOpen: (open: boolean) => void;
+  setSetupWizardOpen: (open: boolean) => void;
   setCreateSpaceOpen: (open: boolean) => void;
   subscribeToEvents: (listener: SseListener) => () => void;
 }
@@ -99,6 +101,7 @@ export function AppStoreProvider({
   const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(readSidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState<boolean>(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState<boolean>(false);
+  const [setupWizardOpen, setSetupWizardOpen] = useState<boolean>(false);
   const [createSpaceOpen, setCreateSpaceOpen] = useState<boolean>(false);
 
   const routeSpaceIdRef = useRef<string | undefined>(routeSpaceId);
@@ -411,6 +414,7 @@ export function AppStoreProvider({
       sidebarCollapsed,
       mobileDrawerOpen,
       quickSwitcherOpen,
+      setupWizardOpen,
       createSpaceOpen,
       signIn,
       signOut,
@@ -424,6 +428,7 @@ export function AppStoreProvider({
       setSidebarCollapsed,
       setMobileDrawerOpen,
       setQuickSwitcherOpen,
+      setSetupWizardOpen,
       setCreateSpaceOpen,
       subscribeToEvents,
     }),
@@ -445,6 +450,7 @@ export function AppStoreProvider({
       sidebarCollapsed,
       mobileDrawerOpen,
       quickSwitcherOpen,
+      setupWizardOpen,
       createSpaceOpen,
       signIn,
       signOut,
@@ -458,6 +464,7 @@ export function AppStoreProvider({
       setSidebarCollapsed,
       setMobileDrawerOpen,
       setQuickSwitcherOpen,
+      setSetupWizardOpen,
       setCreateSpaceOpen,
       subscribeToEvents,
     ],

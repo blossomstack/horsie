@@ -21,7 +21,9 @@ import {
   X,
 } from "lucide-react";
 import { FeatureView } from "../features/registry";
-import { QuickSwitcherPlaceholder } from "../features/switcher/QuickSwitcherPlaceholder";
+import { SettingsView } from "../features/settings/SettingsView";
+import { SetupWizard, useStartupOnboarding } from "../features/setup/SetupWizard";
+import { QuickSwitcher } from "../features/switcher/QuickSwitcher";
 import {
   getRouteSpaceId,
   isSpaceRailRoute,
@@ -71,6 +73,7 @@ export function AppShell() {
   } = useAppStore();
   const { route, navigate } = useRouter();
   const { resolvedTheme, toggleTheme } = useTheme();
+  useStartupOnboarding();
 
   const [sessionsExpanded, setSessionsExpanded] = useState(true);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -636,6 +639,25 @@ export function AppShell() {
     </aside>
   ) : null;
 
+  // Settings is a full-width view that replaces the rails; Esc / Back restores the previous view.
+  if (route.kind === "settings") {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <ConnectionBanner
+          status={sseStatus}
+          attempt={sseAttempt}
+          onRetry={() => void refreshAll().catch(() => {})}
+        />
+        <div className="min-h-0 flex-1">
+          <SettingsView spaceId={route.spaceId} tab={route.tab} />
+        </div>
+        <CreateSpaceModal />
+        <QuickSwitcher />
+        <SetupWizard />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Desktop Columns 1 & 2 */}
@@ -761,7 +783,8 @@ export function AppShell() {
       </main>
 
       <CreateSpaceModal />
-      <QuickSwitcherPlaceholder />
+      <QuickSwitcher />
+      <SetupWizard />
     </div>
   );
 }

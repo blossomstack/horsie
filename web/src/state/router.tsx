@@ -1,10 +1,35 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+
+export const SETTINGS_TABS = [
+  "general",
+  "spaces",
+  "bots",
+  "providers",
+  "external-agents",
+  "advanced",
+  "stats",
+] as const;
+
+export type SettingsTabId = (typeof SETTINGS_TABS)[number];
+
+export function isSettingsTab(value: string | undefined): value is SettingsTabId {
+  return Boolean(value) && (SETTINGS_TABS as readonly string[]).includes(value as string);
+}
 
 export type AppRoute =
   | { kind: "horsie" }
   | { kind: "inbox" }
   | { kind: "comms" }
-  | { kind: "settings"; spaceId?: string }
+  | { kind: "settings"; spaceId?: string; tab?: SettingsTabId }
   | { kind: "maintainer"; spaceId: string }
   | { kind: "session"; spaceId: string; sessionId: string }
   | { kind: "issues"; spaceId: string; issueId?: string }
@@ -24,7 +49,7 @@ export function parseRoute(pathname: string): AppRoute {
     return { kind: "comms" };
   }
   if (parts[0] === "settings") {
-    return { kind: "settings" };
+    return isSettingsTab(parts[1]) ? { kind: "settings", tab: parts[1] } : { kind: "settings" };
   }
   if (parts[0] === "pages" && parts[1]) {
     return { kind: "page", pageId: parts[1] };
@@ -45,7 +70,9 @@ export function parseRoute(pathname: string): AppRoute {
       return { kind: "page", spaceId, pageId: parts[3] };
     }
     if (sub === "settings") {
-      return { kind: "settings", spaceId };
+      return isSettingsTab(parts[3])
+        ? { kind: "settings", spaceId, tab: parts[3] }
+        : { kind: "settings", spaceId };
     }
     return { kind: "maintainer", spaceId };
   }
@@ -61,8 +88,12 @@ export function formatRoute(route: AppRoute): string {
       return "/inbox";
     case "comms":
       return "/comms";
-    case "settings":
-      return route.spaceId ? `/spaces/${encodeURIComponent(route.spaceId)}/settings` : "/settings";
+    case "settings": {
+      const base = route.spaceId
+        ? `/spaces/${encodeURIComponent(route.spaceId)}/settings`
+        : "/settings";
+      return route.tab ? `${base}/${route.tab}` : base;
+    }
     case "maintainer":
       return `/spaces/${encodeURIComponent(route.spaceId)}/maintainer`;
     case "session":
@@ -107,6 +138,8 @@ export function isSpaceRailRoute(route: AppRoute): boolean {
 interface RouterContextValue {
   route: AppRoute;
   navigate: (next: AppRoute, options?: { replace?: boolean }) => void;
+  // Leaves Settings and restores the last non-settings view (defaults to HQ).
+  exitSettings: () => void;
 }
 
 const RouterContext = createContext<RouterContextValue | null>(null);
@@ -121,6 +154,12 @@ export function RouterProvider({
   const [route, setRoute] = useState<AppRoute>(() =>
     initialRoute ?? parseRoute(typeof window !== "undefined" ? window.location.pathname : "/"),
   );
+
+  // Last non-settings view, so `Esc` / `Back` from Settings restores it.
+  const lastNonSettingsRoute = useRef<AppRoute | null>(route.kind === "settings" ? null : route);
+  useEffect(() => {
+    if (route.kind !== "settings") lastNonSettingsRoute.current = route;
+  }, [route]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -144,7 +183,14 @@ export function RouterProvider({
     }
   }, []);
 
-  const value = useMemo(() => ({ route, navigate }), [route, navigate]);
+  const exitSettings = useCallback(() => {
+    navigate(lastNonSettingsRoute.current ?? { kind: "horsie" });
+  }, [navigate]);
+
+  const value = useMemo(
+    () => ({ route, navigate, exitSettings }),
+    [route, navigate, exitSettings],
+  );
 
   return <RouterContext.Provider value={value}>{children}</RouterContext.Provider>;
 }

@@ -299,7 +299,6 @@ export interface ProviderInfo {
   id: string;
   name: string;
   models: Array<{ id: string; name: string; contextWindow?: number }>;
-  configured: boolean;
 }
 
 export interface Settings {

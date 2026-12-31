@@ -4,7 +4,7 @@ import { CommsView } from "./comms/CommsView";
 import { InboxView } from "./inbox/InboxView";
 import { KanbanBoardView } from "./kanban";
 import { PageViewer } from "./pages/PageViewer";
-import { SettingsPlaceholder } from "./settings/SettingsPlaceholder";
+import { SettingsView } from "./settings/SettingsView";
 
 /**
  * Central feature slot registry mapping each `AppRoute` to its feature view.
@@ -34,6 +34,6 @@ export function FeatureView({ route }: { route: AppRoute }) {
     case "page":
       return <PageViewer pageId={route.pageId} spaceId={route.spaceId} />;
     case "settings":
-      return <SettingsPlaceholder spaceId={route.spaceId} />;
+      return <SettingsView spaceId={route.spaceId} tab={route.tab} />;
   }
 }
