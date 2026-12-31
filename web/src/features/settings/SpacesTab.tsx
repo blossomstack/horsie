@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, FolderOpen, Monitor, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import type { AgentTarget, ProviderInfo, Space, ThinkingLevel } from "../../api";
 import {
@@ -24,27 +24,7 @@ import {
   THINKING_LEVELS,
   ToggleSwitch,
 } from "./shared";
-
-/** Whether the server supports Computer Control. Unknown/loading/failed counts as unsupported. */
-function useComputerControlSupported(): boolean {
-  const { api } = useAppStore();
-  const [supported, setSupported] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .getHealth()
-      .then((h) => {
-        if (!cancelled) setSupported(h.capabilities?.computerControl === true);
-      })
-      .catch(() => {
-        if (!cancelled) setSupported(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api]);
-  return supported;
-}
+import { useComputerControlSupported } from "./computerControlSupport";
 
 interface SpacesTabProps {
   settings: FullSettings;
@@ -100,8 +80,10 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
   // The space the form was last synced from. The app store refreshes `spaces` (new objects) on
   // every turn/session/bot event, so only overwrite the form when the selected space id changes
   // or when the form still matches what it was last synced from (i.e. no unsaved edits).
+  // A layout effect, so the first paint of a newly selected space already shows its values
+  // (a passive effect briefly rendered the previous/blank form, e.g. the CC switch as off).
   const syncedSpaceRef = useRef<Space | undefined>(undefined);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!selectedSpace) return;
     const prev = syncedSpaceRef.current;
     const sameSpace = prev?.id === selectedSpace.id;

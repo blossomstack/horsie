@@ -1,8 +1,10 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { StrictMode } from "react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { HorsieApiClient, HorsieEventStream } from "../api";
 import type { FullSettings } from "../api/settings";
 import { SpacesTab } from "../features/settings/SpacesTab";
+import { loadComputerControlSupport } from "../features/settings/computerControlSupport";
 import { AppStoreProvider, RouterProvider, ThemeProvider } from "../state";
 
 const SETTINGS: FullSettings = {
@@ -15,14 +17,26 @@ const SETTINGS: FullSettings = {
 };
 
 const SWITCH = { name: "Enable Computer Control for coding sessions" };
+const SUPPORTED = { capabilities: { computerControl: true } };
+const UNSUPPORTED = { capabilities: { computerControl: false } };
+/** A health response that fails with a 500. */
+const FAIL = Symbol("fail");
 
-function renderTab(health: unknown, ccEnabled: boolean) {
+/**
+ * A fresh client per test (the capability cache is keyed by client, so nothing leaks between
+ * tests). `health` lists the successive health responses; the last one repeats.
+ */
+function makeClient(health: Array<unknown>, ccEnabled: boolean) {
   const json = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+  const queue = [...health];
   const fetchImpl = vi.fn<typeof fetch>(async (input) => {
     const url = String(input);
     if (url.endsWith("/api/v1/auth/status")) return json({ authRequired: false, authenticated: true });
-    if (url.endsWith("/api/v1/health")) return json(health);
+    if (url.endsWith("/api/v1/health")) {
+      const next = queue.length > 1 ? queue.shift() : queue[0];
+      return next === FAIL ? json({ code: "internal", message: "boom" }, 500) : json(next);
+    }
     if (url.endsWith("/api/v1/spaces")) {
       return json({
         spaces: [
@@ -44,46 +58,117 @@ function renderTab(health: unknown, ccEnabled: boolean) {
     if (url.includes("/api/v1/sessions")) return json({ sessions: [] });
     return json({ code: "not_found", message: `unhandled ${url}` }, 404);
   });
-  render(
-    <ThemeProvider>
-      <RouterProvider initialRoute={{ kind: "horsie" }}>
-        <AppStoreProvider client={new HorsieApiClient({ fetchImpl })} stream={new HorsieEventStream()}>
-          <SpacesTab settings={SETTINGS} providers={[]} initialSpaceId="sp-a" />
-        </AppStoreProvider>
-      </RouterProvider>
-    </ThemeProvider>,
-  );
-  return fetchImpl;
+  const client = new HorsieApiClient({ fetchImpl });
+  const healthCalls = () =>
+    fetchImpl.mock.calls.filter(([u]) => String(u).endsWith("/api/v1/health")).length;
+  return { client, healthCalls };
 }
 
-async function healthFetched(fetchImpl: ReturnType<typeof renderTab>) {
-  await waitFor(() =>
-    expect(fetchImpl.mock.calls.some(([u]) => String(u).endsWith("/api/v1/health"))).toBe(true),
+function renderTab(client: HorsieApiClient) {
+  return render(
+    <StrictMode>
+      <ThemeProvider>
+        <RouterProvider initialRoute={{ kind: "horsie" }}>
+          <AppStoreProvider client={client} stream={new HorsieEventStream()}>
+            <SpacesTab settings={SETTINGS} providers={[]} initialSpaceId="sp-a" />
+          </AppStoreProvider>
+        </RouterProvider>
+      </ThemeProvider>
+    </StrictMode>,
   );
-  await new Promise((r) => setTimeout(r, 20));
 }
 
-beforeEach(() => {
+/**
+ * Wait until the health probe the mounted tab started has settled and its state update has
+ * rendered. Call right after a mount: the probe is still in flight then, so this returns the
+ * same cached promise the hook subscribed to (and the hook's handler runs before ours).
+ */
+async function healthSettled(client: HorsieApiClient) {
+  const probe = loadComputerControlSupport(client).promise;
+  await act(async () => {
+    await probe.catch(() => {});
+  });
+}
+
+/** The form is synced from the loaded space (the Name field shows its name). */
+async function formLoaded() {
+  await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Alpha"));
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
   window.localStorage.clear();
   window.history.replaceState(null, "", "/hq");
 });
 
 describe("SpacesTab Computer Control visibility", () => {
   it("shows the toggle when the server supports it", async () => {
-    renderTab({ capabilities: { computerControl: true } }, false);
-    expect(await screen.findByRole("switch", SWITCH)).toBeInTheDocument();
+    const { client } = makeClient([SUPPORTED], false);
+    renderTab(client);
+    await healthSettled(client);
+    const toggle = await screen.findByRole("switch", SWITCH);
+    await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
   });
 
   it("hides the toggle when unsupported", async () => {
-    const f = renderTab({ capabilities: { computerControl: false } }, false);
-    await screen.findByLabelText("Name");
-    await healthFetched(f);
+    const { client } = makeClient([UNSUPPORTED], false);
+    renderTab(client);
+    await healthSettled(client);
+    await formLoaded();
     expect(screen.queryByRole("switch", SWITCH)).not.toBeInTheDocument();
   });
 
   it("keeps the toggle when unsupported but already enabled", async () => {
-    const f = renderTab({ capabilities: { computerControl: false } }, true);
-    await healthFetched(f);
-    expect(await screen.findByRole("switch", SWITCH)).toHaveAttribute("aria-checked", "true");
+    const { client } = makeClient([UNSUPPORTED], true);
+    renderTab(client);
+    await healthSettled(client);
+    await formLoaded();
+    await waitFor(() =>
+      expect(screen.getByRole("switch", SWITCH)).toHaveAttribute("aria-checked", "true"),
+    );
+  });
+
+  it("fetches health once per client across StrictMode and remounts", async () => {
+    const { client, healthCalls } = makeClient([SUPPORTED], false);
+    renderTab(client);
+    await healthSettled(client);
+    await screen.findByRole("switch", SWITCH);
+    expect(healthCalls()).toBe(1);
+
+    cleanup();
+    renderTab(client);
+    await formLoaded();
+    expect(screen.getByRole("switch", SWITCH)).toBeInTheDocument();
+    expect(healthCalls()).toBe(1);
+  });
+
+  it("retries a failed health fetch on window focus", async () => {
+    const { client, healthCalls } = makeClient([FAIL, SUPPORTED], false);
+    renderTab(client);
+    await healthSettled(client);
+    await formLoaded();
+    expect(screen.queryByRole("switch", SWITCH)).not.toBeInTheDocument();
+    expect(healthCalls()).toBe(1);
+
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByRole("switch", SWITCH)).toBeInTheDocument();
+    expect(healthCalls()).toBe(2);
+  });
+
+  it("retries a failed health fetch on the next mount", async () => {
+    const { client, healthCalls } = makeClient([FAIL, SUPPORTED], false);
+    renderTab(client);
+    await healthSettled(client);
+    await formLoaded();
+    expect(screen.queryByRole("switch", SWITCH)).not.toBeInTheDocument();
+
+    cleanup();
+    renderTab(client);
+    await healthSettled(client);
+    expect(await screen.findByRole("switch", SWITCH)).toBeInTheDocument();
+    expect(healthCalls()).toBe(2);
   });
 });
