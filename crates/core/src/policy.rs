@@ -3488,6 +3488,7 @@ mod tests {
         assert!(matches!(eval_auto(&index_write, &ws, None), RuleOutcome::AskUser(_)));
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     /// `#HorsieDev/180` S-4 / S-5 / S-8: glob/brace, unquoted `$VAR` flags, and quoted paths
     /// must never be fast-allowed by the Auto-mode safe-command allowlist.
     #[test]
@@ -4390,6 +4391,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn read_only_pipelines_allow_safe_chains_and_reject_unsafe_stages() {
         let ws = std::env::temp_dir();
@@ -4452,6 +4454,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn per_bot_readonly_bin_manifest_enforces_strict_isolation_and_canonicalization() {
         let base = std::env::temp_dir().join(format!(
@@ -4639,6 +4642,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn readonly_bin_manifest_supports_clean_subdirs_and_rejects_symlinks_and_traversals() {
         // Validation of manifest entry names.
@@ -4759,6 +4763,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn readonly_bin_arg_pinned_entries_validate_and_match_strictly() {
         // Validation of arg-pinned JSON entries (fail-closed on invalid shapes/tokens).

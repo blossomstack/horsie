@@ -87,6 +87,7 @@ where
     }
 }
 
+#[cfg(unix)] // Unix-only: drives gate hooks through /bin/sh and needs the sqlite3 CLI (#HorsieDev/211)
 #[tokio::test]
 async fn horsie_message_user_gate_matrix_persistence_sse_feed_and_notifications() {
     let dir = TempDir::new("horsie-message-user-e2e");

@@ -188,6 +188,7 @@ async fn creating_a_space_needs_only_a_name_and_makes_its_workspace() {
     api.handle.shutdown().await.expect("shutdown");
 }
 
+#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn native_session_runs_in_the_space_workspace() {
     let data = TempDir::new("ti-ws-native");

@@ -5659,6 +5659,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_protects_ti_data_dir_and_allows_own_workspace_and_memory() {
         let dir = make_temp_dir("ti-cc-gate-regular");
@@ -5836,6 +5837,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn hook_script_end_to_end_allows_blocks_and_fails_closed() {
         let dir = make_temp_dir("ti-cc-gate-e2e");
@@ -6056,6 +6058,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn maintainer_gate_allows_readonly_pipelines_and_own_manifest_bin_and_blocks_escalation() {
         let dir = make_temp_dir("ti-cc-gate-ro-pipelines-bin");
@@ -6302,6 +6305,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_still_blocks_protected_writes_via_var_indirection_and_cd() {
         let dir = make_temp_dir("ti-cc-gate-fp-security");
@@ -6433,6 +6437,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_restricts_bot_bin_exec_and_reads_strictly_to_own_space_bot() {
         let dir = make_temp_dir("ti-cc-gate-cross-space-bin");
@@ -6668,6 +6673,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_blocks_param_expansion_export_env_read_herestring_short_flag_rel_and_unknown_cd()
     {
@@ -6773,6 +6779,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_allows_readonly_sed_bare_export_tracking_heredocs_and_compound_own_bin()
     {
@@ -7036,6 +7043,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn maintainer_gate_enforces_arg_pinned_readonly_bin_entries() {
         let dir = make_temp_dir("ti-cc-gate-arg-pinned-ro-bin");
@@ -7306,6 +7314,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_allows_readonly_cd_own_bin_verify_cmds_and_blocks_bypasses() {
         let dir = make_temp_dir("horsie-gate-ro-verify");
@@ -7613,6 +7622,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_printf_echo_literal_data_allowed_and_adversarial_sinks_blocked() {
         let dir = make_temp_dir("horsie-cc-gate-printf-literal");
@@ -7918,6 +7928,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&gate_dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     /// Regression tests for `#HorsieDev/180` (S-1..S-8 shell/path bypasses).
     #[tokio::test]
     async fn regular_session_blocks_symlink_cd_glob_expansion_and_traversal_bypasses() {
@@ -8080,6 +8091,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[test]
     fn param_assignment_extraction_and_symlink_target_resolution() {
         let (a, unparsed) = extract_param_assignments(": ${T:=/x/y} ${U=$HOME/z} ${V:-n} '${W:=q}'");

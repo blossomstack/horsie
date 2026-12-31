@@ -168,6 +168,7 @@ fn active_cancel_token(state: &ServerState, session_id: &str) -> CancellationTok
         .expect("expected active run token")
 }
 
+#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn http_delete_cancels_running_session_and_kills_child() {
     let data = TempDir::new("ti-del-http");
@@ -215,6 +216,7 @@ async fn http_delete_cancels_running_session_and_kills_child() {
     let _ = srv.shutdown().await;
 }
 
+#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn http_archive_cancels_running_session_and_kills_child() {
     let data = TempDir::new("ti-arch-http");
@@ -268,6 +270,7 @@ async fn http_archive_cancels_running_session_and_kills_child() {
     let _ = srv.shutdown().await;
 }
 
+#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn space_sessions_delete_and_archive_cancel_running_turns_and_kill_children() {
     let data = TempDir::new("ti-del-tool");
@@ -391,6 +394,7 @@ async fn space_sessions_delete_and_archive_cancel_running_turns_and_kill_childre
     let _ = srv.shutdown().await;
 }
 
+#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn http_delete_space_cancels_all_running_sessions_in_space() {
     let data = TempDir::new("ti-del-space");
@@ -434,6 +438,7 @@ async fn http_delete_space_cancels_all_running_sessions_in_space() {
     let _ = srv.shutdown().await;
 }
 
+#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn ti_state_bridge_cancels_even_when_drive_sessions_is_false() {
     let data = TempDir::new("ti-bridge-cancel");

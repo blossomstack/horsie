@@ -2706,6 +2706,7 @@ Explore files quickly.
         let _ = std::fs::remove_dir_all(&plugins_dir);
     }
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn hooks_execution_allow_block_json_and_timeout() {
         let root = temp_dir("hook-exec");
@@ -2791,6 +2792,7 @@ Explore files quickly.
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn plugin_hooks_strictly_isolate_space_and_bot_scopes() {
         let data_dir = temp_dir("hook-isolation");

@@ -516,6 +516,7 @@ mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn background_job_lifecycle_and_incremental_output() {
         let mgr = BackgroundJobManager::new();
@@ -575,6 +576,7 @@ mod tests {
         assert!(full.output.contains("line2"));
     }
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn background_job_stop_and_session_isolation() {
         let mgr = BackgroundJobManager::new();

@@ -1565,6 +1565,7 @@ mod tests {
         assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": true })).is_err());
     }
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn bash_fast_command_succeeds_with_default_timeout() {
         let dir = make_temp_dir("bash_fast");
@@ -1591,6 +1592,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn bash_timeout_returns_partial_output_and_kills_grandchild() {
         let dir = make_temp_dir("bash_timeout");
@@ -1639,6 +1641,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn bash_cancel_interrupts_and_kills_process_group() {
         let dir = make_temp_dir("bash_cancel");

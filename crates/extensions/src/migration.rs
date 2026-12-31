@@ -882,6 +882,7 @@ mod tests {
         map
     }
 
+    #[cfg(unix)] // Unix-only: legacy ~/.ti migration rewrites '/'-separated paths; there are no ~/.ti installs on Windows (#HorsieDev/211)
     #[test]
     fn migrate_from_ti_copies_populated_dir_migrates_root_and_leaves_source_untouched() {
         let base = std::env::temp_dir().join(format!("horsie-migrate-test-{}", new_id()));
