@@ -1860,37 +1860,16 @@ impl McpManager {
 
     /// Resolves `(scope_id, plugins_dir)` for `session_id` with strict space vs. bot isolation.
     pub fn resolve_session_scope(&self, session_id: &str) -> Option<(String, PathBuf)> {
-        // 1. Direct bot session
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            return Some((
-                mcp_bot_scope_id(&bot.id),
-                self.store.bot_plugins_dir(&bot.id),
-            ));
-        }
-
-        // 2. Session metadata (coding session or subagent session)
-        let meta = self.store.get_session(session_id).ok().flatten()?;
-
-        // Subagents inherit their parent session's strict scope.
-        if let Some(ref parent_id) = meta.parent_session_id {
-            if let Ok(Some(bot)) = self.store.get_bot_by_session_id(parent_id) {
-                return Some((
-                    mcp_bot_scope_id(&bot.id),
-                    self.store.bot_plugins_dir(&bot.id),
-                ));
-            }
-            if let Ok(Some(parent_meta)) = self.store.get_session(parent_id) {
-                return Some((
-                    mcp_space_scope_id(&parent_meta.space_id),
-                    self.store.space_plugins_dir(&parent_meta.space_id),
-                ));
-            }
-        }
-
-        Some((
-            mcp_space_scope_id(&meta.space_id),
-            self.store.space_plugins_dir(&meta.space_id),
-        ))
+        Some(match self.store.session_plugin_profile_owner(session_id)? {
+            horsie_core::PluginProfileOwner::Bot { bot_id } => (
+                mcp_bot_scope_id(&bot_id),
+                self.store.bot_plugins_dir(&bot_id),
+            ),
+            horsie_core::PluginProfileOwner::Space { space_id } => (
+                mcp_space_scope_id(&space_id),
+                self.store.space_plugins_dir(&space_id),
+            ),
+        })
     }
 
     /// Ensures all enabled `.mcp.json` servers in `plugins_dir` are connected and cached,

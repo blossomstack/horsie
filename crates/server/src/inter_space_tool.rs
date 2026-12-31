@@ -10,9 +10,9 @@ use horsie_core::{
     SpaceMeta, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
 use horsie_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CheckedInsertOptions, DEFAULT_COMMS_LIST_LIMIT,
-    INTER_SPACE_HOP_WINDOW_SECS, InsertInterSpaceMessageError, InterSpaceMessageKind,
-    MAX_COMMS_LIST_LIMIT, MAX_INTER_SPACE_HOPS, NewInterSpaceMessage, SessionStore,
+    CheckedInsertOptions, DEFAULT_COMMS_LIST_LIMIT, INTER_SPACE_HOP_WINDOW_SECS,
+    InsertInterSpaceMessageError, InterSpaceMessageKind, MAX_COMMS_LIST_LIMIT,
+    MAX_INTER_SPACE_HOPS, NewInterSpaceMessage, SessionStore,
 };
 
 pub const SPACE_MESSAGE_TOOL_NAME: &str = "space_message";
@@ -41,56 +41,58 @@ pub fn resolve_space_message_caller(
     store: &SessionStore,
     session_id: &str,
 ) -> std::result::Result<SpaceMessageCaller, String> {
-    if session_id == BUILTIN_TI_SESSION_ID {
-        let space_name = store
-            .get_space(ROOT_SPACE_ID)
-            .ok()
-            .flatten()
-            .map(|s| s.name)
-            .unwrap_or_else(|| "Ti".to_string());
-        let (bot_id, bot_name) = store
-            .get_space_bot(ROOT_SPACE_ID)
-            .ok()
-            .flatten()
-            .map(|b| (b.id, b.name))
-            .unwrap_or_else(|| (BUILTIN_TI_BOT_ID.to_string(), "Ti".to_string()));
-        return Ok(SpaceMessageCaller {
-            space_id: ROOT_SPACE_ID.to_string(),
-            space_name,
-            bot_id,
-            bot_name,
-            is_ti_bot: true,
-        });
-    }
-
-    let bot = store
-        .get_bot_by_session_id(session_id)
+    let identity = store
+        .resolve_session_identity(session_id)
         .ok()
         .flatten()
         .ok_or_else(|| SPACE_MESSAGE_ACCESS_DENIED.to_string())?;
-    let maintainer = store
-        .get_space_bot(&bot.space_id)
-        .ok()
-        .flatten()
-        .ok_or_else(|| SPACE_MESSAGE_ACCESS_DENIED.to_string())?;
-    if maintainer.id != bot.id {
-        return Err(SPACE_MESSAGE_ACCESS_DENIED.to_string());
+    match identity.caller_scope() {
+        horsie_core::CallerScope::RootAdmin { bot_id } => {
+            let space_name = store
+                .get_space(ROOT_SPACE_ID)
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+                .unwrap_or_else(|| "Ti".to_string());
+            let (bot_id, bot_name) = store
+                .get_space_bot(ROOT_SPACE_ID)
+                .ok()
+                .flatten()
+                .map(|b| (b.id, b.name))
+                .unwrap_or_else(|| (bot_id, "Ti".to_string()));
+            Ok(SpaceMessageCaller {
+                space_id: ROOT_SPACE_ID.to_string(),
+                space_name,
+                bot_id,
+                bot_name,
+                is_ti_bot: true,
+            })
+        }
+        horsie_core::CallerScope::SpaceMaintainer { space_id, bot_id } => {
+            let bot = store
+                .get_bot(&bot_id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| SPACE_MESSAGE_ACCESS_DENIED.to_string())?;
+            let space_name = store
+                .get_space(&space_id)
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+                .unwrap_or_else(|| space_id.clone());
+            Ok(SpaceMessageCaller {
+                space_id,
+                space_name,
+                bot_id: bot.id,
+                bot_name: bot.name,
+                is_ti_bot: false,
+            })
+        }
+        horsie_core::CallerScope::SpaceCoding { .. }
+        | horsie_core::CallerScope::LegacyBotOnly { .. } => {
+            Err(SPACE_MESSAGE_ACCESS_DENIED.to_string())
+        }
     }
-    let space_name = store
-        .get_space(&bot.space_id)
-        .ok()
-        .flatten()
-        .map(|s| s.name)
-        .unwrap_or_else(|| bot.space_id.clone());
-
-    let is_ti_bot = bot.space_id == ROOT_SPACE_ID;
-    Ok(SpaceMessageCaller {
-        space_id: bot.space_id,
-        space_name,
-        bot_id: bot.id,
-        bot_name: bot.name,
-        is_ti_bot,
-    })
 }
 
 fn str_arg<'a>(call: &'a ToolCall, key: &str) -> Option<&'a str> {

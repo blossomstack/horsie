@@ -878,12 +878,15 @@ const ESCALATE_ONLY_MAINTAINERS: &str =
 
 /// The maintainer bot behind `session_id`, when it maintains a space other than the root.
 fn other_space_maintainer(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
-    let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
-    if bot.space_id == ROOT_SPACE_ID {
-        return None;
+    let identity = store.resolve_session_identity(session_id).ok().flatten()?;
+    match identity.caller_scope() {
+        horsie_core::CallerScope::SpaceMaintainer { bot_id, .. } => {
+            store.get_bot(&bot_id).ok().flatten()
+        }
+        horsie_core::CallerScope::RootAdmin { .. }
+        | horsie_core::CallerScope::SpaceCoding { .. }
+        | horsie_core::CallerScope::LegacyBotOnly { .. } => None,
     }
-    let maintainer = store.get_space_bot(&bot.space_id).ok().flatten()?;
-    (maintainer.id == bot.id).then_some(bot)
 }
 
 /// Shows `escalate_to_ti` only to other spaces' maintainers. (`ti_*` tools are gated to the

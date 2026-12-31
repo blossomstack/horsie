@@ -10,8 +10,7 @@ use horsie_core::{
     Tool, ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRisk, new_id,
 };
 use horsie_extensions::{
-    BUILTIN_HORSIE_BOT_ID, BUILTIN_HORSIE_SESSION_ID, CommsFeedItemRecord, LEGACY_TI_SESSION_ID,
-    ROOT_SPACE_NAME, SessionStore,
+    BUILTIN_HORSIE_SESSION_ID, CommsFeedItemRecord, ROOT_SPACE_NAME, SessionStore,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -45,9 +44,10 @@ pub(crate) fn resolve_space_comms_sender(
     store: &SessionStore,
     space_id: &str,
 ) -> (String, Option<String>) {
-    let is_root = space_id == ROOT_SPACE_ID;
+    let canonical_space = horsie_core::canonical_space_id(space_id);
+    let is_root = canonical_space == ROOT_SPACE_ID;
     let space_name = store
-        .get_space(space_id)
+        .get_space(canonical_space)
         .ok()
         .flatten()
         .map(|s| s.name)
@@ -55,11 +55,11 @@ pub(crate) fn resolve_space_comms_sender(
             if is_root {
                 ROOT_SPACE_NAME.to_string()
             } else {
-                space_id.to_string()
+                canonical_space.to_string()
             }
         });
     let sender_icon = store
-        .get_space_bot(space_id)
+        .get_space_bot(canonical_space)
         .ok()
         .flatten()
         .and_then(|b| non_empty_trimmed(&b.icon))
@@ -69,77 +69,77 @@ pub(crate) fn resolve_space_comms_sender(
 
 /// Authorizes `session_id` for `horsie_message_user`.
 ///
-/// Allowed ONLY for Space Maintainers (`bot-space-bot-*`) and the built-in Horsie root bot
+/// Allowed ONLY for DB-backed Space Maintainers and the built-in Horsie root bot
 /// (`bot-horsie-root-bot` / legacy `bot-ti-root-bot`). Regular coding sessions, legacy
-/// non-maintainer bots, and orphan sessions are rejected.
+/// non-maintainer bots, subagents, and orphan sessions are rejected.
 pub fn resolve_horsie_message_user_caller(
     store: &SessionStore,
     session_id: &str,
 ) -> std::result::Result<HorsieMessageUserCaller, String> {
-    if session_id == BUILTIN_HORSIE_SESSION_ID || session_id == LEGACY_TI_SESSION_ID {
-        let space_name = store
-            .get_space(ROOT_SPACE_ID)
-            .ok()
-            .flatten()
-            .map(|s| s.name)
-            .unwrap_or_else(|| ROOT_SPACE_NAME.to_string());
-        let root_bot = store.get_space_bot(ROOT_SPACE_ID).ok().flatten();
-        let (bot_id, bot_name, space_icon) = match root_bot {
-            Some(b) => (
-                b.id,
-                b.name,
-                non_empty_trimmed(&b.icon).or_else(|| Some("🤖".to_string())),
-            ),
-            None => (
-                BUILTIN_HORSIE_BOT_ID.to_string(),
-                ROOT_SPACE_NAME.to_string(),
-                Some("🤖".to_string()),
-            ),
-        };
-        return Ok(HorsieMessageUserCaller {
-            space_id: ROOT_SPACE_ID.to_string(),
-            space_name,
-            space_icon,
-            bot_id,
-            bot_name,
-            session_id: BUILTIN_HORSIE_SESSION_ID.to_string(),
-            is_root_bot: true,
-        });
-    }
-
-    let bot = store
-        .get_bot_by_session_id(session_id)
+    let identity = store
+        .resolve_session_identity(session_id)
         .ok()
         .flatten()
         .ok_or_else(|| HORSIE_MESSAGE_USER_ACCESS_DENIED.to_string())?;
-    let maintainer = store
-        .get_space_bot(&bot.space_id)
-        .ok()
-        .flatten()
-        .ok_or_else(|| HORSIE_MESSAGE_USER_ACCESS_DENIED.to_string())?;
-    if maintainer.id != bot.id {
-        return Err(HORSIE_MESSAGE_USER_ACCESS_DENIED.to_string());
+    match identity.caller_scope() {
+        horsie_core::CallerScope::RootAdmin { bot_id } => {
+            let space_name = store
+                .get_space(ROOT_SPACE_ID)
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+                .unwrap_or_else(|| ROOT_SPACE_NAME.to_string());
+            let root_bot = store.get_space_bot(ROOT_SPACE_ID).ok().flatten();
+            let (bot_id, bot_name, space_icon) = match root_bot {
+                Some(b) => (
+                    b.id,
+                    b.name,
+                    non_empty_trimmed(&b.icon).or_else(|| Some("🤖".to_string())),
+                ),
+                None => (
+                    bot_id,
+                    ROOT_SPACE_NAME.to_string(),
+                    Some("🤖".to_string()),
+                ),
+            };
+            Ok(HorsieMessageUserCaller {
+                space_id: ROOT_SPACE_ID.to_string(),
+                space_name,
+                space_icon,
+                bot_id,
+                bot_name,
+                session_id: BUILTIN_HORSIE_SESSION_ID.to_string(),
+                is_root_bot: true,
+            })
+        }
+        horsie_core::CallerScope::SpaceMaintainer { space_id, bot_id } => {
+            let bot = store
+                .get_bot(&bot_id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| HORSIE_MESSAGE_USER_ACCESS_DENIED.to_string())?;
+            let space_name = store
+                .get_space(&space_id)
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+                .unwrap_or_else(|| space_id.clone());
+            let space_icon = non_empty_trimmed(&bot.icon);
+            Ok(HorsieMessageUserCaller {
+                space_id,
+                space_name,
+                space_icon,
+                bot_id: bot.id,
+                bot_name: bot.name,
+                session_id: bot.session_id,
+                is_root_bot: false,
+            })
+        }
+        horsie_core::CallerScope::SpaceCoding { .. }
+        | horsie_core::CallerScope::LegacyBotOnly { .. } => {
+            Err(HORSIE_MESSAGE_USER_ACCESS_DENIED.to_string())
+        }
     }
-
-    let space_name = store
-        .get_space(&bot.space_id)
-        .ok()
-        .flatten()
-        .map(|s| s.name)
-        .unwrap_or_else(|| bot.space_id.clone());
-    let is_root_bot = bot.space_id == ROOT_SPACE_ID;
-    let space_icon =
-        non_empty_trimmed(&bot.icon).or_else(|| is_root_bot.then(|| "🤖".to_string()));
-
-    Ok(HorsieMessageUserCaller {
-        space_id: bot.space_id,
-        space_name,
-        space_icon,
-        bot_id: bot.id,
-        bot_name: bot.name,
-        session_id: bot.session_id,
-        is_root_bot,
-    })
 }
 
 fn str_arg<'a>(call: &'a ToolCall, key: &str) -> Option<&'a str> {

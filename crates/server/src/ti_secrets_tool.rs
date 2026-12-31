@@ -8,7 +8,7 @@ use horsie_core::{
     ToolDefinition, ToolResult, ToolRisk,
 };
 use horsie_extensions::{
-    BUILTIN_TI_SESSION_ID, SecretBackend, SecretPolicy, SecretPolicyUpsert, SessionStore,
+    SecretBackend, SecretPolicy, SecretPolicyUpsert, SessionStore,
 };
 
 pub const TI_SECRETS_TOOL_NAME: &str = "horsie_secrets";
@@ -41,41 +41,49 @@ pub(crate) fn resolve_ti_secrets_access(
     action: &str,
 ) -> std::result::Result<TiSecretsCaller, String> {
     let action = action.trim();
-    if session_id == BUILTIN_TI_SESSION_ID {
-        return Ok(TiSecretsCaller::TiAdmin);
-    }
-
-    if is_ti_secrets_write_action(action) {
-        return Err(
-            "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
-                .to_string(),
-        );
-    }
-
-    let space_id = if let Some(bot) = store.get_bot_by_session_id(session_id).ok().flatten() {
-        Some(bot.space_id)
-    } else {
-        store
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .map(|s| s.space_id)
-    };
-
-    let Some(space_id) = space_id else {
+    let Some(identity) = store.resolve_session_identity(session_id).ok().flatten() else {
+        if is_ti_secrets_write_action(action) {
+            return Err(
+                "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
+                    .to_string(),
+            );
+        }
         return Err(
             "Tool `ti_secrets` is only available to sessions belonging to a space or bot."
                 .to_string(),
         );
     };
 
-    if action != "list" && !action.is_empty() {
-        return Err(format!(
-            "Action '{action}' on `{TI_SECRETS_TOOL_NAME}` is not allowed for non-Ti sessions. Only 'list' is available."
-        ));
+    match identity.caller_scope() {
+        horsie_core::CallerScope::RootAdmin { .. } => Ok(TiSecretsCaller::TiAdmin),
+        horsie_core::CallerScope::SpaceMaintainer { space_id, .. }
+        | horsie_core::CallerScope::SpaceCoding { space_id } => {
+            if is_ti_secrets_write_action(action) {
+                return Err(
+                    "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
+                        .to_string(),
+                );
+            }
+            if action != "list" && !action.is_empty() {
+                return Err(format!(
+                    "Action '{action}' on `{TI_SECRETS_TOOL_NAME}` is not allowed for non-Ti sessions. Only 'list' is available."
+                ));
+            }
+            Ok(TiSecretsCaller::SpaceReadOnly { space_id })
+        }
+        horsie_core::CallerScope::LegacyBotOnly { .. } => {
+            if is_ti_secrets_write_action(action) {
+                return Err(
+                    "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
+                        .to_string(),
+                );
+            }
+            Err(
+                "Tool `ti_secrets` is only available to Space Maintainers, the built-in Horsie bot, and coding sessions belonging to a space."
+                    .to_string(),
+            )
+        }
     }
-
-    Ok(TiSecretsCaller::SpaceReadOnly { space_id })
 }
 
 fn policy_metadata_for_space(policy: &SecretPolicy) -> Value {

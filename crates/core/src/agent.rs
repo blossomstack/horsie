@@ -810,8 +810,9 @@ impl Agent {
         Ok(None)
     }
 
-    /// The always-ask gate alone ([`Tool::confirmation_required`]), for an external runtime
-    /// whose own permission system decides everything else (Claude Code). `Ok(None)`: allowed.
+    /// `before_tool_call` hooks plus the always-ask gate ([`Tool::confirmation_required`]), for
+    /// an external runtime whose own permission system decides everything else. `Ok(None)`:
+    /// allowed.
     ///
     /// Calls from the runtime's own subagents (Claude Code's Task tool) reach the bridge under
     /// the parent session and cannot be told apart, so they are asked like the parent's calls
@@ -824,6 +825,12 @@ impl Agent {
         denials: &PolicyDenials,
         cancel: CancellationToken,
     ) -> Result<Option<String>> {
+        // `before_tool_call` hooks (identity gates) always run, even on this narrow path (I-5).
+        let mut hooked = call.clone();
+        if let Some(msg) = self.before_tool_call_block(&config.session_id, &mut hooked).await? {
+            return Ok(Some(msg));
+        }
+        let call = &hooked;
         let Some(reason) = tool.confirmation_required(call) else {
             return Ok(None);
         };

@@ -84,29 +84,38 @@ pub(crate) fn resolve_ti_plugins_access(
         }
     };
 
-    if let Some(bot) = store.get_bot_by_session_id(session_id).ok().flatten() {
-        let scope = normalized_scope.unwrap_or("bot");
-        match scope {
-            "bot" => Ok((SessionStore::bot_profile_id(&bot.id), "bot")),
-            "space" => Err(
-                "Bot plugins are strictly isolated from space plugins. Use scope='bot' to manage your own bot plugins."
-                    .to_string(),
-            ),
-            _ => unreachable!(),
+    let Some(identity) = store.resolve_session_identity(session_id).ok().flatten() else {
+        return Err(
+            "Tool `ti_plugins` is only available to sessions belonging to a space or bot."
+                .to_string(),
+        );
+    };
+
+    match identity.caller_scope() {
+        horsie_core::CallerScope::RootAdmin { bot_id }
+        | horsie_core::CallerScope::SpaceMaintainer { bot_id, .. }
+        | horsie_core::CallerScope::LegacyBotOnly { bot_id, .. } => {
+            let scope = normalized_scope.unwrap_or("bot");
+            match scope {
+                "bot" => Ok((SessionStore::bot_profile_id(&bot_id), "bot")),
+                "space" => Err(
+                    "Bot plugins are strictly isolated from space plugins. Use scope='bot' to manage your own bot plugins."
+                        .to_string(),
+                ),
+                _ => unreachable!(),
+            }
         }
-    } else if let Some(session) = store.get_session(session_id).ok().flatten() {
-        let scope = normalized_scope.unwrap_or("space");
-        match scope {
-            "space" => Ok((SessionStore::space_profile_id(&session.space_id), "space")),
-            "bot" => Err(
-                "Coding sessions cannot access bot plugins. Use scope='space' for this space's plugins."
-                    .to_string(),
-            ),
-            _ => unreachable!(),
+        horsie_core::CallerScope::SpaceCoding { space_id } => {
+            let scope = normalized_scope.unwrap_or("space");
+            match scope {
+                "space" => Ok((SessionStore::space_profile_id(&space_id), "space")),
+                "bot" => Err(
+                    "Coding sessions cannot access bot plugins. Use scope='space' for this space's plugins."
+                        .to_string(),
+                ),
+                _ => unreachable!(),
+            }
         }
-    } else {
-        Err("Tool `ti_plugins` is only available to sessions belonging to a space or bot."
-            .to_string())
     }
 }
 

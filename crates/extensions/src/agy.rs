@@ -41,9 +41,9 @@ use std::time::Duration;
 use horsie_core::{
     AGY_STANDARD_MODELS, Agent, AgentError, AgentEvent, AgentRunConfig, AgentRuntime,
     ApprovalBroker, ApprovalDecision, ApprovalRequest, ExtensionHost, ExternalAgentConfig, Message,
-    PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionBroker, RUNTIME_AGY,
-    Result, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo, StopReason, ThinkingLevel, Tool,
-    ToolContext, new_id,
+    PendingMessagesDrainer, PermissionMode, PluginProfileOwner, PolicyDecisionSource,
+    QuestionBroker, RUNTIME_AGY, Result, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo,
+    StopReason, ThinkingLevel, Tool, ToolContext, new_id,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -802,17 +802,18 @@ impl AgyRuntime {
     /// Discovers enabled `.mcp.json` servers strictly scoped to the session's bot or space
     /// directly from SQLite (`agent_plugin_files` + `agent_plugin_state`).
     fn collect_scoped_mcp_servers(&self, session_id: &str) -> Vec<DiscoveredMcpServer> {
-        if let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) {
-            let profile_id = SessionStore::bot_profile_id(&bot.id);
-            let plugins_root = self.store.bot_plugins_dir(&bot.id);
-            return discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
-        }
-        if let Ok(Some(meta)) = self.store.get_session(session_id) {
-            let profile_id = SessionStore::space_profile_id(&meta.space_id);
-            let plugins_root = self.store.space_plugins_dir(&meta.space_id);
-            return discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
-        }
-        Vec::new()
+        let (profile_id, plugins_root) = match self.store.session_plugin_profile_owner(session_id) {
+            Some(PluginProfileOwner::Bot { bot_id }) => (
+                SessionStore::bot_profile_id(&bot_id),
+                self.store.bot_plugins_dir(&bot_id),
+            ),
+            Some(PluginProfileOwner::Space { space_id }) => (
+                SessionStore::space_profile_id(&space_id),
+                self.store.space_plugins_dir(&space_id),
+            ),
+            None => return Vec::new(),
+        };
+        discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false)
     }
 
     async fn fail_turn(&self, session_id: &str, msg: String) -> Result<StopReason> {

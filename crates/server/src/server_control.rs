@@ -21,7 +21,6 @@ use horsie_core::{
     Extension, ExtensionContext, Hook, HookAction, ModelRequest, Result, Tool, ToolCall,
     ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
-use horsie_extensions::BUILTIN_TI_SESSION_ID;
 
 pub const TI_SERVER_STATUS_TOOL_NAME: &str = "horsie_server_status";
 pub const TI_SERVER_CONTROL_TOOL_NAME: &str = "horsie_server_control";
@@ -676,8 +675,10 @@ fn is_server_control_tool(name: &str) -> bool {
 }
 
 /// Defense-in-depth gate restricting `ti_server_status` and `ti_server_control` strictly to the
-/// root-space Ti bot (`BUILTIN_TI_SESSION_ID`).
-struct ServerControlGateHook;
+/// built-in Horsie root bot (`CallerScope::RootAdmin`).
+struct ServerControlGateHook {
+    store: Arc<horsie_extensions::SessionStore>,
+}
 
 #[async_trait]
 impl Hook for ServerControlGateHook {
@@ -690,7 +691,13 @@ impl Hook for ServerControlGateHook {
         session_id: &str,
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
-        if session_id != BUILTIN_TI_SESSION_ID {
+        let is_root_admin = self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin());
+        if !is_root_admin {
             request.tools.retain(|t| !is_server_control_tool(&t.name));
         }
         Ok(HookAction::Continue)
@@ -701,7 +708,13 @@ impl Hook for ServerControlGateHook {
         session_id: &str,
         call: &mut ToolCall,
     ) -> Result<HookAction> {
-        if session_id != BUILTIN_TI_SESSION_ID && is_server_control_tool(&call.name) {
+        let is_root_admin = self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin());
+        if !is_root_admin && is_server_control_tool(&call.name) {
             return Ok(HookAction::Block(ONLY_TI_BOT_MSG.to_string()));
         }
         Ok(HookAction::Continue)
@@ -734,7 +747,7 @@ impl Tool for TiServerStatusTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        if ctx.session_id != BUILTIN_TI_SESSION_ID {
+        if !self.admin.is_root_admin_session(&ctx.session_id) {
             return Ok(ToolResult::error(&call.id, &call.name, ONLY_TI_BOT_MSG));
         }
         let Some(state) = self.admin.server_state() else {
@@ -849,7 +862,7 @@ impl Tool for TiServerControlTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        if ctx.session_id != BUILTIN_TI_SESSION_ID {
+        if !self.admin.is_root_admin_session(&ctx.session_id) {
             return Ok(ToolResult::error(&call.id, &call.name, ONLY_TI_BOT_MSG));
         }
         let Some(state) = self.admin.server_state() else {
@@ -933,7 +946,9 @@ impl Extension for ServerControlExtension {
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
-        ctx.register_hook(Arc::new(ServerControlGateHook));
+        ctx.register_hook(Arc::new(ServerControlGateHook {
+            store: self.admin.store.clone(),
+        }));
         ctx.register_tool(Arc::new(TiServerStatusTool {
             admin: self.admin.clone(),
         }));

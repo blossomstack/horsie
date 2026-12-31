@@ -1,6 +1,6 @@
 //! SQLite-backed inter-space messaging log & thread helpers.
 
-use crate::session_store::{BUILTIN_TI_SESSION_ID, ROOT_SPACE_ID, ROOT_SPACE_NAME, SessionStore, write_tx};
+use crate::session_store::{ROOT_SPACE_ID, ROOT_SPACE_NAME, SessionStore, write_tx};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
@@ -548,12 +548,6 @@ pub struct SpaceBotInfo {
     pub bot_session_id: Option<String>,
 }
 
-/// Returns `true` if `session_id` identifies a built-in maintainer bot session (`bot-ti-root-bot`
-/// or `bot-space-bot-*`).
-pub fn is_maintainer_bot_session_id(session_id: &str) -> bool {
-    session_id == BUILTIN_TI_SESSION_ID || session_id.starts_with("bot-space-bot-")
-}
-
 /// Returns `true` if `msg` is a human-authored `Role::User` message using an allowlist-first
 /// policy on `Message.origin`:
 /// - When `msg.origin` is present, returns `true` **only** if it equals `MESSAGE_ORIGIN_HUMAN`
@@ -1098,7 +1092,12 @@ impl SessionStore {
             let Some(bot_session_id) = info.bot_session_id.as_deref() else {
                 continue;
             };
-            if !is_maintainer_bot_session_id(bot_session_id) {
+            if !self
+                .resolve_session_identity(bot_session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|id| id.is_maintainer())
+            {
                 continue;
             }
             if !seen_bot_sessions.insert(bot_session_id.to_string()) {
@@ -1209,7 +1208,13 @@ impl SessionStore {
         // 4. Normal space coding sessions (non-bot, non-archived, non-subagent)
         let sessions = self.list_sessions().unwrap_or_default();
         for sess in &sessions {
-            if seen_bot_sessions.contains(&sess.id) || is_maintainer_bot_session_id(&sess.id) {
+            if seen_bot_sessions.contains(&sess.id)
+                || self
+                    .resolve_session_identity(&sess.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| id.is_any_bot())
+            {
                 continue;
             }
             let space_name = space_map
@@ -2396,5 +2401,40 @@ mod tests {
                 .is_none(),
             "unmirrored session attachment must not be exposed"
         );
+    }
+    #[test]
+    fn create_bot_maintainer_replies_are_backfilled_into_comms() {
+        // #HorsieDev/181 I-1: maintainers created via `create_bot` have `bot-<uuid>` session IDs;
+        // their replies must not be dropped by a `bot-space-bot-*` prefix check.
+        let dir = TempDir::new("ti-comms-create-bot");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let space = store.create_space("Ops").expect("create space");
+        let bot = store
+            .create_bot(&space.id, "Ops Bot", "🤖", "", None, horsie_core::ThinkingLevel::Medium)
+            .expect("create bot");
+        assert!(!bot.session_id.starts_with("bot-space-bot-"));
+
+        let user_msg = Message::user_text("Status?");
+        let reply = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "All green.".into(),
+            }],
+        );
+        store
+            .append_message_with_origin(&bot.session_id, &user_msg, Some(MESSAGE_ORIGIN_HUMAN))
+            .expect("append user msg");
+        store.append_message(&bot.session_id, &reply).expect("append reply");
+        store
+            .backfill_comms_feed_from_history()
+            .expect("backfill comms feed");
+
+        let feed = store.list_comms_feed(None, None, 100).expect("list feed");
+        let m2u = feed
+            .iter()
+            .find(|i| i.id == reply.id)
+            .unwrap_or_else(|| panic!("maintainer reply missing from comms: {feed:#?}"));
+        assert_eq!(m2u.source_kind, "maintainer_to_user");
+        assert!(feed.iter().any(|i| i.id == user_msg.id && i.source_kind == "user_to_maintainer"));
     }
 }

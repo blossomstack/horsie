@@ -154,12 +154,22 @@ fn summarize_tool_result(tr: &ToolResult) -> String {
 }
 
 /// The space maintainer bot behind `session_id`, if it is one. Every space has exactly one,
-/// the root space included (the built-in Ti bot); legacy extra bots in the root space are not
-/// maintainers and get no space tools.
+/// the root space included (the built-in Horsie bot); legacy extra bots in the root space and
+/// subagents are not maintainers and get no maintainer tools.
 pub(crate) fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
-    let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
-    let maintainer = store.get_space_bot(&bot.space_id).ok().flatten()?;
-    (maintainer.id == bot.id).then_some(bot)
+    let identity = store.resolve_session_identity(session_id).ok().flatten()?;
+    match identity.caller_scope() {
+        horsie_core::CallerScope::RootAdmin { .. } => store
+            .get_space_bot(horsie_core::ROOT_SPACE_ID)
+            .ok()
+            .flatten()
+            .or_else(|| store.get_bot_by_session_id(&identity.session_id).ok().flatten()),
+        horsie_core::CallerScope::SpaceMaintainer { bot_id, .. } => {
+            store.get_bot(&bot_id).ok().flatten()
+        }
+        horsie_core::CallerScope::SpaceCoding { .. }
+        | horsie_core::CallerScope::LegacyBotOnly { .. } => None,
+    }
 }
 
 pub(crate) enum SpaceIssueCaller {
@@ -203,20 +213,32 @@ pub(crate) fn resolve_space_caller(
     store: &SessionStore,
     session_id: &str,
 ) -> Option<SpaceIssueCaller> {
-    if let Some(bot) = resolve_space_bot(store, session_id) {
-        return Some(SpaceIssueCaller::Bot(bot));
+    let identity = store.resolve_session_identity(session_id).ok().flatten()?;
+    match identity.caller_scope() {
+        horsie_core::CallerScope::RootAdmin { .. } => {
+            let bot = store
+                .get_space_bot(horsie_core::ROOT_SPACE_ID)
+                .ok()
+                .flatten()
+                .or_else(|| store.get_bot_by_session_id(&identity.session_id).ok().flatten())?;
+            Some(SpaceIssueCaller::Bot(BotMeta {
+                space_id: horsie_core::ROOT_SPACE_ID.to_string(),
+                ..bot
+            }))
+        }
+        horsie_core::CallerScope::SpaceMaintainer { bot_id, .. } => {
+            let bot = store.get_bot(&bot_id).ok().flatten()?;
+            Some(SpaceIssueCaller::Bot(bot))
+        }
+        horsie_core::CallerScope::SpaceCoding { space_id } => {
+            // The authorized space is the identity's (canonical, parent-derived for
+            // subagents), never the raw row's.
+            let mut session = store.get_session(session_id).ok().flatten()?;
+            session.space_id = space_id;
+            Some(SpaceIssueCaller::Session(session))
+        }
+        horsie_core::CallerScope::LegacyBotOnly { .. } => None,
     }
-    if store
-        .get_bot_by_session_id(session_id)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        // A bot that is not its space's maintainer.
-        return None;
-    }
-    let session = store.get_session(session_id).ok().flatten()?;
-    Some(SpaceIssueCaller::Session(session))
 }
 
 fn issue_comment_to_json(c: &IssueComment) -> serde_json::Value {
@@ -368,33 +390,51 @@ impl Hook for SpaceBotGateHook {
         session_id: &str,
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
-        if resolve_space_bot(&self.store, session_id).is_some() {
-            // Space bots delegate via `space_sessions` rather than spawning subagents
-            // or managing background bash jobs.
-            request.tools.retain(|t| {
-                t.name != SUBAGENT_TOOL_NAME && t.name != "bash_output" && t.name != "bash_stop"
-            });
-        } else if resolve_space_caller(&self.store, session_id).is_some() {
-            // Regular coding sessions (in any space, the root space included) get `space_issues`,
-            // while `space_sessions` remains strictly reserved for Space Maintainer bots.
-            request.tools.retain(|t| t.name != "space_sessions");
-        } else {
-            // Non-maintainer bots and sessions outside any space do not get space tools.
-            let is_any_bot = self
-                .store
-                .get_bot_by_session_id(session_id)
-                .ok()
-                .flatten()
-                .is_some();
-            request.tools.retain(|t| {
-                !is_space_tool_name(&t.name)
-                    && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
-                    && t.name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
-                    && (is_any_bot
-                        || (t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
-                            && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
-                            && t.name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME))
-            });
+        let scope = self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .map(|id| id.caller_scope());
+        match scope {
+            Some(
+                horsie_core::CallerScope::RootAdmin { .. }
+                | horsie_core::CallerScope::SpaceMaintainer { .. },
+            ) => {
+                // Space bots delegate via `space_sessions` rather than spawning subagents
+                // or managing background bash jobs.
+                request.tools.retain(|t| {
+                    t.name != SUBAGENT_TOOL_NAME
+                        && t.name != "bash_output"
+                        && t.name != "bash_stop"
+                });
+            }
+            Some(horsie_core::CallerScope::SpaceCoding { .. }) => {
+                // Regular coding sessions (in any space, the root space included) get `space_issues`,
+                // while `space_sessions` remains strictly reserved for Space Maintainer bots.
+                request.tools.retain(|t| t.name != "space_sessions");
+            }
+            Some(horsie_core::CallerScope::LegacyBotOnly { .. }) => {
+                // Non-maintainer bots (and their subagents) do not get space tools or secrets;
+                // they keep `horsie_memory` and `horsie_plugins` restricted to `scope="bot"`.
+                request.tools.retain(|t| {
+                    !is_space_tool_name(&t.name)
+                        && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
+                        && t.name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
+                        && t.name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME
+                });
+            }
+            None => {
+                // Orphan sessions outside any space do not get space, memory, plugin, or secret tools.
+                request.tools.retain(|t| {
+                    !is_space_tool_name(&t.name)
+                        && t.name != crate::ti_page_tool::TI_PAGE_TOOL_NAME
+                        && t.name != crate::ti_user_inbox_tool::TI_USER_INBOX_TOOL_NAME
+                        && t.name != crate::ti_memory_tool::TI_MEMORY_TOOL_NAME
+                        && t.name != crate::ti_plugins_tool::TI_PLUGINS_TOOL_NAME
+                        && t.name != crate::ti_secrets_tool::TI_SECRETS_TOOL_NAME
+                });
+            }
         }
         // Single source of truth for `space_message` visibility: only Space Maintainers and
         // the built-in Ti bot may see or call it.

@@ -237,14 +237,11 @@ impl Hook for SessionContextHook {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
             }
-            // Every space has one maintainer bot; for the root space it is the built-in Ti bot.
+            // Every space has one maintainer bot; for the root space it is the built-in Horsie bot.
             // Other bots (legacy extra bots in the root space) get the generic identity.
-            let is_maintainer = self
-                .store
-                .get_space_bot(&bot.space_id)
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.id == bot.id);
+            let identity = self.store.resolve_session_identity(session_id).ok().flatten();
+            let is_maintainer = identity.as_ref().is_some_and(|id| id.is_maintainer());
+            let is_root_admin = identity.as_ref().is_some_and(|id| id.is_root_admin());
             if is_maintainer {
                 let space_name = self
                     .store
@@ -254,7 +251,7 @@ impl Hook for SessionContextHook {
                     .map(|s| s.name)
                     .unwrap_or_else(|| bot.space_id.clone());
                 let sample_issue_uri = TiLink::issue_number(&space_name, 50).to_uri();
-                let scope_line = if bot.space_id == ROOT_SPACE_ID {
+                let scope_line = if is_root_admin {
                     format!(
                         "- Space \"{space_name}\" is the root space, and you are the built-in Ti bot that runs this Horsie server: \
                          besides this space's tools you have the server-wide `ti_*` tools (settings, spaces, providers, models, bots, sessions), \
@@ -350,11 +347,21 @@ impl Hook for SessionContextHook {
         let mut space_id_for_plugins: Option<String> = None;
 
         // Inject space-level hierarchical markdown memory instructions and root index
-        // (skipped for bot sessions, which have their own hierarchical bot memory).
+        // (skipped for bot sessions, which have their own hierarchical bot memory, and for
+        // legacy-bot subagents, which never inherit their row's root space).
         if !is_bot_session {
-            if let Some(ref session) = session_meta {
-                space_id_for_plugins = Some(session.space_id.clone());
-                if let Ok(Some(space)) = self.store.get_space(&session.space_id) {
+            let coding_space_id = self
+                .store
+                .resolve_session_identity(session_id)
+                .ok()
+                .flatten()
+                .and_then(|identity| match identity.caller_scope() {
+                    horsie_core::CallerScope::SpaceCoding { space_id } => Some(space_id),
+                    _ => None,
+                });
+            if let Some(coding_space_id) = coding_space_id {
+                space_id_for_plugins = Some(coding_space_id.clone());
+                if let Ok(Some(space)) = self.store.get_space(&coding_space_id) {
                     if self.store.ensure_space_memory(&space.id, &space.name).is_ok() {
                         let index_content = self.store.read_space_memory_index(&space.id);
                         let section = build_space_memory_prompt(

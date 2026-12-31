@@ -6,7 +6,7 @@ use horsie_core::{
     SpaceMeta, ThinkingLevel, Tool, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 use horsie_extensions::{
-    BUILTIN_TI_BOT_ID, BUILTIN_TI_SESSION_ID, CustomMcpServerConfig,
+    BUILTIN_TI_BOT_ID, CustomMcpServerConfig,
     MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, McpManager,
     McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, RootBotAutonomy,
     SessionStore, mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
@@ -235,6 +235,16 @@ impl TiAdminContext {
             .server_state
             .write()
             .expect("server_state rwlock poisoned") = Some(state);
+    }
+
+    /// True only when `session_id` resolves to the built-in root bot (`CallerScope::RootAdmin`),
+    /// accepting both the canonical and legacy root session IDs.
+    pub fn is_root_admin_session(&self, session_id: &str) -> bool {
+        self.store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin())
     }
 
     pub fn server_state(&self) -> Option<Arc<ServerState>> {
@@ -504,7 +514,9 @@ fn is_ti_admin_tool(name: &str) -> bool {
         && name != crate::horsie_message_user_tool::HORSIE_MESSAGE_USER_TOOL_NAME
 }
 
-struct TiAdminToolGateHook;
+struct TiAdminToolGateHook {
+    store: Arc<SessionStore>,
+}
 
 #[async_trait]
 impl Hook for TiAdminToolGateHook {
@@ -517,7 +529,13 @@ impl Hook for TiAdminToolGateHook {
         session_id: &str,
         request: &mut ModelRequest,
     ) -> Result<HookAction> {
-        if session_id != BUILTIN_TI_SESSION_ID {
+        let is_root_admin = self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin());
+        if !is_root_admin {
             request.tools.retain(|t| !is_ti_admin_tool(&t.name));
         }
         Ok(HookAction::Continue)
@@ -528,7 +546,13 @@ impl Hook for TiAdminToolGateHook {
         session_id: &str,
         call: &mut ToolCall,
     ) -> Result<HookAction> {
-        if session_id != BUILTIN_TI_SESSION_ID && is_ti_admin_tool(&call.name) {
+        let is_root_admin = self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin());
+        if !is_root_admin && is_ti_admin_tool(&call.name) {
             return Ok(HookAction::Block(
                 "Horsie management tools are only available to the built-in Horsie bot."
                     .to_string(),
@@ -2477,11 +2501,28 @@ impl Tool for TiSessionsTool {
                         "Missing required 'session_id' parameter.",
                     ));
                 }
-                if sid == BUILTIN_TI_SESSION_ID {
+                if horsie_core::is_builtin_root_session_id(sid) {
                     return Ok(ToolResult::error(
                         &call.id,
                         &call.name,
-                        "Cannot archive or delete the built-in Horsie bot session.",
+                        "Cannot archive, open, or delete the built-in Horsie bot session.",
+                    ));
+                }
+                if matches!(action, "archive" | "delete")
+                    && self
+                        .admin
+                        .store
+                        .resolve_session_identity(sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|id| id.is_any_bot())
+                {
+                    return Ok(ToolResult::error(
+                        &call.id,
+                        &call.name,
+                        format!(
+                            "Cannot {action} bot backing session '{sid}'; manage the bot via `horsie_bots` instead."
+                        ),
                     ));
                 }
                 let sess = match self.admin.store.get_session(sid) {
@@ -3198,7 +3239,9 @@ impl Extension for TiAdminExtension {
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
-        ctx.register_hook(Arc::new(TiAdminToolGateHook));
+        ctx.register_hook(Arc::new(TiAdminToolGateHook {
+            store: self.admin.store.clone(),
+        }));
         ctx.register_tool(Arc::new(TiSettingsTool {
             admin: self.admin.clone(),
         }));
@@ -3228,6 +3271,7 @@ impl Extension for TiAdminExtension {
 mod tests {
     use super::*;
     use horsie_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
+    use horsie_extensions::BUILTIN_TI_SESSION_ID;
     use tokio_util::sync::CancellationToken;
 
     fn ti_call(name: &str, arguments: Value) -> ToolCall {

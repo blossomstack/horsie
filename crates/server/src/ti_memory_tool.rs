@@ -1,11 +1,10 @@
-use crate::space_bot_tools::resolve_space_bot;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
 use horsie_core::policy::RuleOutcome;
 use horsie_core::{
-    Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
-    ToolDefinition, ToolResult, ToolRisk,
+    CallerScope, Extension, ExtensionContext, PermissionMode, ROOT_SPACE_ID, Result, Tool,
+    ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRisk,
 };
 use horsie_extensions::{SessionStore, normalize_memory_path};
 
@@ -39,42 +38,70 @@ pub(crate) fn resolve_ti_memory_access(
         }
     };
 
-    if let Some(bot) = store.get_bot_by_session_id(session_id).ok().flatten() {
-        let is_maintainer = resolve_space_bot(store, session_id).is_some();
-        let scope = normalized_scope.unwrap_or("bot");
-        match scope {
-            "bot" => Ok((SessionStore::bot_profile_id(&bot.id), "bot")),
-            "space" => {
-                if !is_maintainer {
-                    return Err(
-                        "Non-maintainer bots cannot access space memory. Use scope='bot' for your own bot memory."
-                            .to_string(),
-                    );
+    let Some(identity) = store.resolve_session_identity(session_id).ok().flatten() else {
+        return Err(
+            "Tool `ti_memory` is only available to sessions belonging to a space or bot."
+                .to_string(),
+        );
+    };
+
+    match identity.caller_scope() {
+        CallerScope::RootAdmin { bot_id } => {
+            let scope = normalized_scope.unwrap_or("bot");
+            match scope {
+                "bot" => Ok((SessionStore::bot_profile_id(&bot_id), "bot")),
+                "space" => {
+                    if is_write {
+                        return Err(
+                            "Space Maintainer Bot has read-only access to space memory and cannot modify it. \
+                             Delegate space memory updates to a coding session via `space_sessions`."
+                                .to_string(),
+                        );
+                    }
+                    Ok((SessionStore::space_profile_id(ROOT_SPACE_ID), "space"))
                 }
-                if is_write {
-                    return Err(
-                        "Space Maintainer Bot has read-only access to space memory and cannot modify it. \
-                         Delegate space memory updates to a coding session via `space_sessions`."
-                            .to_string(),
-                    );
-                }
-                Ok((SessionStore::space_profile_id(&bot.space_id), "space"))
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
-    } else if let Some(session) = store.get_session(session_id).ok().flatten() {
-        let scope = normalized_scope.unwrap_or("space");
-        match scope {
-            "space" => Ok((SessionStore::space_profile_id(&session.space_id), "space")),
-            "bot" => Err(
-                "Coding sessions cannot access bot memory. Use scope='space' for this space's shared memory."
-                    .to_string(),
-            ),
-            _ => unreachable!(),
+        CallerScope::SpaceMaintainer { space_id, bot_id } => {
+            let scope = normalized_scope.unwrap_or("bot");
+            match scope {
+                "bot" => Ok((SessionStore::bot_profile_id(&bot_id), "bot")),
+                "space" => {
+                    if is_write {
+                        return Err(
+                            "Space Maintainer Bot has read-only access to space memory and cannot modify it. \
+                             Delegate space memory updates to a coding session via `space_sessions`."
+                                .to_string(),
+                        );
+                    }
+                    Ok((SessionStore::space_profile_id(&space_id), "space"))
+                }
+                _ => unreachable!(),
+            }
         }
-    } else {
-        Err("Tool `ti_memory` is only available to sessions belonging to a space or bot."
-            .to_string())
+        CallerScope::LegacyBotOnly { bot_id, .. } => {
+            let scope = normalized_scope.unwrap_or("bot");
+            match scope {
+                "bot" => Ok((SessionStore::bot_profile_id(&bot_id), "bot")),
+                "space" => Err(
+                    "Non-maintainer bots cannot access space memory. Use scope='bot' for your own bot memory."
+                        .to_string(),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        CallerScope::SpaceCoding { space_id } => {
+            let scope = normalized_scope.unwrap_or("space");
+            match scope {
+                "space" => Ok((SessionStore::space_profile_id(&space_id), "space")),
+                "bot" => Err(
+                    "Coding sessions cannot access bot memory. Use scope='space' for this space's shared memory."
+                        .to_string(),
+                ),
+                _ => unreachable!(),
+            }
+        }
     }
 }
 

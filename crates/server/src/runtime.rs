@@ -941,7 +941,12 @@ impl ServerState {
         if body.is_empty() && attachments.is_empty() {
             return;
         }
-        let is_maintainer = horsie_extensions::is_maintainer_bot_session_id(&sess.id);
+        let is_maintainer = self
+            .store
+            .resolve_session_identity(&sess.id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_maintainer());
         if !is_maintainer && sess.parent_session_id.is_some() {
             return;
         }
@@ -1022,7 +1027,13 @@ impl ServerState {
         space_id: &str,
         turn_messages: &[Message],
     ) {
-        if !horsie_extensions::is_maintainer_bot_session_id(session_id) {
+        if !self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_maintainer())
+        {
             return;
         }
         let Some((msg, body, attachments)) = turn_messages.iter().rev().find_map(|m| {
@@ -2682,9 +2693,7 @@ impl ServerState {
                 enqueue_session_waiting_for_input_with_forwarded(&self.store, &sess, &kind)
                     .delivery_target()
             }
-            _ if session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-                || session_id == horsie_extensions::LEGACY_TI_SESSION_ID =>
-            {
+            _ if horsie_core::is_builtin_root_session_id(session_id) => {
                 self.notifications.dispatch_waiting_for_input_target(
                     horsie_core::ROOT_SPACE_ID,
                     session_id,
@@ -2710,16 +2719,20 @@ impl ServerState {
                 if sess.archived_at.is_some() {
                     return;
                 }
-                let title = if horsie_extensions::is_maintainer_bot_session_id(&sess.id) {
+                let is_maintainer = self
+                    .store
+                    .resolve_session_identity(&sess.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|id| id.is_maintainer());
+                let title = if is_maintainer {
                     None
                 } else {
                     Some(sess.title)
                 };
                 (sess.space_id, title)
             }
-            _ if request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-                || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID =>
-            {
+            _ if horsie_core::is_builtin_root_session_id(&request.session_id) => {
                 (horsie_core::ROOT_SPACE_ID.to_string(), None)
             }
             _ => return,
@@ -2770,8 +2783,7 @@ impl ServerState {
         &self,
         session_id: &str,
     ) -> Option<(String, Option<String>, String)> {
-        let is_root_bot = session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-            || session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
+        let is_root_bot = horsie_core::is_builtin_root_session_id(session_id);
         match self.store.get_session(session_id) {
             Ok(Some(sess)) => {
                 if sess.archived_at.is_some() {
@@ -3011,16 +3023,14 @@ impl ServerState {
         _reason: &str,
         unattended: bool,
     ) -> Option<horsie_core::ConfirmationBypassDecision> {
-        let is_root_bot = session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-            || session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
-        if !is_root_bot {
+        let is_root_admin = self
+            .store
+            .resolve_session_identity(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|id| id.is_root_admin());
+        if !is_root_admin {
             return None;
-        }
-        // Defense-in-depth: never bypass if this session is recorded as a subagent.
-        if let Ok(Some(sess)) = self.store.get_session(session_id) {
-            if sess.parent_session_id.is_some() {
-                return None;
-            }
         }
         let autonomy = match self.store.get_root_bot_autonomy() {
             Ok(mode) => mode,
@@ -3104,9 +3114,15 @@ impl ServerState {
         if self.shutdown.is_cancelled() {
             return;
         }
-        let is_root_bot = request.session_id == horsie_extensions::BUILTIN_HORSIE_SESSION_ID
-            || request.session_id == horsie_extensions::LEGACY_TI_SESSION_ID;
-        if !horsie_extensions::is_maintainer_bot_session_id(&request.session_id) && !is_root_bot {
+        let Some(identity) = self
+            .store
+            .resolve_session_identity(&request.session_id)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        if !identity.is_maintainer() {
             return;
         }
         let space_id = match self.store.get_session(&request.session_id) {
@@ -3116,7 +3132,7 @@ impl ServerState {
                 }
                 sess.space_id
             }
-            _ if is_root_bot => horsie_core::ROOT_SPACE_ID.to_string(),
+            _ if identity.is_root_admin() => horsie_core::ROOT_SPACE_ID.to_string(),
             _ => return,
         };
         let (space_name, _sender_icon) =

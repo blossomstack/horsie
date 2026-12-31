@@ -1104,27 +1104,41 @@ pub fn prune_old_computer_control_screenshots(messages: &mut [Message], max_keep
     pruned
 }
 
-/// Bot sessions never get computer control, even in an enabled space.
+/// Space whose computer-control settings apply to `session_id`: only `SpaceCoding` callers
+/// (coding sessions and their subagents). Bot sessions and legacy-bot subagents get none.
+fn computer_control_space_id(store: &SessionStore, session_id: &str) -> Option<String> {
+    match store
+        .resolve_session_identity(session_id)
+        .ok()
+        .flatten()?
+        .caller_scope()
+    {
+        horsie_core::CallerScope::SpaceCoding { space_id } => Some(space_id),
+        _ => None,
+    }
+}
+
+/// Bot sessions (and legacy-bot subagents) never get computer control, even in an enabled space.
 pub fn enabled_for_session(store: &SessionStore, session_id: &str) -> bool {
     if store.get_bot_by_session_id(session_id).ok().flatten().is_some() {
         return false;
     }
-    let Ok(Some(session)) = store.get_session(session_id) else {
+    let Some(space_id) = computer_control_space_id(store, session_id) else {
         return false;
     };
     store
-        .get_space(&session.space_id)
+        .get_space(&space_id)
         .ok()
         .flatten()
         .is_some_and(|s| s.computer_control_enabled)
 }
 
 pub fn allowed_apps_for_session(store: &SessionStore, session_id: &str) -> Vec<String> {
-    let Ok(Some(session)) = store.get_session(session_id) else {
+    let Some(space_id) = computer_control_space_id(store, session_id) else {
         return Vec::new();
     };
     store
-        .get_space(&session.space_id)
+        .get_space(&space_id)
         .ok()
         .flatten()
         .map(|s| s.computer_control_allowed_apps)
