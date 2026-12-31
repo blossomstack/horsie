@@ -39,13 +39,7 @@ struct CommsAttachmentMeta {
     is_image: bool,
 }
 
-pub(crate) fn is_valid_attachment_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+pub(crate) use horsie_core::attachment::is_valid_attachment_id;
 
 fn parse_comms_media_type(headers: &HeaderMap, filename: &str) -> String {
     let raw = headers
@@ -69,17 +63,7 @@ fn parse_comms_media_type(headers: &HeaderMap, filename: &str) -> String {
 }
 
 fn is_safe_raster_image_mime(mime_type: &str) -> bool {
-    matches!(
-        mime_type,
-        "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "image/avif"
-            | "image/bmp"
-            | "image/heic"
-            | "image/heif"
-    )
+    horsie_core::is_raster_image_mime(mime_type)
 }
 
 fn content_disposition_value(filename: &str, mime_type: &str) -> String {
@@ -176,17 +160,8 @@ pub async fn upload_comms_attachment(
 }
 
 fn infer_safe_mime_type(bytes: &[u8], filename: &str) -> String {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png".to_string();
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return "image/jpeg".to_string();
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "image/gif".to_string();
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "image/webp".to_string();
+    if let Some(mime) = horsie_core::RasterImageMime::sniff(bytes) {
+        return mime.as_str().to_string();
     }
     let guessed = guess_media_type(StdPath::new(filename));
     if guessed.is_empty() {
@@ -422,65 +397,17 @@ async fn load_comms_attachment_from_disk(
     load_attachment_from_comms_dir(state, id).await
 }
 
-fn strip_data_uri_base64_prefix(input: &str) -> &str {
-    let trimmed = input.trim();
-    if trimmed
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
-    {
-        if let Some(comma_idx) = trimmed.find(',') {
-            let header_bytes = &trimmed.as_bytes()[..comma_idx];
-            if header_bytes
-                .len()
-                .checked_sub(7)
-                .and_then(|start| header_bytes.get(start..))
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b";base64"))
-            {
-                return trimmed[comma_idx + 1..].trim();
-            }
-        }
-    }
-    trimmed
-}
-
-fn decode_inline_base64_with_limit(encoded: &str, max_decoded_bytes: usize) -> ApiResult<Vec<u8>> {
-    let raw = strip_data_uri_base64_prefix(encoded);
-    // Count non-whitespace bytes before allocating so huge payloads fail fast.
-    let non_ws_len = raw
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .count();
-    let max_b64_len = (max_decoded_bytes / 3 + 2) * 4;
-    if non_ws_len > max_b64_len {
-        return Err(ServerError::payload_too_large(format!(
-            "inline attachment exceeds maximum size of {max_decoded_bytes} bytes"
-        )));
-    }
-
-    let cleaned: std::borrow::Cow<'_, [u8]> = if non_ws_len != raw.len() {
-        let mut buf = Vec::with_capacity(non_ws_len);
-        buf.extend(raw.bytes().filter(|b| !b.is_ascii_whitespace()));
-        std::borrow::Cow::Owned(buf)
-    } else {
-        std::borrow::Cow::Borrowed(raw.as_bytes())
-    };
-
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_ref())
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.as_ref()))
-        .map_err(|e| ServerError::internal(format!("corrupt inline attachment payload: {e}")))?;
-
-    if bytes.len() > max_decoded_bytes {
-        return Err(ServerError::payload_too_large(format!(
-            "inline attachment exceeds maximum size of {max_decoded_bytes} bytes"
-        )));
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn decode_inline_base64(encoded: &str) -> ApiResult<Vec<u8>> {
-    decode_inline_base64_with_limit(encoded, MAX_ATTACHMENT_UPLOAD_BYTES)
+    horsie_core::attachment::decode_inline_base64(encoded, MAX_ATTACHMENT_UPLOAD_BYTES).map_err(
+        |err| match err {
+            horsie_core::attachment::InlineDecodeError::TooLarge { .. } => {
+                ServerError::payload_too_large(err.to_string())
+            }
+            horsie_core::attachment::InlineDecodeError::Corrupt(_) => {
+                ServerError::internal(err.to_string())
+            }
+        },
+    )
 }
 
 fn normalize_inline_mime_type(raw_mime: &str, bytes: &[u8], filename: &str) -> String {
@@ -505,109 +432,17 @@ fn normalize_inline_mime_type(raw_mime: &str, bytes: &[u8], filename: &str) -> S
     }
 }
 
-/// Materializes inline base64 attachments (`ContentBlock::Image` / `ContentBlock::File`) from a
-/// live message into `<attachments_dir>/<session_id>/<id>-<filename>` BEFORE broadcasting
-/// `CommsFeedItemCreated`, eliminating the SSE-before-JSONL / pending-dequeue race window.
+/// Materializes a message's attachments into `<attachments_dir>/<session_id>/<id>-<filename>`
+/// BEFORE broadcasting `CommsFeedItemCreated`, eliminating the SSE-before-JSONL /
+/// pending-dequeue race window. Shares [`horsie_extensions::SessionStore::localize_attachments`]
+/// with the send path, so the on-disk names match what the Comms GET fallback looks up.
 pub(crate) fn persist_inline_session_attachments(
     store: &horsie_extensions::SessionStore,
     session_id: &str,
     msg: &horsie_core::Message,
 ) {
-    if session_id.is_empty()
-        || session_id.contains('/')
-        || session_id.contains('\\')
-        || session_id.contains("..")
-        || session_id.contains('\0')
-    {
-        return;
-    }
-
-    let mut items: Vec<(&str, &str, &str)> = Vec::new();
-    for block in &msg.content {
-        match block {
-            ContentBlock::Image(img) if !img.data_base64.trim().is_empty() => {
-                let filename = img.filename.as_deref().unwrap_or("image");
-                items.push((img.id.as_str(), filename, img.data_base64.as_str()));
-            }
-            ContentBlock::File(file) => {
-                if let Some(b64) = file
-                    .data_base64
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    items.push((file.id.as_str(), file.filename.as_str(), b64));
-                }
-            }
-            _ => {}
-        }
-    }
-    if items.is_empty() {
-        return;
-    }
-
-    let attachments_root = store.attachments_dir();
-    if std::fs::create_dir_all(&attachments_root).is_err() {
-        return;
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(&attachments_root) else {
-        return;
-    };
-    let session_dir = store.session_attachments_dir(session_id);
-    if std::fs::create_dir_all(&session_dir).is_err() {
-        return;
-    }
-    let Ok(canonical_session_dir) = std::fs::canonicalize(&session_dir) else {
-        return;
-    };
-    if canonical_session_dir.parent() != Some(canonical_root.as_path())
-        || !canonical_session_dir.starts_with(&canonical_root)
-    {
-        return;
-    }
-
-    let comms_dir = store.comms_attachments_dir();
-    for (id, raw_filename, data_base64) in items {
-        if !is_valid_attachment_id(id) {
-            continue;
-        }
-        // Skip if already stored as a Comms-uploaded attachment.
-        if comms_dir.join(format!("{id}.meta.json")).exists() {
-            continue;
-        }
-        let filename = sanitize_attachment_filename(Some(raw_filename));
-        let target_path = canonical_session_dir.join(format!("{id}-{filename}"));
-        if target_path.parent() != Some(canonical_session_dir.as_path())
-            || !target_path.starts_with(&canonical_root)
-        {
-            continue;
-        }
-        if target_path.exists() {
-            continue;
-        }
-
-        let bytes = match decode_inline_base64(data_base64) {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    attachment_id = %id,
-                    error = %err.message,
-                    "skipping inline session attachment persistence"
-                );
-                continue;
-            }
-        };
-
-        // Atomic write via temp file + rename so concurrent GETs never see partial bytes.
-        let tmp_path = canonical_session_dir.join(format!(".tmp-{id}-{}", horsie_core::new_id()));
-        if std::fs::write(&tmp_path, &bytes).is_ok() {
-            if std::fs::rename(&tmp_path, &target_path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-    }
+    let mut content = msg.content.clone();
+    store.localize_attachments(session_id, &mut content);
 }
 
 async fn load_inline_comms_attachment_fallback(
@@ -1634,15 +1469,16 @@ mod tests {
         assert_eq!(decode_inline_base64(unpadded).unwrap(), payload);
 
         // Multi-byte UTF-8 inputs must never panic on byte-boundary slicing
-        assert_eq!(strip_data_uri_base64_prefix("ééé"), "ééé");
-        assert_eq!(strip_data_uri_base64_prefix("data:éééé,AAAA"), "data:éééé,AAAA");
         assert!(decode_inline_base64("ééé").is_err());
         assert!(decode_inline_base64("data:éééé,AAAA").is_err());
 
-        // Exceeds limit -> 413 PAYLOAD_TOO_LARGE
-        let err = decode_inline_base64_with_limit(&b64, payload.len() - 1)
+        // Exceeds limit
+        let err = horsie_core::attachment::decode_inline_base64(&b64, payload.len() - 1)
             .expect_err("must reject oversized payload");
-        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(matches!(
+            err,
+            horsie_core::attachment::InlineDecodeError::TooLarge { .. }
+        ));
     }
 
     #[test]

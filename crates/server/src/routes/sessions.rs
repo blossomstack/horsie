@@ -18,28 +18,12 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 /// Maximum raw attachment upload size (50 MiB).
-pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = horsie_core::attachment::MAX_ATTACHMENT_BYTES;
 /// Maximum JSON request body size for sending messages (20 MiB, allowing inline base64 images).
 pub const MAX_MESSAGE_BODY_BYTES: usize = 20 * 1024 * 1024;
-/// Cap sanitized filenames in UTF-8 bytes so `{uuid}-{filename}` stays well under POSIX `NAME_MAX` (255).
-const MAX_ATTACHMENT_FILENAME_BYTES: usize = 120;
-const DEFAULT_ATTACHMENT_FILENAME: &str = "attachment";
 const DEFAULT_ATTACHMENT_MEDIA_TYPE: &str = "application/octet-stream";
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = 0;
-    for (idx, ch) in s.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    &s[..end]
-}
+pub use horsie_core::attachment::sanitize_attachment_filename;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SessionViewQuery {
@@ -507,78 +491,13 @@ pub async fn remove_pending_message(
     State(state): State<Arc<ServerState>>,
     Path((session_id, message_id)): Path<(String, String)>,
 ) -> ApiResult<Json<OkResponse>> {
-    state.store.remove_pending_message(&message_id)?;
+    // Scoped to `session_id`; also drops the Comms feed item mirrored at enqueue time so the
+    // cancelled message doesn't linger in Comms as a ghost.
+    state.store.cancel_pending_message(&session_id, &message_id)?;
     // A user removing a queued wake-up decided not to run it: like Stop, its events count as
     // handled (and aren't mistaken for consumed by the next turn).
     state.discard_wake_prompt(&session_id, &message_id);
     Ok(Json(OkResponse::new(true)))
-}
-
-/// Sanitizes an untrusted client-supplied filename for safe storage inside a session's
-/// attachments directory.
-pub fn sanitize_attachment_filename(raw: Option<&str>) -> String {
-    let Some(raw) = raw else {
-        return DEFAULT_ATTACHMENT_FILENAME.to_string();
-    };
-
-    // Strip null bytes and any Unicode/ASCII control characters first.
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| c != '\0' && !c.is_control())
-        .collect();
-
-    // Strip directory components on both POSIX and Windows separators.
-    let segment = cleaned
-        .split(['/', '\\'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .next_back();
-
-    let Some(segment) = segment else {
-        return DEFAULT_ATTACHMENT_FILENAME.to_string();
-    };
-
-    // Collapse any remaining `..` sequences and trim leading/trailing dots and whitespace.
-    let mut name = segment.to_string();
-    while name.contains("..") {
-        name = name.replace("..", ".");
-    }
-    let name = name
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
-        .to_string();
-
-    if name.is_empty() {
-        return DEFAULT_ATTACHMENT_FILENAME.to_string();
-    }
-
-    // Cap length at MAX_ATTACHMENT_FILENAME_BYTES UTF-8 bytes, preserving a short extension when possible.
-    let capped = if name.len() > MAX_ATTACHMENT_FILENAME_BYTES {
-        let ext = name
-            .rsplit_once('.')
-            .map(|(_, e)| e)
-            .filter(|e| !e.is_empty() && e.len() <= 16);
-        if let Some(ext) = ext {
-            let max_stem_bytes = MAX_ATTACHMENT_FILENAME_BYTES.saturating_sub(ext.len() + 1);
-            let stem = truncate_utf8_bytes(&name, max_stem_bytes)
-                .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-            if stem.is_empty() {
-                format!("{DEFAULT_ATTACHMENT_FILENAME}.{ext}")
-            } else {
-                format!("{stem}.{ext}")
-            }
-        } else {
-            truncate_utf8_bytes(&name, MAX_ATTACHMENT_FILENAME_BYTES).to_string()
-        }
-    } else {
-        name
-    };
-
-    let final_name = capped.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    if final_name.is_empty() || final_name == "." || final_name == ".." {
-        DEFAULT_ATTACHMENT_FILENAME.to_string()
-    } else {
-        final_name.to_string()
-    }
 }
 
 fn parse_media_type(headers: &HeaderMap) -> String {
@@ -625,7 +544,7 @@ pub async fn upload_attachment(
     let raw_filename = headers.get("x-filename").and_then(|v| v.to_str().ok());
     let filename = sanitize_attachment_filename(raw_filename);
     let media_type = parse_media_type(&headers);
-    let is_image = media_type.starts_with("image/");
+    let is_image = horsie_core::is_raster_image_mime(&media_type);
 
     let session_dir = state.store.session_attachments_dir(&session_id);
     tokio::fs::create_dir_all(&session_dir)

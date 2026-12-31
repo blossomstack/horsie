@@ -9,6 +9,7 @@ mod issue_autocomplete;
 mod notifications;
 mod onboarding;
 mod pages;
+mod paste_staging;
 mod quick_switcher;
 mod server_bridge;
 mod settings;

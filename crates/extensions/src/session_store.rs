@@ -4954,6 +4954,9 @@ impl SessionStore {
         for orig in forked_slice {
             let mut cloned = orig.clone();
             cloned.id = new_id();
+            // The fork's runtime only mounts its own attachments dir, and the source session's
+            // dir is deleted with it, so the fork gets its own copies of every attachment.
+            self.localize_attachments(&forked_meta.id, &mut cloned.content);
             self.append_entry(
                 &forked_meta.jsonl_path,
                 &SessionEntry::Message { message: cloned },
@@ -5632,6 +5635,30 @@ impl SessionStore {
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Cancels a queued message of `session_id` (A-8). In the same transaction it deletes the
+    /// Comms feed item mirrored for it at enqueue time (keyed by the message id), so the feed
+    /// never shows a message that was never delivered. Returns whether a pending row existed.
+    /// Feed items of other sessions, or of already-delivered messages, are never touched.
+    pub fn cancel_pending_message(&self, session_id: &str, message_id: &str) -> Result<bool> {
+        self.write(|tx| {
+            let removed = tx
+                .execute(
+                    "DELETE FROM pending_messages WHERE id = ?1 AND session_id = ?2",
+                    params![message_id, session_id],
+                )
+                .map_err(storage_err)?;
+            if removed == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM comms_feed_items WHERE id = ?1 AND recipient_session_id = ?2",
+                params![message_id, session_id],
+            )
+            .map_err(storage_err)?;
+            Ok(true)
+        })
     }
 
     pub fn clear_pending_messages(&self, session_id: &str) -> Result<()> {
