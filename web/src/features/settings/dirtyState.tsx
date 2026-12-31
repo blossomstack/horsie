@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -57,10 +58,13 @@ export function useReportDirty(dirty: boolean) {
   const ctx = useContext(DirtyContext);
   const key = useId();
   const setDirty = ctx?.setDirty;
-  useEffect(() => {
+  // Layout effects: the provider's aggregate updates in the same commit as the form, so no
+  // handler (tab switch, Esc, Back) can run in between against a stale "dirty" and prompt for
+  // edits that were just saved. With passive effects that gap made settings.test.tsx flaky.
+  useLayoutEffect(() => {
     setDirty?.(key, dirty);
   }, [setDirty, key, dirty]);
-  useEffect(() => () => setDirty?.(key, false), [setDirty, key]);
+  useLayoutEffect(() => () => setDirty?.(key, false), [setDirty, key]);
 }
 
 export function useAnySettingsDirty(): boolean {

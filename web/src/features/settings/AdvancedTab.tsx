@@ -98,9 +98,14 @@ export function AdvancedTab({
   const [notice, setNotice] = useState<string | null>(null);
   const [secrets, setSecrets] = useState<SecretPolicy[] | null>(null);
 
-  useEffect(() => {
+  // Reset the draft when new settings arrive (e.g. after a save). Done during render, not in an
+  // effect: an effect also ran after mount and could wipe an edit made right after the first
+  // paint (#HorsieDev/212).
+  const [draftSettings, setDraftSettings] = useState(settings);
+  if (draftSettings !== settings) {
+    setDraftSettings(settings);
     setDraft(createAdvancedDraft(settings));
-  }, [settings]);
+  }
 
   useEffect(() => {
     listSecretPolicies(api)

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { LogOut, Monitor, Moon, Sparkles, Sun } from "lucide-react";
 import type { AgentTarget, PermissionMode, ProviderInfo, ThinkingLevel } from "../../api";
 import {
@@ -68,12 +68,17 @@ export function GeneralTab({
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
-  useEffect(() => {
+  // Reset the form when new settings arrive (e.g. after a save). Done during render, not in an
+  // effect: an effect also ran after mount and could wipe an edit made right after the first
+  // paint (#HorsieDev/212).
+  const [formSettings, setFormSettings] = useState(settings);
+  if (formSettings !== settings) {
+    setFormSettings(settings);
     setDefaultTarget(settings.defaultTarget);
     setThinkingLevel(settings.thinkingLevel);
     setPermissionMode(settings.permissionMode);
     setRootBotAutonomy(settings.rootBotAutonomy === "full" ? "full" : "confirm");
-  }, [settings]);
+  }
 
   const dirty =
     JSON.stringify(defaultTarget ?? null) !== JSON.stringify(settings.defaultTarget ?? null) ||

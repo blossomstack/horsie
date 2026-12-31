@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HorsieApiClient, HorsieEventStream } from "../api";
 import type { FullSettings, ProviderConfig } from "../api/settings";
 import { sortBots } from "../features/settings/BotsTab";
@@ -281,6 +281,15 @@ describe("SettingsView", () => {
     window.localStorage.clear();
     window.history.replaceState(null, "", "/comms");
     currentRoute = { kind: "comms" };
+    // jsdom has no window.confirm. None of these flows has unsaved edits when it navigates, so a
+    // prompt means a stale dirty flag (#HorsieDev/212): fail loudly instead of a silent no-op.
+    vi.spyOn(window, "confirm").mockImplementation(() => {
+      throw new Error("unexpected unsaved-changes prompt");
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("switches tabs, saves Advanced settings, and Esc restores the previous view", async () => {
