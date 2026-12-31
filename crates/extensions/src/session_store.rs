@@ -3206,31 +3206,38 @@ impl SessionStore {
     /// (root) space and get `in_space: false` with no writable custom plugins dir (fail-closed).
     pub fn space_policy_for_session(&self, session_id: &str) -> SpacePolicyContext {
         let data_dir = Some(self.data_dir.clone());
-        let not_in_space = |own_custom_plugins_dir| SpacePolicyContext {
+        let not_in_space = || SpacePolicyContext {
             in_space: false,
-            own_custom_plugins_dir,
+            own_custom_plugins_dir: None,
+            own_space_memory_dir: None,
+            own_bot_dir: None,
             data_dir: data_dir.clone(),
         };
         let Some(identity) = self.resolve_session_identity(session_id).ok().flatten() else {
-            return not_in_space(None);
+            return not_in_space();
         };
-        let (space_id, own_custom_plugins_dir) = match identity.caller_scope() {
+        let (space_id, own_custom_plugins_dir, own_bot_dir, is_coding) = match identity
+            .caller_scope()
+        {
             CallerScope::LegacyBotOnly { .. } if identity.is_subagent() => {
-                return not_in_space(None);
+                return not_in_space();
             }
-            // Bot backing sessions: only a real `bots` row grants a writable custom plugins dir.
+            // Bot backing sessions: only a real `bots` row grants a writable custom plugins dir
+            // and an own bot dir.
             CallerScope::RootAdmin { .. }
             | CallerScope::SpaceMaintainer { .. }
-            | CallerScope::LegacyBotOnly { .. } => (
-                identity.space_id.clone(),
-                self.get_bot_by_session_id(session_id)
-                    .ok()
-                    .flatten()
-                    .map(|b| self.bot_custom_plugins_dir(&b.id)),
-            ),
+            | CallerScope::LegacyBotOnly { .. } => {
+                let bot = self.get_bot_by_session_id(session_id).ok().flatten();
+                (
+                    identity.space_id.clone(),
+                    bot.as_ref().map(|b| self.bot_custom_plugins_dir(&b.id)),
+                    bot.map(|b| b.bot_dir),
+                    false,
+                )
+            }
             CallerScope::SpaceCoding { space_id } => {
                 let dir = self.space_custom_plugins_dir(&space_id);
-                (space_id, Some(dir))
+                (space_id, Some(dir), None, true)
             }
         };
         let in_space = matches!(self.get_session(session_id), Ok(Some(_)))
@@ -3238,6 +3245,8 @@ impl SessionStore {
         SpacePolicyContext {
             in_space,
             own_custom_plugins_dir,
+            own_space_memory_dir: (in_space && is_coding).then(|| self.space_memory_dir(&space_id)),
+            own_bot_dir,
             data_dir,
         }
     }
@@ -10580,6 +10589,8 @@ mod tests {
             SpacePolicyContext {
                 in_space: true,
                 own_custom_plugins_dir: Some(reopened.space_custom_plugins_dir(&new_space.id)),
+                own_space_memory_dir: Some(reopened.space_memory_dir(&new_space.id)),
+                own_bot_dir: None,
                 data_dir: Some(dir.clone()),
             }
         );
@@ -10588,19 +10599,26 @@ mod tests {
             SpacePolicyContext {
                 in_space: true,
                 own_custom_plugins_dir: Some(reopened.bot_custom_plugins_dir(&bot.id)),
+                own_space_memory_dir: None,
+                own_bot_dir: Some(bot.bot_dir.clone()),
                 data_dir: Some(dir.clone()),
             }
         );
-        let expected_root_custom = reopened
+        let root_bot = reopened
             .get_bot_by_session_id(BUILTIN_TI_SESSION_ID)
             .ok()
-            .flatten()
+            .flatten();
+        let expected_root_custom = root_bot
+            .as_ref()
             .map(|b| reopened.bot_custom_plugins_dir(&b.id));
+        let expected_root_bot_dir = root_bot.map(|b| b.bot_dir);
         assert_eq!(
             reopened.space_policy_for_session(BUILTIN_TI_SESSION_ID),
             SpacePolicyContext {
                 in_space: false,
                 own_custom_plugins_dir: expected_root_custom,
+                own_space_memory_dir: None,
+                own_bot_dir: expected_root_bot_dir,
                 data_dir: Some(dir.clone()),
             }
         );
@@ -10609,6 +10627,8 @@ mod tests {
             SpacePolicyContext {
                 in_space: false,
                 own_custom_plugins_dir: None,
+                own_space_memory_dir: None,
+                own_bot_dir: None,
                 data_dir: Some(dir.clone()),
             }
         );
