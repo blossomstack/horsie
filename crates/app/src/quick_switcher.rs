@@ -816,7 +816,7 @@ fn exit_compose(
 }
 
 /// Standalone floating Quick Switcher window (shown by global hotkey or menu bar
-/// without unhiding the main Ti Agent window).
+/// without unhiding the main Horsie window).
 pub struct QuickSwitcherWindow {
     focus_handle: FocusHandle,
     input: Entity<InputState>,

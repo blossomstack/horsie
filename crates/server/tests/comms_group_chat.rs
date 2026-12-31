@@ -56,7 +56,7 @@ async fn comms_send_single_multi_all_and_live_sse() {
 
     let ti_bot = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
-        .expect("ensure ti bot");
+        .expect("ensure Horsie root bot");
     let infra = store.create_space("Infra").expect("create infra");
     let infra_bot = store
         .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
@@ -408,7 +408,7 @@ async fn comms_attachments_upload_serve_send_and_feed() {
 
     let _ti_bot = store
         .ensure_builtin_ti_bot(ThinkingLevel::Medium)
-        .expect("ensure ti bot");
+        .expect("ensure Horsie root bot");
     let infra = store.create_space("Infra").expect("create infra");
     let infra_bot = store
         .ensure_space_bot(&infra.id, ThinkingLevel::Medium)

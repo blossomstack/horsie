@@ -1,4 +1,4 @@
-//! Regression tests for #TiAgent/57: deleting or archiving a running session (or deleting its
+//! Regression tests for #HorsieDev/57: deleting or archiving a running session (or deleting its
 //! space) must cancel its active turn, fire its cancellation token, tear down runtime resources /
 //! child processes, and avoid emitting stale inbox lifecycle events.
 

@@ -1,5 +1,5 @@
 //! Pending tool approvals and `ask_user` questions enqueue `Urgent` `session_waiting_for_input`
-//! events in the Space Maintainer bot's inbox (and forward to the Ti bot) (#TiAgent/6).
+//! events in the Space Maintainer bot's inbox (and forward to the Horsie root bot) (#HorsieDev/6).
 
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -52,7 +52,7 @@ fn ti_bot(state: &ServerState) -> BotMeta {
     state
         .store
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
-        .expect("ensure ti bot")
+        .expect("ensure Horsie root bot")
 }
 
 fn coding_session(state: &ServerState, space_id: &str, title: &str) -> SessionMeta {
@@ -148,7 +148,7 @@ async fn question_asked_enqueues_urgent_waiting_event_and_forwards_to_ti() {
         "Should I rotate existing JWT signing keys?"
     );
 
-    // Forwarded to the Ti bot with Urgent severity (default forward_min_severity = Urgent).
+    // Forwarded to the Horsie root bot with Urgent severity (default forward_min_severity = Urgent).
     let ti_msgs = wait_for_waiting_event(&state, &ti.id, &sess.id).await;
     assert_eq!(ti_msgs.len(), 1);
     assert_eq!(ti_msgs[0].severity, InboxSeverity::Urgent);
@@ -163,7 +163,7 @@ async fn question_asked_enqueues_urgent_waiting_event_and_forwards_to_ti() {
     assert_eq!(ti_meta["kind"], "question");
     assert_eq!(ti_meta["request_id"], "q-101");
 
-    // SSE BotInboxUpdated emitted for both maintainer and Ti bot.
+    // SSE BotInboxUpdated emitted for both maintainer and Horsie root bot.
     let mut saw_maintainer_update = false;
     let mut saw_ti_update = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -183,7 +183,7 @@ async fn question_asked_enqueues_urgent_waiting_event_and_forwards_to_ti() {
         }
     }
     assert!(saw_maintainer_update, "expected BotInboxUpdated for maintainer");
-    assert!(saw_ti_update, "expected BotInboxUpdated for Ti bot");
+    assert!(saw_ti_update, "expected BotInboxUpdated for Horsie root bot");
 
     handle.shutdown().await.expect("shutdown");
 }
@@ -318,7 +318,7 @@ async fn duplicate_waiting_events_for_same_request_id_are_deduplicated() {
     assert_eq!(
         waiting_events(&state, &ti.id, &sess.id).len(),
         1,
-        "duplicate request_id must not spam Ti bot inbox"
+        "duplicate request_id must not spam Horsie root bot inbox"
     );
 
     // A distinct request ID for the same session IS recorded.

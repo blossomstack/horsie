@@ -1,5 +1,5 @@
 //! After a restart the space maintainer gets a turn for `app_started` and its interval schedules
-//! fire again; a wake-up whose turn fails (e.g. a usage limit) is delivered again (#TiAgent/29).
+//! fire again; a wake-up whose turn fails (e.g. a usage limit) is delivered again (#HorsieDev/29).
 
 use chrono::Utc;
 use std::os::unix::fs::PermissionsExt;

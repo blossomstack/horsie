@@ -1,4 +1,4 @@
-//! Regression tests for #TiAgent/23: real user messages arriving alongside/during Bot Inbox
+//! Regression tests for #HorsieDev/23: real user messages arriving alongside/during Bot Inbox
 //! wake-ups must never be merged into a wake-up turn/envelope, and a real user turn ending with
 //! `"No response requested."` or an empty reply must be flagged clearly.
 

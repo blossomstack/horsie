@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
-/// Live UI notification emitted whenever a Ti Agent or Space Bot management tool mutates state.
+/// Live UI notification emitted whenever a Horsie or Space Bot management tool mutates state.
 #[derive(Debug, Clone)]
 pub enum TiStateChange {
     SettingsUpdated,
@@ -498,10 +498,10 @@ fn hard_stop_ti_action(call: &ToolCall) -> bool {
 
 
 // ============================================================================
-// Gate Hook: restrict all `ti_*` management tools to the built-in Ti Agent bot
+// Gate Hook: restrict all `ti_*` management tools to the built-in Horsie root bot
 // ============================================================================
 
-/// Returns `true` for server-wide `ti_*` admin tools reserved for the built-in Ti Agent bot.
+/// Returns `true` for server-wide `ti_*` admin tools reserved for the built-in Horsie root bot.
 /// Shared agent tools that carry a `ti_` prefix (such as `ti_memory` and `ti_plugins`) are
 /// governed by their own gate hooks and execute-time isolation checks instead of this admin gate.
 fn is_ti_admin_tool(name: &str) -> bool {
@@ -3880,7 +3880,7 @@ mod tests {
             }
         };
 
-        // Built-in Ti bot: visible & allowed.
+        // Built-in Horsie root bot: visible & allowed.
         assert!(check_visibility(BUILTIN_TI_SESSION_ID).await);
         assert_eq!(
             check_call(BUILTIN_TI_SESSION_ID).await,

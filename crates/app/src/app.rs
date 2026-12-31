@@ -3244,7 +3244,7 @@ impl TiApp {
             },
         );
 
-        // Subscribe to live state-change notifications from Ti Agent admin tools
+        // Subscribe to live state-change notifications from Horsie admin tools
         let mut state_rx = state_changes_tx.subscribe();
         let (sc_tx, mut sc_rx) = futures_mpsc::unbounded::<TiStateChange>();
         let settings_refresh_tx = sc_tx.clone();
@@ -20840,7 +20840,7 @@ impl TiApp {
 
     fn render_spaces_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        // The root space (the Ti bot's) can be neither renamed nor deleted, and the last user
+        // The root space (the Horsie root bot's) can be neither renamed nor deleted, and the last user
         // space cannot be deleted.
         let active_is_root = self.active_space().is_some_and(|s| s.is_root());
         let can_delete_space =
@@ -22184,7 +22184,7 @@ impl TiApp {
         let status_text = self.desktop_notification_status.clone().or_else(|| {
             if cfg!(target_os = "macos") && !native_supported {
                 Some(
-                    "Running unbundled — native macOS notifications activate when launched from Ti.app."
+                    "Running unbundled — native macOS notifications activate when launched from Horsie.app."
                         .to_string(),
                 )
             } else {
@@ -31067,7 +31067,7 @@ impl TiApp {
     }
 
     // ========================================================================
-    // Built-in floating Ti Agent bot (the root space's maintainer)
+    // Built-in floating Horsie root bot (the root space's maintainer)
     // ========================================================================
 
     /// Re-reads the server's settings and provider configs; inputs only change where the
@@ -31557,7 +31557,7 @@ impl TiApp {
             recency += 1;
         }
 
-        // Floating root Ti Agent assistant bot
+        // Floating root Horsie assistant bot
         let ti_running = self
             .session_runs
             .get(&self.ti_bot.session_id)
@@ -32871,7 +32871,7 @@ where
 }
 
 /// Rewrites unambiguous `#<SpaceName>/N` issue references across all known spaces
-/// (including standalone inline-code spans like `` `#TiAgent/113` ``) into clickable
+/// (including standalone inline-code spans like `` `#HorsieDev/113` ``) into clickable
 /// `[#<SpaceName>/N](horsie://issue/<space>/N)` / `` [`#<SpaceName>/N`](horsie://issue/<space>/N) ``
 /// Markdown links, resolving issues on click (fetching from the server if needed for other spaces).
 ///
@@ -34145,7 +34145,7 @@ fn main() {
 
         let space_issues = vec![
             (
-                "TiAgent".to_string(),
+                "HorsieDev".to_string(),
                 [113].into_iter().collect::<HashSet<_>>(),
             ),
             // Empty cached issue numbers: canonical `#Space/N` should still linkify!
@@ -34155,11 +34155,11 @@ fn main() {
 
         let out = autolink_issue_refs_markdown_multi(
             concat!(
-                "Check `#TiAgent/113`, `#Infra/18`, and ` #OtherSpace/42 `.\n",
-                "Also plain #OtherSpace/42 and #Infra/99, but not `foo #TiAgent/113 bar`, ",
+                "Check `#HorsieDev/113`, `#Infra/18`, and ` #OtherSpace/42 `.\n",
+                "Also plain #OtherSpace/42 and #Infra/99, but not `foo #HorsieDev/113 bar`, ",
                 "`#Unknown/1`, `PR #113`, or Infra#18.\n",
                 "```\n",
-                "`#TiAgent/113` and #Infra/18\n",
+                "`#HorsieDev/113` and #Infra/18\n",
                 "```"
             ),
             &space_issues,
@@ -34167,11 +34167,11 @@ fn main() {
         assert_eq!(
             out,
             concat!(
-                "Check [`#TiAgent/113`](horsie://issue/TiAgent/113), [`#Infra/18`](horsie://issue/Infra/18), and [` #OtherSpace/42 `](horsie://issue/OtherSpace/42).\n",
-                "Also plain [#OtherSpace/42](horsie://issue/OtherSpace/42) and [#Infra/99](horsie://issue/Infra/99), but not `foo #TiAgent/113 bar`, ",
+                "Check [`#HorsieDev/113`](horsie://issue/HorsieDev/113), [`#Infra/18`](horsie://issue/Infra/18), and [` #OtherSpace/42 `](horsie://issue/OtherSpace/42).\n",
+                "Also plain [#OtherSpace/42](horsie://issue/OtherSpace/42) and [#Infra/99](horsie://issue/Infra/99), but not `foo #HorsieDev/113 bar`, ",
                 "`#Unknown/1`, `PR #113`, or Infra#18.\n",
                 "```\n",
-                "`#TiAgent/113` and #Infra/18\n",
+                "`#HorsieDev/113` and #Infra/18\n",
                 "```"
             )
         );

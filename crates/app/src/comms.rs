@@ -844,10 +844,10 @@ mod tests {
             source_kind: "inter_space".to_string(),
             created_at: Utc::now().to_rfc3339(),
             sender_type: "space_bot".to_string(),
-            sender_name: "TiAgent Maintainer".to_string(),
+            sender_name: "HorsieDev Maintainer".to_string(),
             sender_icon: Some("🧭".to_string()),
             sender_space_id: sender_space_id.map(str::to_string),
-            sender_space_name: Some("TiAgent".to_string()),
+            sender_space_name: Some("HorsieDev".to_string()),
             recipient_alias: "@Infra".to_string(),
             recipient_space_id: recipient_space_id.map(str::to_string),
             recipient_space_name: Some("Infra".to_string()),
@@ -1189,17 +1189,17 @@ mod tests {
     fn sender_and_recipient_display_helpers() {
         let mut item = sample_item("m1", None, Some("a"), Some("b"), "hi");
         assert_eq!(sender_display_icon(&item), "🧭");
-        assert_eq!(sender_display_name(&item), "TiAgent Maintainer");
+        assert_eq!(sender_display_name(&item), "HorsieDev Maintainer");
         assert_eq!(recipient_pill_label(&item), "@Infra");
 
         item.sender_icon = None;
         item.sender_type = "ti".to_string();
         item.sender_name = String::new();
-        item.recipient_alias = "TiAgent".to_string();
+        item.recipient_alias = "HorsieDev".to_string();
         item.recipient_session_title = Some("Fix login".to_string());
         assert_eq!(sender_display_icon(&item), "🤖");
         assert_eq!(sender_display_name(&item), "Horsie");
-        assert_eq!(recipient_pill_label(&item), "@TiAgent · Fix login");
+        assert_eq!(recipient_pill_label(&item), "@HorsieDev · Fix login");
 
         item.sender_type = "horsie".to_string();
         assert_eq!(sender_display_icon(&item), "🤖");
@@ -1269,19 +1269,19 @@ mod tests {
         assert!(state.ambiguity.is_none());
 
         state.set_ambiguity(
-            Some("Could apply to Infra or TiAgent".to_string()),
+            Some("Could apply to Infra or HorsieDev".to_string()),
             vec![
                 "@Infra".to_string(),
                 "infra".to_string(),
-                "TiAgent".to_string(),
+                "HorsieDev".to_string(),
                 "Horsie".to_string(),
             ],
         );
         let amb = state.ambiguity.as_ref().expect("ambiguity set");
-        assert_eq!(amb.reason, "Could apply to Infra or TiAgent");
+        assert_eq!(amb.reason, "Could apply to Infra or HorsieDev");
         assert_eq!(
             amb.suggested_targets,
-            vec!["Infra", "TiAgent", "Horsie", "all"]
+            vec!["Infra", "HorsieDev", "Horsie", "all"]
         );
 
         state.clear_ambiguity();
@@ -1301,8 +1301,8 @@ mod tests {
             "@Infra check deploy status"
         );
         assert_eq!(
-            prepend_comms_target("   check deploy status", "@TiAgent"),
-            "@TiAgent check deploy status"
+            prepend_comms_target("   check deploy status", "@HorsieDev"),
+            "@HorsieDev check deploy status"
         );
         assert_eq!(prepend_comms_target("   ", "all"), "@all ");
     }

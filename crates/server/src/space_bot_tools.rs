@@ -437,7 +437,7 @@ impl Hook for SpaceBotGateHook {
             }
         }
         // Single source of truth for `space_message` visibility: only Space Maintainers and
-        // the built-in Ti bot may see or call it.
+        // the built-in Horsie root bot may see or call it.
         if crate::inter_space_tool::resolve_space_message_caller(&self.store, session_id).is_err() {
             request
                 .tools
@@ -2485,7 +2485,7 @@ mod tests {
             store: store.clone(),
         };
 
-        // The Ti bot sees the maintainer's space tools, under the maintainer's restrictions.
+        // The Horsie root bot sees the maintainer's space tools, under the maintainer's restrictions.
         let tool_def = |name: &str| ToolDefinition {
             name: name.into(),
             description: String::new(),
@@ -2759,7 +2759,7 @@ mod tests {
     async fn space_issues_resolves_numbers_space_refs_and_uuids() {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("issue-nums");
 
-        // Space A is the root space ("Ti"), maintained by the Ti bot.
+        // Space A is the root space ("Ti"), maintained by the Horsie root bot.
         let space_a = store.get_space(horsie_extensions::ROOT_SPACE_ID).unwrap().unwrap();
         let space_b = store.create_space("OtherSpace").unwrap();
         let bot_a = store

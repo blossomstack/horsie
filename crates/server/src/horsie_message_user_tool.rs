@@ -1,6 +1,6 @@
 //! `horsie_message_user` MCP tool: explicit direct messaging from Space Maintainers and the
 //! Horsie root bot to the user in Comms Group Chat (`<Space> -> @You`), with native/push
-//! notification dispatch on `warning` and `urgent` severities (#TiAgent/118).
+//! notification dispatch on `warning` and `urgent` severities (#HorsieDev/118).
 
 use crate::ti_tools::{TiAdminContext, TiStateChange};
 use async_trait::async_trait;
@@ -387,15 +387,15 @@ mod tests {
             "Build passed."
         );
         assert_eq!(
-            format_message_body("Build passed.", Some("horsie://issue/TiAgent/118")),
-            "Build passed.\n\n[horsie://issue/TiAgent/118](horsie://issue/TiAgent/118)"
+            format_message_body("Build passed.", Some("horsie://issue/HorsieDev/118")),
+            "Build passed.\n\n[horsie://issue/HorsieDev/118](horsie://issue/HorsieDev/118)"
         );
         assert_eq!(
             format_message_body(
-                "See [issue](horsie://issue/TiAgent/118)",
-                Some("horsie://issue/TiAgent/118")
+                "See [issue](horsie://issue/HorsieDev/118)",
+                Some("horsie://issue/HorsieDev/118")
             ),
-            "See [issue](horsie://issue/TiAgent/118)"
+            "See [issue](horsie://issue/HorsieDev/118)"
         );
     }
 }

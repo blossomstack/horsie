@@ -1,5 +1,5 @@
 //! Native macOS desktop notifications (`UNUserNotificationCenter`) for server notification
-//! events (#TiAgent/28), with graceful no-op fallback for unbundled runs and non-macOS targets.
+//! events (#HorsieDev/28), with graceful no-op fallback for unbundled runs and non-macOS targets.
 
 use futures::channel::mpsc as futures_mpsc;
 use horsie_core::InboxSeverity;
@@ -557,7 +557,7 @@ mod tests {
             event_type: event_type.to_string(),
             severity: "urgent".to_string(),
             space_id: Some("sp-1".to_string()),
-            space_name: Some("TiAgent".to_string()),
+            space_name: Some("HorsieDev".to_string()),
             session_id: Some("sess-42".to_string()),
             request_id: Some("req-7".to_string()),
             title: title.to_string(),
@@ -574,7 +574,7 @@ mod tests {
             "Waiting for approval: `bash` (requires confirmation)\nrm -rf build",
         );
         let formatted = format_notification(&payload);
-        assert_eq!(formatted.title, "TiAgent — Approval needed");
+        assert_eq!(formatted.title, "HorsieDev — Approval needed");
         assert!(formatted.body.contains("Deploy script"));
         assert!(formatted.body.contains("Waiting for approval"));
         assert_eq!(formatted.thread_id.as_deref(), Some("sess-42"));
@@ -596,7 +596,7 @@ mod tests {
         );
         payload.request_id = None;
         let formatted = format_notification(&payload);
-        assert_eq!(formatted.title, "TiAgent — Session finished");
+        assert_eq!(formatted.title, "HorsieDev — Session finished");
         assert_eq!(
             formatted.body,
             "Session 'Refactor router' completed its turn."

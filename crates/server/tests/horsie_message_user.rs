@@ -284,7 +284,7 @@ async fn horsie_message_user_gate_matrix_persistence_sse_feed_and_notifications(
                     "body": "PR #118 tests are green.",
                     "severity": "info",
                     "subject": "Build Green",
-                    "link": "horsie://issue/TiAgent/118"
+                    "link": "horsie://issue/HorsieDev/118"
                 }),
             ),
             &tool_ctx(&bot_alpha.session_id),
@@ -322,7 +322,7 @@ async fn horsie_message_user_gate_matrix_persistence_sse_feed_and_notifications(
             assert!(
                 ev.item
                     .body
-                    .contains("[horsie://issue/TiAgent/118](horsie://issue/TiAgent/118)"),
+                    .contains("[horsie://issue/HorsieDev/118](horsie://issue/HorsieDev/118)"),
                 "expected clickable link in body: {}",
                 ev.item.body
             );
@@ -469,7 +469,7 @@ async fn horsie_message_user_gate_matrix_persistence_sse_feed_and_notifications(
         feed_info["body"]
             .as_str()
             .unwrap_or("")
-            .contains("[horsie://issue/TiAgent/118](horsie://issue/TiAgent/118)")
+            .contains("[horsie://issue/HorsieDev/118](horsie://issue/HorsieDev/118)")
     );
 
     let feed_warn = find_item(&warn_id);

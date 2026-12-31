@@ -1,4 +1,4 @@
-//! End-to-end server tests for Ti bot cross-space oversight and delegation (#TiAgent/8).
+//! End-to-end server tests for Horsie root bot cross-space oversight and delegation (#HorsieDev/8).
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -132,11 +132,11 @@ async fn delegated_task_wakes_maintainer_and_reports_outcome_to_ti_bot() {
         reply: "On it — opened issue #1.".to_string(),
     }));
 
-    // Keep Ti bot on digest-only for info so `delegation_finished` (Info) stays unread.
+    // Keep Horsie root bot on digest-only for info so `delegation_finished` (Info) stays unread.
     let ti = state
         .store
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
-        .expect("Ti bot");
+        .expect("Horsie root bot");
     state
         .store
         .update_bot_inbox_settings(
@@ -176,7 +176,7 @@ async fn delegated_task_wakes_maintainer_and_reports_outcome_to_ti_bot() {
     .await;
     let delegation_id = delegated["delegation_id"].as_str().unwrap().to_string();
 
-    wait_for("delegation_finished in Ti bot inbox", 15, || {
+    wait_for("delegation_finished in Horsie root bot inbox", 15, || {
         state
             .store
             .list_bot_inbox_messages(&ti.id, true, 20)
@@ -213,9 +213,9 @@ async fn failed_delegation_turn_reports_delegation_failed_to_ti_bot() {
     let ti = state
         .store
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
-        .expect("Ti bot");
+        .expect("Horsie root bot");
     // Mute `delegation_failed` for automatic wake-up so it stays unread for inspection,
-    // while still being enqueued in the Ti bot's inbox.
+    // while still being enqueued in the Horsie root bot's inbox.
     state
         .store
         .update_bot_inbox_settings(
@@ -256,7 +256,7 @@ async fn failed_delegation_turn_reports_delegation_failed_to_ti_bot() {
     .await;
     let delegation_id = delegated["delegation_id"].as_str().unwrap().to_string();
 
-    wait_for("delegation_failed in Ti bot inbox", 15, || {
+    wait_for("delegation_failed in Horsie root bot inbox", 15, || {
         state
             .store
             .list_bot_inbox_messages(&ti.id, true, 20)
@@ -339,7 +339,7 @@ async fn forwarded_urgent_event_waits_for_digest_instead_of_immediate_wakeup() {
     let mut ti = state
         .store
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
-        .expect("Ti bot");
+        .expect("Horsie root bot");
     ti.target = Some(AgentTarget::native("demo", "demo-1"));
     state.store.update_bot(&ti).unwrap();
     state
@@ -369,7 +369,7 @@ async fn forwarded_urgent_event_waits_for_digest_instead_of_immediate_wakeup() {
     state.deliver_bot_inbox_event(msg);
     state.process_bot_inbox_wakeups(chrono::Utc::now());
 
-    // Forwarded urgent event is in Ti bot's inbox, still unnotified (no immediate wake).
+    // Forwarded urgent event is in Horsie root bot's inbox, still unnotified (no immediate wake).
     let unnotified = state
         .store
         .list_unnotified_bot_inbox_messages(&ti.id)
@@ -378,9 +378,9 @@ async fn forwarded_urgent_event_waits_for_digest_instead_of_immediate_wakeup() {
     assert_eq!(unnotified[0].source, horsie_server::oversight::FORWARDED_SOURCE);
     assert!(!state.is_session_running(&ti.session_id));
 
-    // Once the digest interval elapses, the Ti bot wakes and consumes it.
+    // Once the digest interval elapses, the Horsie root bot wakes and consumes it.
     state.process_bot_inbox_wakeups(chrono::Utc::now() + chrono::Duration::seconds(3601));
-    wait_for("Ti bot digest wake-up to finish", 15, || {
+    wait_for("Horsie root bot digest wake-up to finish", 15, || {
         state
             .store
             .list_unnotified_bot_inbox_messages(&ti.id)
@@ -401,7 +401,7 @@ async fn paused_maintainer_still_emits_ti_bot_inbox_updated_on_forward() {
     let ti = state
         .store
         .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
-        .expect("Ti bot");
+        .expect("Horsie root bot");
     let space = state.store.create_space("Worker").unwrap();
     let maintainer = state
         .store
@@ -443,7 +443,7 @@ async fn paused_maintainer_still_emits_ti_bot_inbox_updated_on_forward() {
             }
         }
     }
-    assert!(saw_ti_update, "expected BotInboxUpdated SSE event for Ti bot");
+    assert!(saw_ti_update, "expected BotInboxUpdated SSE event for Horsie root bot");
     assert!(
         !saw_maintainer_update,
         "paused maintainer should not receive BotInboxUpdated"

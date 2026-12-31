@@ -1,4 +1,4 @@
-//! HTTP routes for notification device registration and channel testing (#TiAgent/26).
+//! HTTP routes for notification device registration and channel testing (#HorsieDev/26).
 
 use crate::error::{ApiResult, ServerError};
 use crate::notifications::redact_device_token;

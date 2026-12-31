@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 /// Capability flags advertised by an [`AgentRuntime`].
 ///
 /// The UI and server use these flags to cleanly gate runtime-specific controls
-/// (for example, hiding Ti Agent's Auto-mode safety classifier warning when an
+/// (for example, hiding Horsie's Auto-mode safety classifier warning when an
 /// external CLI runtime manages its own tool approvals).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCapabilities {
@@ -27,7 +27,7 @@ pub struct RuntimeCapabilities {
     pub supports_tools: bool,
     pub supports_subagents: bool,
     pub supports_mcp: bool,
-    /// True when Ti Agent's Tier-2 LLM safety classifier is required in `PermissionMode::Auto`.
+    /// True when Horsie's Tier-2 LLM safety classifier is required in `PermissionMode::Auto`.
     pub requires_ti_classifier: bool,
 }
 
@@ -135,7 +135,7 @@ pub trait AgentRuntime: Send + Sync {
     }
 }
 
-/// Built-in [`AgentRuntime`] backed by Ti Agent's native [`Agent`] loop.
+/// Built-in [`AgentRuntime`] backed by Horsie's native [`Agent`] loop.
 pub struct NativeAgentRuntime {
     agent: Arc<Agent>,
 }

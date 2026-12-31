@@ -1861,7 +1861,7 @@ mod tests {
 
         let _ti_bot = store
             .ensure_builtin_ti_bot(ThinkingLevel::Medium)
-            .expect("ensure ti bot");
+            .expect("ensure Horsie root bot");
         let infra = store.create_space("Infra").expect("create infra space");
         let infra_bot = store
             .ensure_space_bot(&infra.id, ThinkingLevel::Medium)
@@ -1916,7 +1916,7 @@ mod tests {
         let synthetic_inbox_reply = Message::new(
             Role::Assistant,
             vec![ContentBlock::Text {
-                text: "All clear after Ti Agent restart.".into(),
+                text: "All clear after Horsie restart.".into(),
             }],
         );
         let synthetic_sys = Message::user_text("[System] automated ping");

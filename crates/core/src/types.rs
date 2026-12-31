@@ -464,7 +464,7 @@ impl ThinkingLevel {
     }
 }
 
-/// Controls how Ti Agent gates tool execution before running a tool call.
+/// Controls how Horsie gates tool execution before running a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -976,13 +976,13 @@ impl Message {
     }
 }
 
-/// Id of the root space: the space of the built-in Ti bot, which runs the whole server.
+/// Id of the root space: the space of the built-in Horsie root bot, which runs the whole server.
 ///
 /// The root space is a full space: it has a workspace folder, space memory, an issues board,
-/// coding sessions and a bot inbox like any other space, and the Ti bot is its maintainer.
+/// coding sessions and a bot inbox like any other space, and the Horsie root bot is its maintainer.
 /// What sets it apart:
 /// - it always exists: it is created at startup and cannot be renamed or deleted;
-/// - its maintainer (the Ti bot) also gets the server-wide `ti_*` tools, which no other bot has;
+/// - its maintainer (the Horsie root bot) also gets the server-wide `ti_*` tools, which no other bot has;
 /// - it is listed first and flagged with [`SpaceMeta::is_root`], and does not count as a
 ///   "user space" (for example, deleting the last user space is still refused).
 pub const ROOT_SPACE_ID: &str = "__horsie_root__";

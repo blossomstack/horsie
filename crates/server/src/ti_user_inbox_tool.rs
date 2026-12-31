@@ -24,7 +24,7 @@ pub(crate) struct UserInboxCaller {
 
 /// Resolves the authorized caller for a `ti_user_inbox` call from `session_id`.
 ///
-/// Space Maintainers, the built-in Ti bot (root space maintainer), and coding sessions in any
+/// Space Maintainers, the built-in Horsie root bot (root space maintainer), and coding sessions in any
 /// space are allowed. Non-maintainer bots and orphan sessions outside any space are blocked.
 pub(crate) fn resolve_ti_user_inbox_caller(
     store: &SessionStore,
@@ -32,7 +32,7 @@ pub(crate) fn resolve_ti_user_inbox_caller(
 ) -> std::result::Result<UserInboxCaller, String> {
     let Some(identity) = store.resolve_session_identity(session_id).ok().flatten() else {
         return Err(
-            "Tool `ti_user_inbox` is only available to Space Maintainers, the built-in Ti bot, and coding sessions belonging to a space."
+            "Tool `ti_user_inbox` is only available to Space Maintainers, the built-in Horsie root bot, and coding sessions belonging to a space."
                 .to_string(),
         );
     };
@@ -60,7 +60,7 @@ pub(crate) fn resolve_ti_user_inbox_caller(
             })
         }
         CallerScope::LegacyBotOnly { .. } => Err(
-            "Tool `ti_user_inbox` is only available to Space Maintainers, the built-in Ti bot, and coding sessions belonging to a space."
+            "Tool `ti_user_inbox` is only available to Space Maintainers, the built-in Horsie root bot, and coding sessions belonging to a space."
                 .to_string(),
         ),
     }
@@ -106,7 +106,7 @@ impl Tool for TiUserInboxTool {
             description: "Post, update, list, resolve, or dismiss structured action items in the user's \
                 cross-space **User Inbox (\"For Me\")** when something is waiting on the user \
                 (decisions, approvals, credentials, reviews, or manual actions). \
-                Non-Ti callers are strictly scoped to their own space; the Ti bot can list cross-space."
+                Other callers are strictly scoped to their own space; the Horsie root bot can list cross-space."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -122,7 +122,7 @@ impl Tool for TiUserInboxTool {
                     },
                     "space_id": {
                         "type": "string",
-                        "description": "Optional space_id (Ti bot only for cross-space list/upsert; non-Ti callers are strictly scoped to their own space)."
+                        "description": "Optional space_id (Horsie root bot only for cross-space list/upsert; other callers are strictly scoped to their own space)."
                     },
                     "title": {
                         "type": "string",
@@ -580,7 +580,7 @@ impl Extension for TiUserInboxExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti User Inbox Tool"
+        "Horsie User Inbox Tool"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -735,7 +735,7 @@ mod tests {
                 .contains(TI_USER_INBOX_TOOL_NAME)
         );
 
-        // 2. Gate checks: Ti bot, Space Maintainer, coding session allowed; orphan blocked
+        // 2. Gate checks: Horsie root bot, Space Maintainer, coding session allowed; orphan blocked
         assert!(
             check_call(
                 BUILTIN_TI_SESSION_ID,
@@ -870,7 +870,7 @@ mod tests {
             .unwrap();
         assert!(cross_resolve.is_error);
 
-        // Ti bot can list cross-space and sees both items (urgent first)
+        // Horsie root bot can list cross-space and sees both items (urgent first)
         let list_ti = tool
             .execute(&call(json!({ "action": "list" })), &ctx_ti)
             .await

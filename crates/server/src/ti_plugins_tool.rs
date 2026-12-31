@@ -584,7 +584,7 @@ impl Extension for TiPluginsExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Plugins Tool"
+        "Horsie Plugins Tool"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -1371,7 +1371,7 @@ mod tests {
             .is_err()
         );
 
-        // 3. Root Ti bot: sees BOTH ti_plugins and ti_* admin tools.
+        // 3. Horsie Root bot: sees BOTH ti_plugins and ti_* admin tools.
         let root_tools = bridge_tool_names(BUILTIN_TI_SESSION_ID).await;
         assert!(root_tools.contains(TI_PLUGINS_TOOL_NAME));
         assert!(root_tools.contains("horsie_spaces"));

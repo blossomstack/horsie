@@ -557,7 +557,7 @@ async fn live_turn_streams_sse_events_and_persists_messages() {
         .post(format!("{base}/api/v1/sessions/{}/messages", sess.id))
         .bearer_auth(&token)
         .json(&sessions::SendMessageRequest::new(
-            "Hello Ti Agent server!".to_string(),
+            "Hello Horsie server!".to_string(),
             None,
             None,
             Some(client_msg_id.clone()),
@@ -895,7 +895,7 @@ async fn composite_space_view_board_and_rich_sse_deltas() {
     assert_eq!(view.spaces[0].id, horsie_extensions::ROOT_SPACE_ID);
     assert_eq!(view.spaces[0].is_root, Some(true));
 
-    // 1b. The root space has its own view like any space: the Ti bot is its only bot, and
+    // 1b. The root space has its own view like any space: the Horsie root bot is its only bot, and
     // sessions and issues created in it show up there.
     let root_session = handle
         .state
@@ -1228,7 +1228,7 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
         .state
         .store
         .ensure_builtin_ti_bot(horsie_core::ThinkingLevel::Off)
-        .expect("ensure Ti bot");
+        .expect("ensure Horsie root bot");
 
     let delivered = handle.state.emit_app_started_events();
 
@@ -1269,12 +1269,12 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
         .expect("list paused inbox");
     assert!(paused_inbox.is_empty());
 
-    // The root space's maintainer, the Ti bot, receives it like any maintainer
+    // The root space's maintainer, the Horsie root bot, receives it like any maintainer
     assert!(
         delivered
             .iter()
             .any(|(sid, bid)| sid == horsie_extensions::ROOT_SPACE_ID && *bid == ti_bot.id),
-        "the Ti bot must receive app_started"
+        "the Horsie root bot must receive app_started"
     );
 
     handle.shutdown().await.expect("shutdown");

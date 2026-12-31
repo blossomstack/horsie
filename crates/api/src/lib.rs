@@ -436,7 +436,7 @@ mod tests {
         let item = user_inbox::UserInboxItem::new(
             "item-1".to_string(),
             "space-1".to_string(),
-            Some("TiAgent".to_string()),
+            Some("HorsieDev".to_string()),
             Some("🧭".to_string()),
             Some("space-bot-1".to_string()),
             Some("sess-1".to_string()),
@@ -468,7 +468,7 @@ mod tests {
         let json = serde_json::to_value(&list).expect("serialize UserInboxListResponse");
         assert_eq!(json["openCount"], 1);
         assert_eq!(json["items"][0]["spaceId"], "space-1");
-        assert_eq!(json["items"][0]["spaceName"], "TiAgent");
+        assert_eq!(json["items"][0]["spaceName"], "HorsieDev");
         assert_eq!(json["items"][0]["spaceIcon"], "🧭");
         assert_eq!(json["items"][0]["dedupKey"], "deploy-1");
         assert_eq!(json["items"][0]["pendingApproval"]["id"], "appr-1");

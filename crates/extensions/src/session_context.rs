@@ -253,7 +253,7 @@ impl Hook for SessionContextHook {
                 let sample_issue_uri = TiLink::issue_number(&space_name, 50).to_uri();
                 let scope_line = if is_root_admin {
                     format!(
-                        "- Space \"{space_name}\" is the root space, and you are the built-in Ti bot that runs this Horsie server: \
+                        "- Space \"{space_name}\" is the root space, and you are the built-in Horsie root bot that runs this Horsie server: \
                          besides this space's tools you have the server-wide `ti_*` tools (settings, spaces, providers, models, bots, sessions), \
                          which no other bot has. Other spaces belong to their own maintainer bots. Destructive server-wide actions \
                          (deleting spaces, bots, or sessions; changing provider or app settings) always ask the user for confirmation.\n"

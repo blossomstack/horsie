@@ -3,7 +3,7 @@
 //! Enforces two invariants inside Claude Code CLI sessions (including `FullAuto` /
 //! `bypassPermissions`):
 //!
-//! 1. **Space Maintainer Bot read-only boundary** (including the root Ti bot):
+//! 1. **Space Maintainer Bot read-only boundary** (including the Horsie root bot):
 //!    - Mirrors `SpaceBotGateHook`: file mutations (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`)
 //!      are only allowed inside the bot's own `bot_dir` (`memory/`, `agent.md`, and
 //!      `plugins/custom/{skills,agents}/`; `hooks/` or `hooks.json` still requires explicit user
@@ -489,7 +489,7 @@ fn read_only_cmd_has_recursive_traversal(raw_cmd: &str) -> bool {
     false
 }
 
-/// Returns the space maintainer bot behind `session_id`, if it is one (including the root Ti bot).
+/// Returns the space maintainer bot behind `session_id`, if it is one (including the Horsie root bot).
 pub fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
     let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
     let maintainer = store.get_space_bot(&bot.space_id).ok().flatten()?;
@@ -5631,7 +5631,7 @@ mod tests {
             assert!(res.is_ok(), "mcp__ti__* tools must pass through");
         }
 
-        // 12. Root Ti bot (`BUILTIN_TI_SESSION_ID`) is also enforced as a maintainer.
+        // 12. Horsie Root bot (`BUILTIN_TI_SESSION_ID`) is also enforced as a maintainer.
         let _root_bot = store
             .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Off)
             .expect("ensure root bot");
@@ -5654,7 +5654,7 @@ mod tests {
                 CancellationToken::new(),
             )
             .await;
-        assert!(root_db_res.is_err(), "root Ti bot must not mutate ti.db");
+        assert!(root_db_res.is_err(), "Horsie root bot must not mutate ti.db");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

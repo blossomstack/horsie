@@ -61,7 +61,7 @@ fn restart_ti_help_and_dry_run() {
             "--data-dir",
             isolated_dir.to_str().unwrap(),
             "--window-title",
-            "Ti Agent [DRY]",
+            "Horsie [DRY]",
             "--skip-tests",
             "--skip-build",
             "--dry-run",
@@ -79,7 +79,7 @@ fn restart_ti_help_and_dry_run() {
     assert!(out.contains("Pre-flight test: SKIPPED (--skip-tests)"));
     assert!(out.contains("Build step:     SKIPPED (--skip-build or --binary)"));
     assert!(out.contains("target/debug/horsie"));
-    assert!(out.contains("Window title:   Ti Agent [DRY]"));
+    assert!(out.contains("Window title:   Horsie [DRY]"));
     assert!(out.contains("Launch command:"));
     assert!(
         !isolated_dir.exists(),
@@ -125,7 +125,7 @@ fn test_instance_help_dry_run_and_status() {
             "--data-dir",
             isolated_dir.to_str().unwrap(),
             "--title",
-            "Ti Agent [SMOKE]",
+            "Horsie [SMOKE]",
             "--dry-run",
         ])
         .output()
@@ -138,7 +138,7 @@ fn test_instance_help_dry_run_and_status() {
     let start_out = String::from_utf8_lossy(&start_dry.stdout);
     assert!(start_out.contains("Horsie Test Instance: start (dry-run)"));
     assert!(start_out.contains("cargo build --release -p horsie-app"));
-    assert!(start_out.contains("Window title:   Ti Agent [SMOKE]"));
+    assert!(start_out.contains("Window title:   Horsie [SMOKE]"));
     assert!(!isolated_dir.exists());
 
     let stop_dry = Command::new(&script)

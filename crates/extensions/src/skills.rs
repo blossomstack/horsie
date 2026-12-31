@@ -825,7 +825,7 @@ pub fn discover_coding_session_skills(
     skills
 }
 
-/// Discovers skills for a bot session (Space Maintainer Bot or root Ti Agent Bot).
+/// Discovers skills for a bot session (Space Maintainer Bot or Horsie root Bot).
 ///
 /// Strictly isolated to `<data_dir>/bots/<bot_id>/plugins/` — never loads space plugins
 /// or workspace `.agents/skills/`.

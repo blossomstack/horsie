@@ -1,13 +1,13 @@
-//! The Ti bot's oversight of every space (#TiAgent/8).
+//! The Horsie root bot's oversight of every space (#HorsieDev/8).
 //!
-//! - `ti_spaces_overview` (Ti bot only): every space's issues, running sessions, and maintainer.
-//! - `ti_delegate` (Ti bot only): queues a task in a space maintainer's inbox. The maintainer
+//! - `ti_spaces_overview` (Horsie root bot only): every space's issues, running sessions, and maintainer.
+//! - `ti_delegate` (Horsie root bot only): queues a task in a space maintainer's inbox. The maintainer
 //!   still owns its space; when its turn on the task ends, the outcome comes back to the Ti
 //!   bot's inbox ([`report_delegations`]).
-//! - Forwarding: space events at or above the Ti bot's `forward_min_severity` (default urgent)
-//!   are copied into the Ti bot's inbox ([`forward_space_event`]). They never wake it on their
+//! - Forwarding: space events at or above the Horsie root bot's `forward_min_severity` (default urgent)
+//!   are copied into the Horsie root bot's inbox ([`forward_space_event`]). They never wake it on their
 //!   own: they go out with its next digest ([`wakes_immediately`]).
-//! - `escalate_to_ti` (other spaces' maintainers): a message into the Ti bot's inbox.
+//! - `escalate_to_horsie` (other spaces' maintainers): a message into the Horsie root bot's inbox.
 
 use crate::bot_inbox_tool::extract_session_finish_snippet;
 use crate::ti_tools::{TiAdminContext, TiStateChange};
@@ -29,11 +29,11 @@ pub const TI_SPACES_OVERVIEW_TOOL_NAME: &str = "horsie_spaces_overview";
 pub const TI_DELEGATE_TOOL_NAME: &str = "horsie_delegate";
 pub const ESCALATE_TOOL_NAME: &str = "escalate_to_horsie";
 
-/// Source of space events copied into the Ti bot's inbox.
+/// Source of space events copied into the Horsie root bot's inbox.
 pub const FORWARDED_SOURCE: &str = "space_event";
-/// Source of a task the Ti bot queued in a maintainer's inbox.
+/// Source of a task the Horsie root bot queued in a maintainer's inbox.
 pub const DELEGATION_SOURCE: &str = "ti_bot";
-/// Source of what a maintainer sends the Ti bot (escalations, reports, delegation outcomes).
+/// Source of what a maintainer sends the Horsie root bot (escalations, reports, delegation outcomes).
 pub const MAINTAINER_SOURCE: &str = "maintainer";
 
 pub const DELEGATED_TASK_EVENT_TYPE: &str = "delegated_task";
@@ -94,19 +94,19 @@ pub fn resolve_space(store: &SessionStore, reference: &str) -> Option<SpaceMeta>
 }
 
 /// Whether `msg` wakes its bot right away. Events forwarded from other spaces never do: they
-/// ride with the Ti bot's next digest, so one urgent burst somewhere doesn't keep waking it.
+/// ride with the Horsie root bot's next digest, so one urgent burst somewhere doesn't keep waking it.
 pub fn wakes_immediately(settings: &BotInboxSettings, msg: &InboxMessage) -> bool {
     msg.source != FORWARDED_SOURCE && settings.should_wake_immediately(&msg.event_type, msg.severity)
 }
 
 // ============================================================================
-// Forwarding space events to the Ti bot
+// Forwarding space events to the Horsie root bot
 // ============================================================================
 
-/// Copies a space event into the Ti bot's inbox when its severity reaches the Ti bot's
+/// Copies a space event into the Horsie root bot's inbox when its severity reaches the Horsie root bot's
 /// `forward_min_severity` (default `urgent`; configurable with `bot_inbox` `update_settings`).
-/// Root-space events are already the Ti bot's own and are not copied. The copy keeps the
-/// event type (so the Ti bot's mutes apply) and names the space.
+/// Root-space events are already the Horsie root bot's own and are not copied. The copy keeps the
+/// event type (so the Horsie root bot's mutes apply) and names the space.
 pub fn forward_space_event(
     store: &SessionStore,
     space_id: &str,
@@ -157,7 +157,7 @@ pub struct Delegation {
 }
 
 /// Queues `task` in the inbox of `space_ref`'s maintainer (any space but the root, which is the
-/// Ti bot's own). `severity` decides how soon it wakes the maintainer (by its own settings).
+/// Horsie root bot's own). `severity` decides how soon it wakes the maintainer (by its own settings).
 pub fn delegate_task(
     store: &SessionStore,
     space_ref: &str,
@@ -193,10 +193,10 @@ pub fn delegate_task(
         .unwrap_or_else(|| truncate_chars(task.lines().next().unwrap_or(task), 80));
     let delegation_id = uuid::Uuid::new_v4().to_string();
     let body = format!(
-        "The Ti bot delegated this task to you (delegation id: {delegation_id}):\n\n{task}\n\n\
+        "Horsie (the root bot) delegated this task to you (delegation id: {delegation_id}):\n\n{task}\n\n\
          You own this space: plan and carry it out as you see fit (issues, coding sessions). \
-         Your reply at the end of this turn goes back to the Ti bot. When the task is done later, \
-         or you are blocked or need a user decision, tell the Ti bot with `{ESCALATE_TOOL_NAME}` \
+         Your reply at the end of this turn goes back to Horsie. When the task is done later, \
+         or you are blocked or need a user decision, tell Horsie with `{ESCALATE_TOOL_NAME}` \
          (`delegation_id`: \"{delegation_id}\")."
     );
     let metadata = json!({
@@ -210,7 +210,7 @@ pub fn delegate_task(
             DELEGATION_SOURCE,
             DELEGATED_TASK_EVENT_TYPE,
             severity,
-            &format!("Task from the Ti bot: {title}"),
+            &format!("Task from Horsie: {title}"),
             &body,
             &metadata.to_string(),
         )
@@ -236,7 +236,7 @@ pub enum DelegationTurnOutcome {
     },
 }
 
-/// Reports the outcome of a maintainer's turn to the Ti bot, once per delegated task among
+/// Reports the outcome of a maintainer's turn to the Horsie root bot, once per delegated task among
 /// `consumed` (the inbox events that turn saw): `delegation_finished` (info) with the
 /// maintainer's reply, or `delegation_failed` (urgent).
 pub fn report_delegations(
@@ -343,7 +343,7 @@ pub fn report_delegations(
 // Escalation
 // ============================================================================
 
-/// What a maintainer tells the Ti bot with [`escalate`].
+/// What a maintainer tells the Horsie root bot with [`escalate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalationKind {
     NeedsUserDecision,
@@ -385,7 +385,7 @@ impl EscalationKind {
     }
 }
 
-/// Sends `summary` from `maintainer` (another space's maintainer) to the Ti bot's inbox.
+/// Sends `summary` from `maintainer` (another space's maintainer) to the Horsie root bot's inbox.
 pub fn escalate(
     store: &SessionStore,
     maintainer: &BotMeta,
@@ -396,13 +396,13 @@ pub fn escalate(
     severity: Option<InboxSeverity>,
 ) -> std::result::Result<InboxMessage, String> {
     if maintainer.space_id == ROOT_SPACE_ID {
-        return Err("The Ti bot can't escalate to itself.".to_string());
+        return Err("The Horsie root bot can't escalate to itself.".to_string());
     }
     let summary = summary.trim();
     if summary.is_empty() {
         return Err("`summary` must not be empty.".to_string());
     }
-    let ti = ti_bot(store).ok_or_else(|| "The Ti bot was not found.".to_string())?;
+    let ti = ti_bot(store).ok_or_else(|| "The Horsie root bot was not found.".to_string())?;
     let name = space_name(store, &maintainer.space_id);
     let delegation_id = delegation_id.map(str::trim).filter(|s| !s.is_empty());
     let event_type = match kind {
@@ -435,7 +435,7 @@ pub fn escalate(
             &metadata.to_string(),
         )
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "The Ti bot is paused; the escalation was dropped.".to_string())
+        .ok_or_else(|| "The Horsie root bot is paused; the escalation was dropped.".to_string())
 }
 
 // ============================================================================
@@ -740,9 +740,9 @@ impl Tool for EscalateToTiTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ESCALATE_TOOL_NAME.to_string(),
-            description: "Tell the Ti bot (which oversees every space) something that needs it: \
+            description: "Tell the Horsie root bot (which oversees every space) something that needs it: \
                 a decision only the user can make, a blocker (e.g. on another space), or a report \
-                on a task it delegated to you (pass its `delegation_id`). It lands in the Ti bot's \
+                on a task it delegated to you (pass its `delegation_id`). It lands in the Horsie root bot's \
                 inbox; urgent ones wake it. You still own your space."
                 .to_string(),
             input_schema: json!({
@@ -763,7 +763,7 @@ impl Tool for EscalateToTiTool {
                     },
                     "delegation_id": {
                         "type": "string",
-                        "description": "The delegation id, when this is about a task the Ti bot delegated."
+                        "description": "The delegation id, when this is about a task the Horsie root bot delegated."
                     },
                     "severity": {
                         "type": "string",
@@ -804,7 +804,7 @@ impl Tool for EscalateToTiTool {
             None => summary_str.to_string(),
         };
         // Validate ownership of any supplied `delegation_id` atomically BEFORE sending the
-        // inbox message to the Ti bot, so a forged delegation_id from another space cannot
+        // inbox message to the Horsie root bot, so a forged delegation_id from another space cannot
         // inject into or spoof another space's delegation thread.
         let logged_record = if !summary_str.trim().is_empty() {
             match self.admin.store.insert_inter_space_message_checked(
@@ -874,7 +874,7 @@ impl Tool for EscalateToTiTool {
 }
 
 const ESCALATE_ONLY_MAINTAINERS: &str =
-    "`escalate_to_ti` is only available to space maintainer bots (other than the Ti bot).";
+    "`escalate_to_horsie` is only available to space maintainer bots (other than the Horsie root bot).";
 
 /// The maintainer bot behind `session_id`, when it maintains a space other than the root.
 fn other_space_maintainer(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
@@ -889,8 +889,8 @@ fn other_space_maintainer(store: &SessionStore, session_id: &str) -> Option<BotM
     }
 }
 
-/// Shows `escalate_to_ti` only to other spaces' maintainers. (`ti_*` tools are gated to the
-/// Ti bot by `ti_tools`' gate.)
+/// Shows `escalate_to_horsie` only to other spaces' maintainers. (`ti_*` tools are gated to the
+/// Horsie root bot by `ti_tools`' gate.)
 struct EscalateGateHook {
     store: Arc<SessionStore>,
 }
@@ -926,7 +926,7 @@ impl Hook for EscalateGateHook {
     }
 }
 
-/// Registers the oversight tools: `ti_spaces_overview`, `ti_delegate`, `escalate_to_ti`.
+/// Registers the oversight tools: `ti_spaces_overview`, `ti_delegate`, `escalate_to_horsie`.
 pub struct OversightExtension {
     admin: Arc<TiAdminContext>,
 }
@@ -943,7 +943,7 @@ impl Extension for OversightExtension {
     }
 
     fn name(&self) -> &str {
-        "Ti Bot Oversight of Spaces"
+        "Horsie Root Bot Oversight of Spaces"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
@@ -963,8 +963,8 @@ impl Extension for OversightExtension {
     }
 }
 
-/// Mentioned in `bot_inbox`'s description for the Ti bot's forwarding setting.
-pub const FORWARD_SETTING_HELP: &str = "For `update_settings` (Ti bot only): lowest severity of \
+/// Mentioned in `bot_inbox`'s description for the Horsie root bot's forwarding setting.
+pub const FORWARD_SETTING_HELP: &str = "For `update_settings` (Horsie root bot only): lowest severity of \
     other spaces' events copied into your inbox (default urgent; `off` stops forwarding). They \
     go out with your digests.";
 
@@ -1018,7 +1018,7 @@ mod tests {
             let store = SessionStore::open(&dir.0).expect("open store");
             store
                 .ensure_space_bot(ROOT_SPACE_ID, ThinkingLevel::Medium)
-                .expect("ensure root Ti bot");
+                .expect("ensure Horsie root bot");
             let (changes_tx, changes_rx) = broadcast::channel(64);
             let providers = ProviderRegistry::new();
             let settings = SettingsService::load(store.clone(), providers.clone(), changes_tx.clone());
@@ -1044,7 +1044,7 @@ mod tests {
             self.store
                 .get_space_bot(ROOT_SPACE_ID)
                 .unwrap()
-                .expect("root Ti bot")
+                .expect("Horsie root bot")
         }
 
         fn create_space_with_maintainer(&self, name: &str) -> (SpaceMeta, BotMeta) {
@@ -1493,7 +1493,7 @@ mod tests {
                 && m.body.contains("del-123")
         }));
 
-        // Ti bot itself and regular sessions are rejected.
+        // Horsie root bot itself and regular sessions are rejected.
         let ti_err = h
             .call_tool(
                 BUILTIN_TI_SESSION_ID,
@@ -1512,7 +1512,7 @@ mod tests {
             .await;
         assert!(reg_err.is_error);
 
-        // Paused Ti bot drops escalation with an error.
+        // Paused Horsie root bot drops escalation with an error.
         h.store.set_bot_paused(&ti.id, true, Utc::now()).unwrap();
         let paused_err = h
             .call_tool(
@@ -1545,7 +1545,7 @@ mod tests {
             provider_options: Default::default(),
         };
 
-        // 1. Ti bot sees ti_spaces_overview & ti_delegate, NOT escalate_to_ti.
+        // 1. Horsie root bot sees ti_spaces_overview & ti_delegate, NOT escalate_to_horsie.
         let mut ti_req = make_req();
         h.run_before_model_request(BUILTIN_TI_SESSION_ID, &mut ti_req)
             .await;
@@ -1566,7 +1566,7 @@ mod tests {
             HookAction::Block(_)
         ));
 
-        // 2. Space maintainer sees escalate_to_ti, NOT ti_spaces_overview / ti_delegate.
+        // 2. Space maintainer sees escalate_to_horsie, NOT ti_spaces_overview / ti_delegate.
         let mut maint_req = make_req();
         h.run_before_model_request(&alpha_bot.session_id, &mut maint_req)
             .await;
@@ -1660,7 +1660,7 @@ mod tests {
         assert_eq!(meta["forwarded"], true);
         assert_eq!(meta["space_id"], alpha.id);
 
-        // Forwarded urgent events never wake Ti bot immediately, only on digest.
+        // Forwarded urgent events never wake Horsie root bot immediately, only on digest.
         let ti_settings = h.store.get_bot_inbox_settings(&ti.id).unwrap();
         assert!(!wakes_immediately(&ti_settings, &forwarded[0]));
         assert!(
@@ -1680,7 +1680,7 @@ mod tests {
         );
         assert!(due.iter().any(|w| w.bot.id == ti.id && w.is_digest));
 
-        // Root-space session failure lands once in Ti bot's inbox (not forwarded/duplicated).
+        // Root-space session failure lands once in Horsie root bot's inbox (not forwarded/duplicated).
         enqueue_space_session_event(
             &h.store,
             &root_sess,
@@ -1700,7 +1700,7 @@ mod tests {
         assert_eq!(root_unread.len(), 1);
         assert_ne!(root_unread[0].source, FORWARDED_SOURCE);
 
-        // `bot_inbox` get_settings / update_settings exposes `forward_min_severity` only on Ti bot.
+        // `bot_inbox` get_settings / update_settings exposes `forward_min_severity` only on Horsie root bot.
         let ti_get = parse_json(
             &h.call_tool(
                 BUILTIN_TI_SESSION_ID,
@@ -1786,7 +1786,7 @@ mod tests {
                 .any(|m| m.title.contains("Build 3"))
         );
 
-        // Re-enable `urgent` and pause Alpha's maintainer: urgent failure is STILL forwarded to Ti bot.
+        // Re-enable `urgent` and pause Alpha's maintainer: urgent failure is STILL forwarded to Horsie root bot.
         parse_json(
             &h.call_tool(
                 BUILTIN_TI_SESSION_ID,

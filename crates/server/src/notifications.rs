@@ -1,5 +1,5 @@
 //! Server-side notification rules, payload formatting, and pluggable delivery channels
-//! (Webhook, ntfy, APNs direct) (#TiAgent/26).
+//! (Webhook, ntfy, APNs direct) (#HorsieDev/26).
 
 use crate::bot_inbox_tool::{SessionTurnOutcome, WaitingForInputKind};
 use crate::settings::SettingsService;

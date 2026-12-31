@@ -1,5 +1,5 @@
 //! End-to-end integration tests for server-side notifications:
-//! device registration API, webhook + ntfy delivery, rules/muting, and non-blocking failures (#TiAgent/26).
+//! device registration API, webhook + ntfy delivery, rules/muting, and non-blocking failures (#HorsieDev/26).
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
