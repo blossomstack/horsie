@@ -5248,7 +5248,7 @@ fn collect_stage_mutation_path_candidates(
     let mut cmd_idx = 0;
     while cmd_idx < slice.len() {
         if let Some((_, rhs)) = parse_var_assignment(&slice[cmd_idx]) {
-            out.extend(extract_path_candidates_with_vars(rhs, data_dir, vars));
+            out.extend(extract_word_path_candidates(rhs, data_dir, vars));
             cmd_idx += 1;
         } else {
             break;
@@ -5273,14 +5273,14 @@ fn collect_stage_mutation_path_candidates(
                     })
                 });
             if !invokes_bot_bin {
-                out.extend(extract_path_candidates_with_vars(
+                out.extend(extract_word_path_candidates(
                     &prog_word.text,
                     data_dir,
                     vars,
                 ));
             }
             for arg in arg_words {
-                out.extend(extract_path_candidates_with_vars(&arg.text, data_dir, vars));
+                out.extend(extract_word_path_candidates(&arg.text, data_dir, vars));
                 push_windows_word_candidates(&arg.text, vars, home, data_dir_str, out);
                 if let Some(alt) = &arg.win_alt {
                     push_windows_word_candidates(alt, vars, home, data_dir_str, out);
@@ -5307,7 +5307,7 @@ fn collect_stage_mutation_path_candidates(
     // so patterns like `read X <<< "$BIN"; touch "$X/evil.sh"` cannot smuggle protected paths.
     for redir in &stage.redirs {
         if !redir.is_fd_dup && !redir.target.is_empty() && redir.target != "/dev/null" {
-            out.extend(extract_path_candidates_with_vars(
+            out.extend(extract_word_path_candidates(
                 &redir.target,
                 data_dir,
                 vars,
@@ -5373,6 +5373,27 @@ fn extract_path_candidates_with_vars(
     raw_cmd: &str,
     data_dir: &Path,
     vars: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    extract_path_candidates_inner(raw_cmd, data_dir, vars, true)
+}
+
+/// [`extract_path_candidates_with_vars`] for one already-unquoted word (a parsed argument or
+/// redirection target). Skips the Windows pass, which parses shell SOURCE: re-parsing
+/// unquoted text would turn `\\?\C:\x` into `\?C:x`. Windows readings of words come from
+/// `push_windows_word_candidates` instead.
+fn extract_word_path_candidates(
+    word: &str,
+    data_dir: &Path,
+    vars: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    extract_path_candidates_inner(word, data_dir, vars, false)
+}
+
+fn extract_path_candidates_inner(
+    raw_cmd: &str,
+    data_dir: &Path,
+    vars: &HashMap<String, Vec<String>>,
+    windows_pass: bool,
 ) -> Vec<String> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -5531,7 +5552,7 @@ fn extract_path_candidates_with_vars(
 
     // Windows: the same words with backslashes kept where bash keeps them, plus paths attached
     // to short flags (`-oC:\x`) and `\`-separated relative paths.
-    if cfg!(windows) {
+    if cfg!(windows) && windows_pass {
         // A quoted string with spaces is data, not one path (the split above covers its parts),
         // unless it is an absolute path (`'C:\Users\John Smith\...'`).
         for word in shell_words(raw_cmd, false)
