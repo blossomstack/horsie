@@ -26,6 +26,18 @@ import {
 } from "./shared";
 import { useComputerControlSupported } from "./computerControlSupport";
 
+/** The space fields the form edits, as a comparable string. */
+function formFieldsKey(s: Space): string {
+  return JSON.stringify([
+    s.name,
+    s.tags ?? [],
+    s.defaultTarget ?? null,
+    s.defaultThinkingLevel ?? "",
+    s.computerControlEnabled,
+    s.computerControlAllowedApps ?? [],
+  ]);
+}
+
 interface SpacesTabProps {
   settings: FullSettings;
   providers: ProviderInfo[];
@@ -97,6 +109,9 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
       JSON.stringify(ccAllowedApps) === JSON.stringify(prev.computerControlAllowedApps ?? []);
     syncedSpaceRef.current = selectedSpace;
     if (sameSpace && !formMatchesPrev) return; // keep unsaved edits
+    // A refresh that didn't touch the form's fields: skip the setters (new array/object refs
+    // would force a synchronous re-render before paint on every store event).
+    if (sameSpace && prev && formFieldsKey(prev) ===formFieldsKey(selectedSpace)) return;
     setFormSpaceId(selectedSpace.id);
     setName(selectedSpace.name);
     setTags(selectedSpace.tags ?? []);

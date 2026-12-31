@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HorsieApiClient, HorsieEventStream } from "../api";
 import type { FullSettings } from "../api/settings";
 import { SpacesTab } from "../features/settings/SpacesTab";
-import { loadComputerControlSupport } from "../features/settings/computerControlSupport";
+import { peekComputerControlSupport } from "../features/settings/computerControlSupport";
 import { AppStoreProvider, RouterProvider, ThemeProvider } from "../state";
 
 const SETTINGS: FullSettings = {
@@ -80,13 +80,14 @@ function renderTab(client: HorsieApiClient) {
 
 /**
  * Wait until the health probe the mounted tab started has settled and its state update has
- * rendered. Call right after a mount: the probe is still in flight then, so this returns the
- * same cached promise the hook subscribed to (and the hook's handler runs before ours).
+ * rendered. Call right after a mount, while the probe is still in flight: this awaits the same
+ * promise the hook subscribed to (so the hook's handler runs first) and never starts a fetch.
  */
 async function healthSettled(client: HorsieApiClient) {
-  const probe = loadComputerControlSupport(client).promise;
+  const probe = peekComputerControlSupport(client);
+  if (!probe) throw new Error("no health probe in flight");
   await act(async () => {
-    await probe.catch(() => {});
+    await probe.promise.catch(() => {});
   });
 }
 
@@ -141,6 +142,22 @@ describe("SpacesTab Computer Control visibility", () => {
     await formLoaded();
     expect(screen.getByRole("switch", SWITCH)).toBeInTheDocument();
     expect(healthCalls()).toBe(1);
+  });
+
+  it("re-probes on a mount after the cached result goes stale", async () => {
+    const { client, healthCalls } = makeClient([UNSUPPORTED, SUPPORTED], false);
+    renderTab(client);
+    await healthSettled(client);
+    await formLoaded();
+    expect(screen.queryByRole("switch", SWITCH)).not.toBeInTheDocument();
+
+    cleanup();
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
+    renderTab(client);
+    await healthSettled(client);
+    expect(await screen.findByRole("switch", SWITCH)).toBeInTheDocument();
+    expect(healthCalls()).toBe(2);
   });
 
   it("retries a failed health fetch on window focus", async () => {

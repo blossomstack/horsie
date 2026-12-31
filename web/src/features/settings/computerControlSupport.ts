@@ -5,17 +5,29 @@ import { useAppStore } from "../../state";
 interface CcSupportEntry {
   promise: Promise<boolean>;
   value?: boolean;
+  startedAt: number;
 }
 
-// One health probe per API client, shared by every mount (and StrictMode's second effect run).
-// A failed probe is evicted so the next mount or window focus retries it.
+/** A settled probe is reused by mounts within this window; later mounts re-probe. */
+const FRESH_MS = 60_000;
+
+// One health probe per API client, shared by concurrent mounts (and StrictMode's second effect
+// run). A failed probe is evicted so the next mount or window focus retries it.
 const ccSupportCache = new WeakMap<HorsieApiClient, CcSupportEntry>();
 
+/** The probe currently cached for `api`, without starting one. */
+export function peekComputerControlSupport(api: HorsieApiClient): CcSupportEntry | undefined {
+  return ccSupportCache.get(api);
+}
+
 /** The cached (or newly started) Computer Control capability probe for `api`. */
-export function loadComputerControlSupport(api: HorsieApiClient): CcSupportEntry {
+function loadComputerControlSupport(api: HorsieApiClient): CcSupportEntry {
   const cached = ccSupportCache.get(api);
-  if (cached) return cached;
+  if (cached && (cached.value === undefined || Date.now() - cached.startedAt < FRESH_MS)) {
+    return cached;
+  }
   const entry: CcSupportEntry = {
+    startedAt: Date.now(),
     promise: api.getHealth().then(
       (h) => (entry.value = h.capabilities?.computerControl === true),
       (err: unknown) => {
