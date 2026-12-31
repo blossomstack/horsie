@@ -8590,7 +8590,7 @@ mod tests {
         assert!(!has_param_assignment("${T:-x} $T '${T:=x}'"));
     }
 
-    #[cfg(unix)] // Unix-only: resolves `/`-rooted paths through the filesystem (`resolve_path`); on Windows they become drive-relative. Windows path policy is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: expects `/`-rooted results (`/t`); on Windows `resolve_path` maps them into Git Bash mounts (Git root, drives). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[test]
     fn symlink_target_resolution() {
         let mut out = Vec::new();
