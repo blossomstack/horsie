@@ -4714,8 +4714,15 @@ fn collect_symlink_target_candidates(
             for link_dir in &link_dirs {
                 for ld in expand_shell_vars(link_dir, vars, home, data_dir_str) {
                     for cwd in stmt_cwds {
+                        // Join with `/` (shell syntax), not `Path::join`, which uses `\` on
+                        // Windows. Same result as `Path::join` on Unix for a relative `t`.
                         let dir = resolve_path(cwd, &ld);
-                        resolved_targets.push(dir.join(&t).to_string_lossy().into_owned());
+                        let dir = dir.to_string_lossy();
+                        resolved_targets.push(if dir.ends_with('/') {
+                            format!("{dir}{t}")
+                        } else {
+                            format!("{dir}/{t}")
+                        });
                     }
                 }
             }
@@ -8237,9 +8244,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    /// Pure string parsing: runs on every OS.
     #[test]
-    fn param_assignment_extraction_and_symlink_target_resolution() {
+    fn param_assignment_extraction() {
         let (a, unparsed) = extract_param_assignments(": ${T:=/x/y} ${U=$HOME/z} ${V:-n} '${W:=q}'");
         assert_eq!(
             a,
@@ -8251,7 +8258,11 @@ mod tests {
         assert!(extract_param_assignments("echo ${!r:=x}").1);
         assert!(has_param_assignment("${T:=x}"));
         assert!(!has_param_assignment("${T:-x} $T '${T:=x}'"));
+    }
 
+    #[cfg(unix)] // Unix-only: resolves `/`-rooted paths through the filesystem (`resolve_path`); on Windows they become drive-relative. Windows path policy is #HorsieDev/211 phase 2
+    #[test]
+    fn symlink_target_resolution() {
         let mut out = Vec::new();
         let parsed = parse_shell_stage("ln -s ../../t /w/a/l");
         collect_symlink_target_candidates(
