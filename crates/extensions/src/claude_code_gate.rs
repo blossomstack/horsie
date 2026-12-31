@@ -37,10 +37,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use horsie_core::policy::{
-    extract_read_only_bash_path_args, is_bot_readonly_bin_protected_path, is_plugin_hooks_target,
-    is_read_only_bash_command, is_read_only_bash_command_for_bot, is_read_only_curl_command,
-    is_read_only_git_command, is_read_only_sort_command, is_read_only_uniq_command,
-    is_within_own_custom_plugins_safe_subdir, resolve_path,
+    AccessMode, PathRef, PathScope, extract_read_only_bash_path_args, has_glob_or_brace_metachar,
+    is_bot_readonly_bin_protected_path, is_plugin_hooks_target, is_read_only_bash_command,
+    is_read_only_bash_command_for_bot, is_read_only_curl_command, is_read_only_git_command,
+    is_read_only_sort_command, is_read_only_uniq_command,
+    is_within_own_custom_plugins_safe_subdir, resolve_literal_path, resolve_path,
+    split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
 };
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
@@ -391,6 +393,75 @@ fn is_within_dir(resolved_target: &Path, allowed_dir: &Path) -> bool {
     resolved_target.starts_with(&base)
 }
 
+/// Wraps a path resolved from an (unquoted) shell word: components that look like glob/brace
+/// patterns and do not exist literally are expanded against the real filesystem.
+fn path_ref_from_resolved(resolved: &Path) -> PathRef {
+    PathRef::from_canonical(resolved.to_path_buf(), true)
+}
+
+fn could_reach_dir(resolved_target: &Path, protected_dir: &Path) -> bool {
+    path_ref_from_resolved(resolved_target).could_reach(protected_dir)
+}
+
+/// Returns `true` if `prog` with `args` performs recursive directory traversal (`rg`, `find`,
+/// `tree`, `du`, `grep -r`/`-R`, `ls -R`, `cp -r`/`-R`, `tar`, `rsync`, `fd`, `ag`, `ack`).
+fn is_recursive_traversal_command(prog: &str, args: &[&str]) -> bool {
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    match base {
+        "rg" | "find" | "tree" | "du" | "fd" | "ag" | "ack" | "tar" | "rsync" => true,
+        "grep" | "egrep" | "fgrep" => args.iter().any(|a| {
+            *a == "--recursive"
+                || *a == "--dereference-recursive"
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a[1..].contains('r') || a[1..].contains('R')))
+        }),
+        "ls" => args.iter().any(|a| {
+            *a == "--recursive"
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('R'))
+        }),
+        "cp" => args.iter().any(|a| {
+            *a == "--recursive"
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a[1..].contains('r') || a[1..].contains('R')))
+        }),
+        _ => false,
+    }
+}
+
+/// Returns `true` if a read-only bash command contains any recursive directory traversal stage.
+fn read_only_cmd_has_recursive_traversal(raw_cmd: &str) -> bool {
+    for stmt in split_shell_statements(raw_cmd) {
+        let Some(stages) = stmt.pipe_stages else {
+            return true;
+        };
+        for stage in stages {
+            if let Some(sub_stages) = split_read_only_pipeline(&stage) {
+                for s in sub_stages {
+                    if let Some(tokens) = split_shell_tokens(&s) {
+                        if let Some(prog) = tokens.first() {
+                            let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+                            if is_recursive_traversal_command(prog, &args) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let parsed = parse_shell_stage(&stage);
+                if let Some(prog) = parsed.words.first() {
+                    let args: Vec<&str> = parsed.words[1..].iter().map(|w| w.text.as_str()).collect();
+                    if is_recursive_traversal_command(&prog.text, &args) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns the space maintainer bot behind `session_id`, if it is one (including the root Ti bot).
 pub fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMeta> {
     let bot = store.get_bot_by_session_id(session_id).ok().flatten()?;
@@ -399,19 +470,35 @@ pub fn resolve_space_bot(store: &SessionStore, session_id: &str) -> Option<BotMe
 }
 
 fn is_other_space_or_bot_path(store: &SessionStore, bot: &BotMeta, resolved: &Path) -> bool {
+    is_other_space_or_bot_path_with_mode(store, bot, resolved, AccessMode::ReadFile)
+}
+
+fn is_other_space_or_bot_path_with_mode(
+    store: &SessionStore,
+    bot: &BotMeta,
+    resolved: &Path,
+    mode: AccessMode,
+) -> bool {
+    let path_ref = path_ref_from_resolved(resolved);
     let spaces_root = canonical_dir(store.spaces_dir());
     let own_space_dir = canonical_dir(&store.space_dir(&bot.space_id));
-    if resolved.starts_with(&spaces_root) && !resolved.starts_with(&own_space_dir) {
+    if PathScope::could_access_root(&path_ref, &spaces_root, mode)
+        && !PathScope::is_strictly_within(&path_ref, &own_space_dir)
+    {
         return true;
     }
     let workspaces_root = canonical_dir(store.workspaces_dir());
     let own_workspace = canonical_dir(&store.workspace_dir(&bot.space_id));
-    if resolved.starts_with(&workspaces_root) && !resolved.starts_with(&own_workspace) {
+    if PathScope::could_access_root(&path_ref, &workspaces_root, mode)
+        && !PathScope::is_strictly_within(&path_ref, &own_workspace)
+    {
         return true;
     }
     let bots_root = canonical_dir(store.bots_dir());
     let own_bot_dir = canonical_dir(&bot.bot_dir);
-    if resolved.starts_with(&bots_root) && !resolved.starts_with(&own_bot_dir) {
+    if PathScope::could_access_root(&path_ref, &bots_root, mode)
+        && !PathScope::is_strictly_within(&path_ref, &own_bot_dir)
+    {
         return true;
     }
     false
@@ -456,7 +543,7 @@ fn evaluate_maintainer_tool_call(
                     "Missing target path for '{tool_name}'; blocking tool call."
                 ));
             };
-            let resolved = resolve_path(effective_cwd, path_str);
+            let resolved = resolve_literal_path(effective_cwd, path_str);
             if is_within_dir(&resolved, gate_dir) {
                 return GateDecision::Block(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
@@ -496,15 +583,32 @@ fn evaluate_maintainer_tool_call(
             }
             GateDecision::Allow
         }
-        "read" | "glob" | "grep" => {
+        "read" => {
             if let Some(path_str) = extract_read_path(tool_input) {
-                let resolved = resolve_path(effective_cwd, path_str);
+                let resolved = resolve_literal_path(effective_cwd, path_str);
                 if is_other_space_or_bot_path(store, bot, &resolved) {
                     return GateDecision::Block(
                         "Access denied: Space Maintainer Bot cannot read files belonging to other spaces or bots."
                             .to_string(),
                     );
                 }
+            }
+            GateDecision::Allow
+        }
+        "glob" | "grep" => {
+            let resolved = extract_read_path(tool_input)
+                .map(|p| resolve_literal_path(effective_cwd, p))
+                .unwrap_or_else(|| canonical_dir(effective_cwd));
+            if is_other_space_or_bot_path_with_mode(
+                store,
+                bot,
+                &resolved,
+                AccessMode::TraverseDir,
+            ) {
+                return GateDecision::Block(
+                    "Access denied: Space Maintainer Bot cannot search or traverse directories containing other spaces or bots."
+                        .to_string(),
+                );
             }
             GateDecision::Allow
         }
@@ -537,12 +641,24 @@ fn evaluate_maintainer_tool_call(
                         .to_string(),
                 );
             };
+            let access_mode = if read_only_cmd_has_recursive_traversal(raw_cmd) {
+                AccessMode::TraverseDir
+            } else {
+                AccessMode::ReadFile
+            };
+            let resolved_cwd = canonical_dir(effective_cwd);
+            if is_other_space_or_bot_path_with_mode(store, bot, &resolved_cwd, access_mode) {
+                return GateDecision::Block(
+                    "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
+                        .to_string(),
+                );
+            }
             for token in path_args
                 .into_iter()
                 .chain(extract_path_candidates(raw_cmd, store.data_dir()))
             {
                 let candidate = resolve_path(effective_cwd, &token);
-                if is_other_space_or_bot_path(store, bot, &candidate) {
+                if is_other_space_or_bot_path_with_mode(store, bot, &candidate, access_mode) {
                     return GateDecision::Block(
                         "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
                             .to_string(),
@@ -573,20 +689,24 @@ fn evaluate_regular_session_tool_call(
                     "Missing target path for '{tool_name}'; blocking tool call."
                 ));
             };
-            let resolved = resolve_path(effective_cwd, path_str);
+            // Tool paths are literal (never shell patterns): resolve every component, including
+            // names like `[h]` or `a*`, through existing symlinks.
+            let resolved = resolve_literal_path(effective_cwd, path_str);
             if is_within_dir(&resolved, gate_dir) {
                 return GateDecision::Block(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
-            if let Some(reason) = check_protected_ti_data_path(store, session_id, &resolved) {
+            if let Some(reason) =
+                check_protected_ti_data_path_ref(store, session_id, &PathRef::literal(resolved))
+            {
                 return GateDecision::RequireApproval(reason);
             }
             GateDecision::Allow
         }
         "read" => {
             if let Some(path_str) = extract_read_path(tool_input) {
-                let resolved = resolve_path(effective_cwd, path_str);
+                let resolved = resolve_literal_path(effective_cwd, path_str);
                 if is_foreign_bot_bin_path(store, session_id, &resolved) {
                     return GateDecision::Block(format!(
                         "Access denied: cannot read or inspect another bot's `bin/` directory ('{}').",
@@ -597,14 +717,19 @@ fn evaluate_regular_session_tool_call(
             GateDecision::Allow
         }
         "glob" | "grep" => {
-            if let Some(path_str) = extract_read_path(tool_input) {
-                let resolved = resolve_path(effective_cwd, path_str);
-                if is_foreign_bot_bin_or_parent_path(store, session_id, &resolved) {
-                    return GateDecision::Block(format!(
-                        "Access denied: cannot search or traverse another bot's directory or `bin/` ('{}').",
-                        resolved.display()
-                    ));
-                }
+            let resolved = extract_read_path(tool_input)
+                .map(|p| resolve_literal_path(effective_cwd, p))
+                .unwrap_or_else(|| canonical_dir(effective_cwd));
+            if is_foreign_bot_bin_or_ancestor_path(
+                store,
+                session_id,
+                &resolved,
+                AccessMode::TraverseDir,
+            ) {
+                return GateDecision::Block(format!(
+                    "Access denied: cannot search or traverse directory containing another bot's `bin/` ('{}').",
+                    resolved.display()
+                ));
             }
             GateDecision::Allow
         }
@@ -627,8 +752,39 @@ pub(crate) fn check_protected_ti_data_path(
     session_id: &str,
     resolved: &Path,
 ) -> Option<String> {
+    check_protected_ti_data_path_ref(store, session_id, &path_ref_from_resolved(resolved))
+}
+
+/// [`check_protected_ti_data_path`] for an already-classified [`PathRef`]. Glob/brace patterns
+/// are checked both as patterns and against EVERY real filesystem match (so a pattern matching
+/// a symlink into `<data_dir>` is caught).
+fn check_protected_ti_data_path_ref(
+    store: &SessionStore,
+    session_id: &str,
+    path_ref: &PathRef,
+) -> Option<String> {
+    if path_ref.has_glob_or_brace() {
+        for expansion in path_ref.expansions() {
+            if let Some(reason) = check_protected_ti_data_path_inner(
+                store,
+                session_id,
+                &PathRef::literal(expansion.clone()),
+            ) {
+                return Some(reason);
+            }
+        }
+    }
+    check_protected_ti_data_path_inner(store, session_id, path_ref)
+}
+
+fn check_protected_ti_data_path_inner(
+    store: &SessionStore,
+    session_id: &str,
+    path_ref: &PathRef,
+) -> Option<String> {
+    let resolved = path_ref.as_path();
     let data_dir = canonical_dir(store.data_dir());
-    if !resolved.starts_with(&data_dir) {
+    if !path_ref.could_reach(&data_dir) {
         return None;
     }
 
@@ -649,9 +805,10 @@ pub(crate) fn check_protected_ti_data_path(
             ));
         }
         let bot_plugins = store.bot_plugins_dir(&bot.id);
-        if is_within_dir(resolved, &bot.bot_dir)
-            && (!is_within_dir(resolved, &bot_plugins)
-                || is_within_own_custom_plugins_safe_subdir(resolved, &bot_custom))
+        if path_ref.strictly_within(&bot.bot_dir)
+            && (!path_ref.could_reach(&bot_plugins)
+                || (!path_ref.has_glob_or_brace()
+                    && is_within_own_custom_plugins_safe_subdir(resolved, &bot_custom)))
         {
             return None;
         }
@@ -682,16 +839,18 @@ pub(crate) fn check_protected_ti_data_path(
 
         // 1. Own workspace (<data_dir>/workspaces/<space_id>/...)
         let own_workspace = store.workspace_dir(&space_id);
-        if is_within_dir(resolved, &own_workspace) {
+        if path_ref.strictly_within(&own_workspace) {
             return None;
         }
         // 2. Own space memory (<data_dir>/spaces/<space_id>/memory/...)
         let own_space_mem = store.space_memory_dir(&space_id);
-        if is_within_dir(resolved, &own_space_mem) {
+        if path_ref.strictly_within(&own_space_mem) {
             return None;
         }
         // 3. Own space custom plugins safe subdirs (skills/, agents/)
-        if is_within_own_custom_plugins_safe_subdir(resolved, &own_custom) {
+        if !path_ref.has_glob_or_brace()
+            && is_within_own_custom_plugins_safe_subdir(resolved, &own_custom)
+        {
             return None;
         }
         // 4. Own session attachments (<data_dir>/attachments/<session_id>/...)
@@ -701,7 +860,7 @@ pub(crate) fn check_protected_ti_data_path(
             && !session_id.contains("..")
         {
             let own_attachments = store.session_attachments_dir(session_id);
-            if is_within_dir(resolved, &own_attachments) {
+            if path_ref.strictly_within(&own_attachments) {
                 return None;
             }
         }
@@ -733,10 +892,15 @@ fn evaluate_regular_session_bash(
 
     // Fast path: strictly read-only commands cannot mutate Ti state,
     // but must still be blocked from accessing another space's bot or root bot `bin/`
-    // (including backslash-escaped paths and recursive inspection of foreign bot parent dirs).
+    // (including backslash-escaped paths, globs, and recursive traversal of ancestor dirs).
     if is_read_only_bash_command(raw_cmd, effective_cwd) {
+        let access_mode = if read_only_cmd_has_recursive_traversal(raw_cmd) {
+            AccessMode::TraverseDir
+        } else {
+            AccessMode::ReadFile
+        };
         let resolved_cwd = canonical_dir(effective_cwd);
-        if is_foreign_bot_bin_or_parent_path(store, session_id, &resolved_cwd) {
+        if is_foreign_bot_bin_or_ancestor_path(store, session_id, &resolved_cwd, access_mode) {
             return GateDecision::Block(format!(
                 "Access denied: cannot access another bot's directory or `bin/` ('{}').",
                 resolved_cwd.display()
@@ -748,7 +912,7 @@ fn evaluate_regular_session_bash(
             .chain(extract_path_candidates(raw_cmd, store.data_dir()))
         {
             let candidate = resolve_path(effective_cwd, &token);
-            if is_foreign_bot_bin_or_parent_path(store, session_id, &candidate) {
+            if is_foreign_bot_bin_or_ancestor_path(store, session_id, &candidate, access_mode) {
                 return GateDecision::Block(format!(
                     "Access denied: cannot access another bot's directory or `bin/` ('{}').",
                     candidate.display()
@@ -813,30 +977,112 @@ fn evaluate_regular_session_bash_inner(
         .cloned()
         .unwrap_or_else(|| PathBuf::from("/"));
     let mut active_cwds: Vec<PathBuf> = initial_cwds.to_vec();
+    let mut and_chain_state: Option<CwdState> = None;
     let mut prev_cwds: Option<Vec<PathBuf>> = None;
     let mut dir_stack: Vec<Vec<PathBuf>> = Vec::new();
     let mut unknown_cwd = initial_unknown_cwd;
-    let mut pre_cd_state_for_or: Option<(Vec<PathBuf>, bool)> = None;
+    let mut pre_cd_state_for_or: Option<CwdState> = None;
     let mut safe_loop_vars: HashMap<String, Vec<String>> = HashMap::new();
     let mut loop_var_stack: Vec<Option<String>> = Vec::new();
     let mut ifs_modified = false;
     let mut brace_depth: usize = 0;
     let mut compound_depth: usize = 0;
     let mut command_namespace_tainted = false;
+    // `CDPATH` (assigned/exported in this command, tracked, or inherited) makes relative `cd`
+    // targets resolve against arbitrary directories.
+    let cdpath_active = raw_cmd.contains("CDPATH")
+        || vars.contains_key("CDPATH")
+        || std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
+    // Set once any earlier statement could remove/rename directories or change permissions
+    // (anything other than read-only, `cd`, or plain file-creating stages); afterwards a `cd`
+    // into a currently-existing directory is no longer assumed to succeed.
+    let mut cwd_destabilized = false;
+    // Set when an untrackable `${...=...}` assignment was seen: later mutating statements that
+    // use any `$` expansion fail closed.
+    let mut untracked_param_assign = false;
+    // For each statement, whether its whole `&&`/`||` list is backgrounded with `&`.
+    let list_backgrounded: Vec<bool> = (0..statements.len())
+        .map(|i| {
+            let mut j = i;
+            while j + 1 < statements.len()
+                && matches!(statements[j + 1].preceded_by, ListSep::And | ListSep::Or)
+            {
+                j += 1;
+            }
+            statements[j].backgrounded
+        })
+        .collect();
 
-    for stmt in statements {
-        // In `cd <dir> || <fallback>`, `<fallback>` runs only when `cd` fails, so it executes
-        // in the pre-`cd` working directory rather than `<dir>`.
-        let (stmt_cwds, stmt_unknown_cwd): (Vec<PathBuf>, bool) =
-            if stmt.preceded_by == ListSep::Or {
-                if let Some((pre_cwds, pre_unknown)) = pre_cd_state_for_or.clone() {
-                    (pre_cwds, pre_unknown)
+    for (stmt_idx, stmt) in statements.into_iter().enumerate() {
+        let was_in_compound_or_group_before = brace_depth > 0 || compound_depth > 0;
+        // A conditional (`&&` / `||`) statement may be skipped entirely, so the cwd state after
+        // it is the JOIN of the state before it and the state it produces.
+        let mut saved_global_state: Option<CwdState> = None;
+        // Set-valued Chdir semantics:
+        // - Along an unbroken `&&` chain outside compound/brace groups, `and_chain_state`
+        //   tracks the exact cwd if the preceding `cd` succeeded (because `&&` only runs on
+        //   success).
+        // - In `cd <dir> || <fallback>`, `<fallback>` runs only when `cd` fails (pre-`cd` cwd).
+        // - On `;` / `\n` / `&` (or inside compound/brace groups), `cd` may have failed or been
+        //   skipped, so we fall back to the set-valued join `active_cwds` (never dropping prior
+        //   cwds).
+        // Every `&&` / `||` statement may be skipped (its left side may fail / succeed), except
+        // an `&&` statement directly following a `cd` that is certain to succeed.
+        let chain_is_certain = stmt.preceded_by == ListSep::And
+            && !was_in_compound_or_group_before
+            && and_chain_state.as_ref().is_some_and(|c| c.certain);
+        if matches!(stmt.preceded_by, ListSep::And | ListSep::Or) && !chain_is_certain {
+            saved_global_state = Some(CwdState {
+                cwds: active_cwds.clone(),
+                unknown: unknown_cwd,
+                prev: prev_cwds.clone(),
+                certain: false,
+            });
+        }
+        let (stmt_cwds, stmt_unknown_cwd): (Vec<PathBuf>, bool) = match stmt.preceded_by {
+            ListSep::And if !was_in_compound_or_group_before => {
+                if let Some(chain) = and_chain_state.clone() {
+                    // `cd -` along the chain sees the OLDPWD set by the successful `cd`.
+                    prev_cwds = chain.prev;
+                    (chain.cwds, chain.unknown)
                 } else {
                     (active_cwds.clone(), unknown_cwd)
                 }
-            } else {
+            }
+            ListSep::Or => {
+                and_chain_state = None;
+                if let Some(pre) = pre_cd_state_for_or.clone() {
+                    // A failed `cd` leaves OLDPWD unchanged.
+                    prev_cwds = pre.prev;
+                    (pre.cwds, pre.unknown)
+                } else {
+                    (active_cwds.clone(), unknown_cwd)
+                }
+            }
+            _ => {
+                and_chain_state = None;
                 (active_cwds.clone(), unknown_cwd)
-            };
+            }
+        };
+
+        // `${VAR:=val}` / `${VAR=val}` assign `VAR` as a side effect of expansion, even inside
+        // read-only builtins (`: ${T:=<path>}`) or arguments, so record them for EVERY statement
+        // before classification (also covering uses within the same statement).
+        let (param_assigns, param_assign_untracked) = extract_param_assignments(&stmt.raw);
+        for (name, rhs) in param_assigns {
+            if name == "IFS" {
+                ifs_modified = true;
+            }
+            safe_loop_vars.remove(&name);
+            record_var_values(vars, &name, &rhs, home, data_dir_str);
+        }
+        if param_assign_untracked {
+            // Indirect/special assignments (`${!ref:=x}`) cannot be tracked: invalidate loop
+            // variable proofs and treat the namespace as tainted.
+            safe_loop_vars.clear();
+            command_namespace_tainted = true;
+            untracked_param_assign = true;
+        }
 
         // Cross-space / root-bot `bin/` isolation applies to ALL statements (both read-only
         // references and executions), including parent-dir traversal (`bots/`, `bots/<other>`)
@@ -914,16 +1160,20 @@ fn evaluate_regular_session_bash_inner(
             }
         };
 
-        let mut next_pre_cd_for_or: Option<(Vec<PathBuf>, bool)> = None;
+        let mut next_pre_cd_for_or: Option<CwdState> = None;
         let was_in_compound_or_group = brace_depth > 0 || compound_depth > 0;
+        // Whether this statement could remove/rename directories or change permissions.
+        let mut stmt_destabilizes_cwd = analyzed_stages.is_none();
         let mut stmt_touched_compound = false;
+        let mut stmt_has_recursive_traversal = false;
         let is_mutating = match &analyzed_stages {
             None => {
                 // Fail-closed on parse errors / unbalanced quotes / complex constructs:
                 // invalidate tracked loop variables and taint command namespace (covers
-                // `name() { ... }` function definitions, subshells, etc.).
+                // `name() { ... }` function definitions, subshells, unquoted heredocs, etc.).
                 safe_loop_vars.clear();
                 command_namespace_tainted = true;
+                stmt_has_recursive_traversal = true;
                 if stmt.raw.contains("IFS") {
                     ifs_modified = true;
                 }
@@ -949,6 +1199,15 @@ fn evaluate_regular_session_bash_inner(
                     if stage_taints_command_namespace(&st.parsed) {
                         command_namespace_tainted = true;
                     }
+                    if let Some(prog) = st.parsed.words.first() {
+                        let args: Vec<&str> = st.parsed.words[1..]
+                            .iter()
+                            .map(|w| w.text.as_str())
+                            .collect();
+                        if is_recursive_traversal_command(&prog.text, &args) {
+                            stmt_has_recursive_traversal = true;
+                        }
+                    }
                     if !st.leaked_from_subst.is_empty() {
                         record_subst_leaked_vars(
                             &st.parsed,
@@ -971,11 +1230,32 @@ fn evaluate_regular_session_bash_inner(
                         &mut ifs_modified,
                         exported_var_names,
                     ) {
-                        StageOutcome::ReadOnly => {}
+                        StageOutcome::ReadOnly => {
+                            if st.has_subst {
+                                stmt_destabilizes_cwd = true;
+                            }
+                        }
                         StageOutcome::Cd(action) => {
+                            if st.has_subst {
+                                stmt_destabilizes_cwd = true;
+                            }
                             if single_stage {
-                                let old_state = (stmt_cwds.clone(), stmt_unknown_cwd);
-                                apply_cd_action(
+                                let old_state = CwdState {
+                                    cwds: stmt_cwds.clone(),
+                                    unknown: stmt_unknown_cwd,
+                                    prev: prev_cwds.clone(),
+                                    certain: false,
+                                };
+                                // A synchronous, top-level `cd` into a directory that exists
+                                // now succeeds unless an earlier statement could have removed
+                                // it or changed its permissions.
+                                let assume_success = !cwd_destabilized
+                                    && !list_backgrounded[stmt_idx]
+                                    && !was_in_compound_or_group
+                                    && !stmt_touched_compound
+                                    && brace_depth == 0
+                                    && compound_depth == 0;
+                                let cd_success_state = apply_cd_action(
                                     action,
                                     &stmt_cwds,
                                     stmt_unknown_cwd,
@@ -984,14 +1264,34 @@ fn evaluate_regular_session_bash_inner(
                                     &mut prev_cwds,
                                     &mut dir_stack,
                                     &mut unknown_cwd,
-                                    vars,
-                                    home,
-                                    data_dir_str,
+                                    &CdEnv {
+                                        vars,
+                                        home,
+                                        data_dir_str,
+                                        cdpath_active,
+                                        assume_success,
+                                    },
                                 );
                                 next_pre_cd_for_or = Some(old_state);
+                                // In `A || cd X && B`, `B` also runs when `A` succeeded
+                                // and `cd` was skipped, so only `cd`s that are not the
+                                // right-hand side of `||` yield an exact `&&` chain state.
+                                and_chain_state = if stmt.preceded_by == ListSep::Or
+                                    || was_in_compound_or_group
+                                    || stmt_touched_compound
+                                    || brace_depth > 0
+                                    || compound_depth > 0
+                                {
+                                    None
+                                } else {
+                                    Some(cd_success_state)
+                                };
                             }
                         }
                         StageOutcome::Mutating => {
+                            if st.has_subst || !stage_cannot_remove_dirs(&st.parsed) {
+                                stmt_destabilizes_cwd = true;
+                            }
                             // Any mutating statement (e.g. `read`, `printf -v`, `mapfile`,
                             // `unset`, `eval`, etc.) may mutate shell variables even before
                             // `cd <own_bin>`, so invalidate all tracked safe loop variables.
@@ -1007,7 +1307,32 @@ fn evaluate_regular_session_bash_inner(
             }
         };
 
+        let stmt_set_chain_state = next_pre_cd_for_or.is_some();
         pre_cd_state_for_or = next_pre_cd_for_or;
+        if !stmt_set_chain_state {
+            // Any non-`cd` statement in the `&&` chain may fail, so the next `&&` statement
+            // may be skipped.
+            if let Some(chain) = and_chain_state.as_mut() {
+                chain.certain = false;
+            }
+        }
+        if stmt_destabilizes_cwd {
+            cwd_destabilized = true;
+        }
+        if let Some(saved) = saved_global_state.take() {
+            // The conditional statement may have been skipped: join with the prior state.
+            for cwd in saved.cwds {
+                if !active_cwds.contains(&cwd) {
+                    if active_cwds.len() < MAX_TRACKED_CWDS {
+                        active_cwds.push(cwd);
+                    } else {
+                        unknown_cwd = true;
+                    }
+                }
+            }
+            unknown_cwd |= saved.unknown;
+            prev_cwds = join_prev_cwds(saved.prev, prev_cwds.take());
+        }
 
         // Record whether any `export`ed variable (including previously bare-exported vars
         // assigned later, e.g. `export BIN; BIN=<protected>; python3 -c ...`) holds a
@@ -1018,7 +1343,7 @@ fn evaluate_regular_session_bash_inner(
                     for val in vals {
                         for cwd in &stmt_cwds {
                             let resolved = resolve_path(cwd, val);
-                            if is_within_dir(&resolved, gate_dir) {
+                            if could_reach_dir(&resolved, gate_dir) {
                                 *exported_protected = Some(GateDecision::Block(
                                     "Modifying Horsie security gate files is not permitted.".to_string(),
                                 ));
@@ -1048,7 +1373,12 @@ fn evaluate_regular_session_bash_inner(
         if let Some(stages) = &analyzed_stages {
             for st in stages {
                 for w in &st.parsed.words {
-                    if !w.text.starts_with('-') && (cwd_in_bots_root || w.text.contains('/')) {
+                    if !w.text.starts_with('-')
+                        && (cwd_in_bots_root
+                            || w.text.contains('/')
+                            || w.text == "~"
+                            || has_glob_or_brace_metachar(&w.text))
+                    {
                         foreign_check_tokens.extend(expand_shell_vars(
                             &w.text,
                             vars,
@@ -1067,12 +1397,26 @@ fn evaluate_regular_session_bash_inner(
                         ));
                     }
                 }
+                collect_symlink_target_candidates(
+                    &st.parsed,
+                    &stmt_cwds,
+                    vars,
+                    home,
+                    data_dir_str,
+                    &[store.data_dir(), gate_dir],
+                    &mut foreign_check_tokens,
+                );
             }
         } else if let Some(stages) = &stmt.pipe_stages {
             for stage in stages {
                 let parsed = parse_shell_stage(stage);
                 for w in &parsed.words {
-                    if !w.text.starts_with('-') && (cwd_in_bots_root || w.text.contains('/')) {
+                    if !w.text.starts_with('-')
+                        && (cwd_in_bots_root
+                            || w.text.contains('/')
+                            || w.text == "~"
+                            || has_glob_or_brace_metachar(&w.text))
+                    {
                         foreign_check_tokens.extend(expand_shell_vars(
                             &w.text,
                             vars,
@@ -1091,16 +1435,60 @@ fn evaluate_regular_session_bash_inner(
                         ));
                     }
                 }
+                collect_symlink_target_candidates(
+                    &parsed,
+                    &stmt_cwds,
+                    vars,
+                    home,
+                    data_dir_str,
+                    &[store.data_dir(), gate_dir],
+                    &mut foreign_check_tokens,
+                );
+            }
+        }
+        let foreign_access_mode = if stmt_has_recursive_traversal {
+            AccessMode::TraverseDir
+        } else {
+            AccessMode::ReadFile
+        };
+        if stmt_has_recursive_traversal {
+            for cwd in &stmt_cwds {
+                if is_foreign_bot_bin_or_ancestor_path(
+                    store,
+                    session_id,
+                    cwd,
+                    AccessMode::TraverseDir,
+                ) {
+                    return GateDecision::Block(format!(
+                        "Access denied: cannot traverse directory containing another bot's `bin/` ('{}').",
+                        cwd.display()
+                    ));
+                }
             }
         }
         for token in foreign_check_tokens {
             for cwd in &stmt_cwds {
-                let candidate = resolve_path(cwd, &token);
-                if is_foreign_bot_bin_or_parent_path(store, session_id, &candidate) {
-                    return GateDecision::Block(format!(
-                        "Access denied: cannot access another bot's directory or `bin/` ('{}').",
-                        candidate.display()
-                    ));
+                let Some(candidates) = resolve_shell_word(cwd, &token, prev_cwds.as_deref())
+                else {
+                    if brace_expand_word(&token).is_none() {
+                        return GateDecision::RequireApproval(format!(
+                            "Brace expansion of '{token}' has too many alternatives to check; running it requires explicit user approval."
+                        ));
+                    }
+                    continue;
+                };
+                for candidate in candidates {
+                    if is_foreign_bot_bin_or_ancestor_path(
+                        store,
+                        session_id,
+                        &candidate,
+                        foreign_access_mode,
+                    ) {
+                        return GateDecision::Block(format!(
+                            "Access denied: cannot access another bot's directory or `bin/` ('{}').",
+                            candidate.display()
+                        ));
+                    }
                 }
             }
         }
@@ -1144,6 +1532,15 @@ fn evaluate_regular_session_bash_inner(
         // Fail closed if an earlier `export` exposed a protected path to child processes.
         if let Some(decision) = exported_protected.clone() {
             return decision;
+        }
+
+        // Fail closed if an untrackable `${...=...}` assignment (e.g. `${!ref:=x}`) may have
+        // set a variable this statement expands.
+        if untracked_param_assign && stmt.raw.contains('$') {
+            return GateDecision::RequireApproval(
+                "Cannot track a shell parameter assignment used by this command; modifying files requires explicit user approval."
+                    .to_string(),
+            );
         }
 
         // Fail closed if an earlier `cd -` / empty `popd` / unknown `cd $VAR` left `cwd` unknown.
@@ -1197,6 +1594,15 @@ fn evaluate_regular_session_bash_inner(
                             allow_literal_data_skip,
                             &mut collected,
                         );
+                        collect_symlink_target_candidates(
+                            &st.parsed,
+                            &stmt_cwds,
+                            vars,
+                            home,
+                            data_dir_str,
+                            &[store.data_dir(), gate_dir],
+                            &mut collected,
+                        );
                         collected.extend(st.leaked_from_subst);
                     }
                     (collected, false)
@@ -1209,20 +1615,30 @@ fn evaluate_regular_session_bash_inner(
 
         for token in stage_tokens_to_check {
             for cwd in &stmt_cwds {
-                let candidate = resolve_path(cwd, &token);
-                if is_within_dir(&candidate, gate_dir) {
-                    return GateDecision::Block(
-                        "Modifying Horsie security gate files is not permitted.".to_string(),
-                    );
-                }
-                if let Some(reason) = check_protected_ti_data_path(store, session_id, &candidate) {
-                    if used_complex_fallback {
-                        return GateDecision::RequireApproval(format!(
-                            "Complex shell construct referencing protected path '{}' — run bin scripts as simple commands or request approval.",
-                            candidate.display()
-                        ));
+                // `~-` / `~+N` with an unknown target, or brace-expansion overflow: fail closed.
+                let Some(candidates) = resolve_shell_word(cwd, &token, prev_cwds.as_deref())
+                else {
+                    return GateDecision::RequireApproval(format!(
+                        "Cannot resolve '{token}' (unknown `OLDPWD` / directory stack, or too many brace alternatives); modifying files requires explicit user approval."
+                    ));
+                };
+                for candidate in candidates {
+                    if could_reach_dir(&candidate, gate_dir) {
+                        return GateDecision::Block(
+                            "Modifying Horsie security gate files is not permitted.".to_string(),
+                        );
                     }
-                    return GateDecision::RequireApproval(reason);
+                    if let Some(reason) =
+                        check_protected_ti_data_path(store, session_id, &candidate)
+                    {
+                        if used_complex_fallback {
+                            return GateDecision::RequireApproval(format!(
+                                "Complex shell construct referencing protected path '{}' — run bin scripts as simple commands or request approval.",
+                                candidate.display()
+                            ));
+                        }
+                        return GateDecision::RequireApproval(reason);
+                    }
                 }
             }
         }
@@ -1242,6 +1658,9 @@ enum ListSep {
 #[derive(Debug, Clone)]
 struct ShellStatement {
     preceded_by: ListSep,
+    /// `true` when this statement was terminated by a standalone `&` (its whole `&&`/`||` list
+    /// runs asynchronously in a subshell, so its `cd`s never change the parent's cwd).
+    backgrounded: bool,
     raw: String,
     /// Pipe-separated stages; `None` if quote/paren parsing failed (fail-closed).
     pipe_stages: Option<Vec<String>>,
@@ -1327,6 +1746,7 @@ fn split_shell_statements(raw_cmd: &str) -> Vec<ShellStatement> {
             };
             out.push(ShellStatement {
                 preceded_by: sep,
+                backgrounded: false,
                 raw: trimmed.to_string(),
                 pipe_stages,
             });
@@ -1570,6 +1990,7 @@ fn split_shell_statements(raw_cmd: &str) -> Vec<ShellStatement> {
                             // Unterminated heredoc -> fail closed.
                             out.push(ShellStatement {
                                 preceded_by: ListSep::Seq,
+                                backgrounded: false,
                                 raw: body,
                                 pipe_stages: None,
                             });
@@ -1584,11 +2005,14 @@ fn split_shell_statements(raw_cmd: &str) -> Vec<ShellStatement> {
                         let is_safe_sink = out
                             .get(hd.owner_stmt_idx)
                             .is_some_and(is_safe_heredoc_data_sink);
-                        let has_unquoted_exec =
-                            !hd.quoted && (body.contains("$(") || body.contains('`'));
+                        let has_unquoted_exec = !hd.quoted
+                            && (body.contains("$(")
+                                || body.contains('`')
+                                || has_param_assignment(&body));
                         if !is_safe_sink || has_unquoted_exec {
                             out.push(ShellStatement {
                                 preceded_by: ListSep::Seq,
+                                backgrounded: false,
                                 raw: body,
                                 pipe_stages: None,
                             });
@@ -1613,7 +2037,13 @@ fn split_shell_statements(raw_cmd: &str) -> Vec<ShellStatement> {
                     .is_some_and(|c| matches!(c, '>' | '<' | '|'));
                 let next_is_redir = i + 1 < chars.len() && chars[i + 1] == '>';
                 if !prev_is_redir && !next_is_redir {
+                    let before = out.len();
                     flush_stmt(&mut out, &mut buf, preceded_by, balanced);
+                    if out.len() > before {
+                        if let Some(last) = out.last_mut() {
+                            last.backgrounded = true;
+                        }
+                    }
                     preceded_by = ListSep::Seq;
                     balanced = true;
                     i += 1;
@@ -2713,6 +3143,13 @@ fn classify_and_track_stage(
         _ => {}
     }
 
+    // Flag-dependent classifiers inspect literal option words, so any argument carrying runtime
+    // `$` expansion (`sort $X`, `uniq "$X"`, `find . $X`, `git log $X`) may smuggle writing
+    // options (`-o <file>`, an output operand, `-fprint <file>`) and is never read-only.
+    let has_dynamic_arg = has_subst
+        || slice[cmd_idx + 1..]
+            .iter()
+            .any(|w| w.has_unquoted_dollar || w.text.contains(CMD_SUBST_PLACEHOLDER));
     let is_ro = match prog {
         "[" | "[[" | "test" | "true" | "false" | ":" | "ls" | "cat" | "head" | "tail" | "echo"
         | "stat" | "file" | "pwd" | "which" | "whoami" | "uname" | "uptime" | "df" | "du" | "ps"
@@ -2723,13 +3160,13 @@ fn classify_and_track_stage(
         "printf" => !has_subst && is_read_only_printf_command(&slice[cmd_idx + 1..]),
         // Flag-dependent commands: never classify as read-only when arguments contain `$(...)`
         // (prevents flag smuggling like `find <protected> $(echo -delete)` or `curl $(echo -o) ...`).
-        "env" => !has_subst && args.is_empty(),
-        "command" => !has_subst && matches!(args.first().copied(), Some("-v" | "-V")),
-        "sort" => !has_subst && is_read_only_sort_command(&args),
-        "uniq" => !has_subst && is_read_only_uniq_command(&args),
-        "date" => !has_subst && !args.iter().any(|a| *a == "-s" || a.starts_with("--set")),
+        "env" => !has_dynamic_arg && args.is_empty(),
+        "command" => !has_dynamic_arg && matches!(args.first().copied(), Some("-v" | "-V")),
+        "sort" => !has_dynamic_arg && is_read_only_sort_command(&args),
+        "uniq" => !has_dynamic_arg && is_read_only_uniq_command(&args),
+        "date" => !has_dynamic_arg && !args.iter().any(|a| *a == "-s" || a.starts_with("--set")),
         "find" => {
-            !has_subst
+            !has_dynamic_arg
                 && !args.iter().any(|a| {
                     matches!(
                         *a,
@@ -2745,9 +3182,9 @@ fn classify_and_track_stage(
                     )
                 })
         }
-        "git" => !has_subst && is_read_only_git_command(&args),
-        "curl" => !has_subst && is_read_only_curl_command(&args),
-        "sed" => !has_subst && is_read_only_sed_command(&slice[cmd_idx + 1..]),
+        "git" => !has_dynamic_arg && is_read_only_git_command(&args),
+        "curl" => !has_dynamic_arg && is_read_only_curl_command(&args),
+        "sed" => !has_dynamic_arg && is_read_only_sed_command(&slice[cmd_idx + 1..]),
         "bash" | "sh" | "/bin/bash" | "/bin/sh" => {
             !has_subst
                 && cmd_idx == 0
@@ -3362,6 +3799,169 @@ fn is_safe_sed_script(script: &str) -> bool {
     true
 }
 
+/// Maximum number of tracked candidate working directories before failing closed.
+const MAX_TRACKED_CWDS: usize = 16;
+
+/// Tracked working-directory state: candidate cwds, whether the cwd may be unknown, and the
+/// candidate `OLDPWD` values (`None` = unknown).
+#[derive(Debug, Clone)]
+struct CwdState {
+    cwds: Vec<PathBuf>,
+    unknown: bool,
+    prev: Option<Vec<PathBuf>>,
+    /// The producing `cd` (and nothing after it in the `&&` chain) is known to succeed, so the
+    /// next `&&` statement cannot be skipped.
+    certain: bool,
+}
+
+/// Environment for evaluating `cd`-like actions.
+struct CdEnv<'a> {
+    vars: &'a HashMap<String, Vec<String>>,
+    home: &'a str,
+    data_dir_str: &'a str,
+    /// `CDPATH` may be set: relative targets not starting with `.`/`..` are unknown.
+    cdpath_active: bool,
+    /// The `cd` runs synchronously at top level with no earlier statement able to remove
+    /// directories or change permissions: if every target exists now, it succeeds.
+    assume_success: bool,
+}
+
+/// Joins two candidate `OLDPWD` sets (`None` = unknown wins).
+fn join_prev_cwds(a: Option<Vec<PathBuf>>, b: Option<Vec<PathBuf>>) -> Option<Vec<PathBuf>> {
+    let (mut a, b) = (a?, b?);
+    for p in b {
+        if !a.contains(&p) {
+            if a.len() >= MAX_TRACKED_CWDS {
+                return None;
+            }
+            a.push(p);
+        }
+    }
+    Some(a)
+}
+
+/// Returns `true` if `p` is an existing directory the shell can enter (best effort).
+fn is_enterable_dir(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(p).is_ok()
+}
+
+/// Maximum number of words a single shell word may brace-expand to before the gate gives up and
+/// fails closed.
+const MAX_BRACE_EXPANSIONS: usize = 256;
+
+/// Brace-expands comma groups (`{a,b}`, nested, empty alternatives) across the WHOLE shell word,
+/// as bash does before tilde expansion and pathname splitting, so alternatives containing `/`
+/// (`{zz/settings.json,q}`, `{zz/,q}x`, `z{z/x,q}`) yield their real paths. Sequence groups
+/// (`{1..3}`) and other non-comma braces stay literal; their `/`-free text is still treated as a
+/// per-component pattern by [`PathRef`]. `${…}` is never brace-expanded. Returns `None` when the
+/// expansion would exceed [`MAX_BRACE_EXPANSIONS`] words (callers must fail closed).
+fn brace_expand_word(word: &str) -> Option<Vec<String>> {
+    let b = word.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' if i == 0 || b[i - 1] != b'$' => {
+                if let Some((close, commas)) = match_brace_group(b, i) {
+                    if !commas.is_empty() {
+                        let preamble = &word[..i];
+                        let mut alts = Vec::with_capacity(commas.len() + 1);
+                        let mut start = i + 1;
+                        for &c in commas.iter().chain(std::iter::once(&close)) {
+                            alts.push(&word[start..c]);
+                            start = c + 1;
+                        }
+                        let posts = brace_expand_word(&word[close + 1..])?;
+                        let mut out = Vec::new();
+                        for alt in alts {
+                            for a in brace_expand_word(alt)? {
+                                for p in &posts {
+                                    if out.len() >= MAX_BRACE_EXPANSIONS {
+                                        return None;
+                                    }
+                                    out.push(format!("{preamble}{a}{p}"));
+                                }
+                            }
+                        }
+                        return Some(out);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(vec![word.to_string()])
+}
+
+/// For the `{` at `open`, returns the index of its matching `}` and the indices of its top-level
+/// commas, or `None` if unmatched.
+fn match_brace_group(b: &[u8], open: usize) -> Option<(usize, Vec<usize>)> {
+    let mut depth = 0usize;
+    let mut commas = Vec::new();
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, commas));
+                }
+            }
+            b',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Resolves a shell word against `cwd`: brace-expands the whole word first (see
+/// [`brace_expand_word`]), then expands the cwd-relative tilde prefixes `~+` (`$PWD`) and `~-`
+/// (`$OLDPWD`, from the tracked `prev_cwds`). Returns `None` when the word cannot be resolved
+/// statically (too many brace alternatives, `~-` with unknown `OLDPWD`, directory-stack forms
+/// `~+N` / `~-N`). Other tilde forms (`~`, `~/`, `~user`) are expanded by [`resolve_path`].
+fn resolve_shell_word(
+    cwd: &Path,
+    token: &str,
+    prev_cwds: Option<&[PathBuf]>,
+) -> Option<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for word in brace_expand_word(token)? {
+        if let Some((prefix, tail)) = split_tilde_prefix(&word) {
+            let rel = format!("./{}", tail.unwrap_or(""));
+            match prefix {
+                "+" => {
+                    out.push(resolve_path(cwd, &rel));
+                    continue;
+                }
+                "-" => {
+                    out.extend(prev_cwds?.iter().map(|p| resolve_path(p, &rel)));
+                    continue;
+                }
+                p if p.starts_with('+') || p.starts_with('-') => return None,
+                _ => {}
+            }
+        }
+        out.push(resolve_path(cwd, &word));
+    }
+    Some(out)
+}
+
+/// Applies a `cd`-like action with set-valued `Chdir` join semantics: because the `cd` may
+/// fail (or be skipped), the resulting `active_cwds` is the UNION of the pre-`cd` cwds and the
+/// post-`cd` cwds, and `unknown_cwd` / `OLDPWD` are joined likewise. When
+/// `env.assume_success` holds and every success target is an existing enterable directory, the
+/// `cd` is treated as succeeding (no union). Returns the exact cwd state that holds only if the
+/// `cd` succeeded (used along `&&` chains).
 #[allow(clippy::too_many_arguments)]
 fn apply_cd_action(
     action: CdAction,
@@ -3372,9 +3972,72 @@ fn apply_cd_action(
     prev_cwds: &mut Option<Vec<PathBuf>>,
     dir_stack: &mut Vec<Vec<PathBuf>>,
     unknown_cwd: &mut bool,
-    vars: &HashMap<String, Vec<String>>,
-    home: &str,
-    data_dir_str: &str,
+    env: &CdEnv<'_>,
+) -> CwdState {
+    let old_prev = prev_cwds.clone();
+    let mut success_cwds = stmt_cwds.to_vec();
+    let mut success_unknown = stmt_unknown_cwd;
+    apply_cd_action_on_success(
+        action,
+        stmt_cwds,
+        stmt_unknown_cwd,
+        initial_cwd,
+        &mut success_cwds,
+        prev_cwds,
+        dir_stack,
+        &mut success_unknown,
+        env,
+    );
+    let mut success_state = CwdState {
+        cwds: success_cwds.clone(),
+        unknown: success_unknown,
+        prev: prev_cwds.clone(),
+        certain: false,
+    };
+
+    if env.assume_success
+        && !success_unknown
+        && !success_cwds.is_empty()
+        && success_cwds.iter().all(|p| is_enterable_dir(p))
+    {
+        *active_cwds = success_cwds;
+        *unknown_cwd = false;
+        success_state.certain = true;
+        return success_state;
+    }
+
+    let mut joined = success_cwds;
+    let mut truncated = false;
+    for cwd in stmt_cwds {
+        if !joined.contains(cwd) {
+            if joined.len() < MAX_TRACKED_CWDS {
+                joined.push(cwd.clone());
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    *active_cwds = joined;
+    *unknown_cwd = success_unknown || stmt_unknown_cwd || truncated;
+
+    // A failed `cd` leaves `OLDPWD` unchanged, so join old and new `OLDPWD` candidates.
+    *prev_cwds = join_prev_cwds(old_prev, prev_cwds.take());
+
+    success_state
+}
+
+/// Computes the cwd state that holds when a `cd`-like action SUCCEEDS.
+#[allow(clippy::too_many_arguments)]
+fn apply_cd_action_on_success(
+    action: CdAction,
+    stmt_cwds: &[PathBuf],
+    stmt_unknown_cwd: bool,
+    initial_cwd: &Path,
+    active_cwds: &mut Vec<PathBuf>,
+    prev_cwds: &mut Option<Vec<PathBuf>>,
+    dir_stack: &mut Vec<Vec<PathBuf>>,
+    unknown_cwd: &mut bool,
+    env: &CdEnv<'_>,
 ) {
     match action {
         CdAction::Home => {
@@ -3421,7 +4084,7 @@ fn apply_cd_action(
             *unknown_cwd = true;
         }
         CdAction::To(raw_target) => {
-            let expanded = expand_shell_vars(&raw_target, vars, home, data_dir_str);
+            let expanded = expand_shell_vars(&raw_target, env.vars, env.home, env.data_dir_str);
             let mut next = Vec::new();
             let mut has_unknown = false;
             let mut all_absolute = !expanded.is_empty();
@@ -3431,21 +4094,49 @@ fn apply_cd_action(
                     all_absolute = false;
                     continue;
                 }
-                let is_abs = target.starts_with('/') || target == "~" || target.starts_with("~/");
+                let is_abs = target.starts_with('/')
+                    || (target.starts_with('~')
+                        && !target.starts_with("~+")
+                        && !target.starts_with("~-"));
                 if !is_abs {
                     all_absolute = false;
+                    // With `CDPATH` set, `cd <name>` (not starting with `.`/`..`) may enter any
+                    // `<CDPATH entry>/<name>` instead of `<cwd>/<name>`.
+                    let first = Path::new(&target).components().next();
+                    if env.cdpath_active
+                        && !target.starts_with('~')
+                        && !matches!(
+                            first,
+                            Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+                        )
+                    {
+                        has_unknown = true;
+                        continue;
+                    }
                 }
                 for base in stmt_cwds {
-                    let resolved = resolve_path(base, &target);
-                    if !next.iter().any(|p| p == &resolved) && next.len() < 16 {
-                        next.push(resolved);
+                    let Some(resolved_all) =
+                        resolve_shell_word(base, &target, prev_cwds.as_deref())
+                    else {
+                        has_unknown = true;
+                        continue;
+                    };
+                    for resolved in resolved_all {
+                        if !next.iter().any(|p| p == &resolved) {
+                            if next.len() < MAX_TRACKED_CWDS {
+                                next.push(resolved);
+                            } else {
+                                // Too many candidates to track: fail closed.
+                                has_unknown = true;
+                            }
+                        }
                     }
                 }
             }
             if has_unknown || next.is_empty() {
                 *unknown_cwd = true;
                 for base in stmt_cwds {
-                    if !next.iter().any(|p| p == base) && next.len() < 16 {
+                    if !next.iter().any(|p| p == base) && next.len() < MAX_TRACKED_CWDS {
                         next.push(base.clone());
                     }
                 }
@@ -3467,7 +4158,7 @@ fn apply_cd_action(
             if !stmt_unknown_cwd {
                 dir_stack.push(stmt_cwds.to_vec());
             }
-            apply_cd_action(
+            apply_cd_action_on_success(
                 CdAction::To(raw_target),
                 stmt_cwds,
                 stmt_unknown_cwd,
@@ -3476,9 +4167,7 @@ fn apply_cd_action(
                 prev_cwds,
                 dir_stack,
                 unknown_cwd,
-                vars,
-                home,
-                data_dir_str,
+                env,
             );
         }
         CdAction::Popd => {
@@ -3495,6 +4184,38 @@ fn apply_cd_action(
             }
         }
     }
+}
+
+/// Returns `true` if a (mutating) stage only creates/writes files and cannot remove, rename, or
+/// re-permission existing directories (`touch`, `mkdir`, `echo`/`printf`/`cat`/`tee` writes).
+fn stage_cannot_remove_dirs(stage: &ParsedStage) -> bool {
+    if stage.has_dynamic_exec {
+        return false;
+    }
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        let is_keyword = !w.was_quoted
+            && matches!(
+                w.text.as_str(),
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time" | "{"
+            );
+        if is_keyword || parse_var_assignment(w).is_some() {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(prog) = stage.words.get(idx) else {
+        return true;
+    };
+    if prog.was_quoted || prog.has_unquoted_dollar {
+        return false;
+    }
+    matches!(
+        prog.text.as_str(),
+        "touch" | "mkdir" | "echo" | "printf" | "cat" | "tee" | "true" | "false" | ":"
+    )
 }
 
 fn contains_unexpanded_var(s: &str) -> bool {
@@ -3692,6 +4413,297 @@ fn is_foreign_bot_bin_or_parent_path(
             Some(own_bot) => resolved != own_bot,
             None => true,
         };
+    }
+    false
+}
+
+/// Extracts `${NAME:=value}` / `${NAME=value}` parameter-assignment expansions (outside single
+/// quotes) from `raw`. These assign `NAME` as a side effect even inside otherwise read-only
+/// builtins (e.g. `: ${T:=<protected path>}`). Returns the `(name, raw_value)` pairs and
+/// whether any assignment-like expansion could not be tracked (e.g. `${!ref:=x}`).
+fn extract_param_assignments(raw: &str) -> (Vec<(String, String)>, bool) {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = Vec::new();
+    let mut unparsed = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
+                let start = i + 2;
+                let mut depth = 1usize;
+                let mut j = start;
+                while j < chars.len() && depth > 0 {
+                    match chars[j] {
+                        '\\' => j += 1,
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let end = if depth == 0 { j - 1 } else { chars.len() };
+                let inner: String = chars[start..end.max(start).min(chars.len())]
+                    .iter()
+                    .collect();
+                let name_len = inner
+                    .char_indices()
+                    .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || *ch == '_'))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(inner.len());
+                let (name, mut rest) = inner.split_at(name_len);
+                // Array element forms `${A[0]:=v}` / `${A[k]=v}` / `${A[@]:=v}`: bash assigns
+                // the element, and `$A` / `"${A[0]}"` later expand to it, so track the value
+                // under the array name. Unterminated subscripts cannot be tracked.
+                if !name.is_empty() && rest.starts_with('[') {
+                    match rest.find(']') {
+                        Some(close) => rest = &rest[close + 1..],
+                        None => {
+                            unparsed = true;
+                            rest = "";
+                        }
+                    }
+                }
+                let value = rest.strip_prefix(":=").or_else(|| rest.strip_prefix('='));
+                if let Some(value) = value {
+                    if is_valid_shell_var_name(name) {
+                        out.push((name.to_string(), value.to_string()));
+                    } else {
+                        unparsed = true;
+                    }
+                } else if name.is_empty() && inner.contains('=') {
+                    // `${!ref:=x}`, `${@:=x}`, etc. cannot be tracked precisely.
+                    unparsed = true;
+                }
+                // Nested expansions inside the operand (`${A:=${B:=x}}`).
+                let (nested, nested_unparsed) = extract_param_assignments(rest);
+                out.extend(nested);
+                unparsed |= nested_unparsed;
+                i = end + 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (out, unparsed)
+}
+
+/// Returns `true` if `raw` contains any `${NAME:=value}` / `${NAME=value}` side-effecting
+/// parameter assignment outside single quotes.
+fn has_param_assignment(raw: &str) -> bool {
+    let (assigns, unparsed) = extract_param_assignments(raw);
+    !assigns.is_empty() || unparsed
+}
+
+/// For `ln -s <target>... <link>` stages, resolves each RELATIVE symlink target against the
+/// directory the link will live in (not the shell cwd) and appends the absolute result, so a
+/// symlink created and then used within the same command (`ln -s ../../x l; rm l/y`) is
+/// checked against the path it will actually point to.
+fn collect_symlink_target_candidates(
+    stage: &ParsedStage,
+    stmt_cwds: &[PathBuf],
+    vars: &HashMap<String, Vec<String>>,
+    home: &str,
+    data_dir_str: &str,
+    protected_roots: &[&Path],
+    out: &mut Vec<String>,
+) {
+    let mut idx = 0;
+    while idx < stage.words.len() {
+        let w = &stage.words[idx];
+        let is_wrapper = !w.was_quoted
+            && matches!(
+                w.text.as_str(),
+                "if" | "then"
+                    | "else"
+                    | "elif"
+                    | "do"
+                    | "while"
+                    | "until"
+                    | "!"
+                    | "time"
+                    | "{"
+                    | "command"
+                    | "sudo"
+                    | "env"
+                    | "nohup"
+                    | "builtin"
+                    | "exec"
+            );
+        if is_wrapper || parse_var_assignment(w).is_some() {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(prog) = stage.words.get(idx) else {
+        return;
+    };
+    let base = prog.text.rsplit('/').next().unwrap_or(&prog.text);
+    if base != "ln" && base != "gln" {
+        return;
+    }
+
+    let mut symbolic = false;
+    let mut target_dir: Option<String> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut end_of_opts = false;
+    let args = &stage.words[idx + 1..];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].text.as_str();
+        if !end_of_opts && a == "--" {
+            end_of_opts = true;
+        } else if !end_of_opts && a.starts_with("--") {
+            if a == "--symbolic" {
+                symbolic = true;
+            } else if let Some(dir) = a.strip_prefix("--target-directory=") {
+                target_dir = Some(dir.to_string());
+            } else if a == "--target-directory" {
+                target_dir = args.get(i + 1).map(|w| w.text.clone());
+                i += 1;
+            } else if a == "--suffix" {
+                i += 1;
+            }
+        } else if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+            let flags = &a[1..];
+            if let Some(pos) = flags.find(['t', 'S']) {
+                if flags[..pos].contains('s') {
+                    symbolic = true;
+                }
+                let attached = &flags[pos + 1..];
+                let value = if attached.is_empty() {
+                    i += 1;
+                    args.get(i).map(|w| w.text.clone())
+                } else {
+                    Some(attached.to_string())
+                };
+                if flags.as_bytes()[pos] == b't' {
+                    target_dir = value;
+                }
+            } else if flags.contains('s') {
+                symbolic = true;
+            }
+        } else {
+            positional.push(a);
+        }
+        i += 1;
+    }
+    if !symbolic || positional.is_empty() {
+        return;
+    }
+
+    let (targets, link_dirs): (&[&str], Vec<String>) = if let Some(dir) = target_dir {
+        (&positional[..], vec![dir])
+    } else if positional.len() == 1 {
+        (&positional[..], vec![".".to_string()])
+    } else if positional.len() == 2 {
+        // `ln -s TARGET LINK`: LINK may be an existing directory (link created inside it) or
+        // a new link name (link created in its parent). Consider both.
+        let link = positional[1];
+        let parent = Path::new(link)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        (&positional[..1], vec![link.to_string(), parent])
+    } else {
+        let last = positional.len() - 1;
+        (&positional[..last], vec![positional[last].to_string()])
+    };
+
+    let mut resolved_targets: Vec<String> = Vec::new();
+    for target in targets {
+        for t in expand_shell_vars(target, vars, home, data_dir_str) {
+            if t.starts_with('/') || t.starts_with('~') {
+                resolved_targets.push(t);
+                continue;
+            }
+            for link_dir in &link_dirs {
+                for ld in expand_shell_vars(link_dir, vars, home, data_dir_str) {
+                    for cwd in stmt_cwds {
+                        let dir = resolve_path(cwd, &ld);
+                        resolved_targets.push(dir.join(&t).to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    // A link to an ANCESTOR of a protected root (`ln -s ~ h`, `ln -s / r`) reaches that root
+    // through the link (`h/.horsie/settings.json`), so treat it as referencing the root itself.
+    let base = stmt_cwds.first().cloned().unwrap_or_else(|| PathBuf::from("/"));
+    for t in resolved_targets {
+        let target_ref = PathRef::from_canonical(resolve_path(&base, &t), true);
+        for root in protected_roots {
+            let canon_root = canonical_dir(root);
+            if target_ref.could_reach_or_be_ancestor_of(&canon_root)
+                && !target_ref.could_reach(&canon_root)
+            {
+                out.push(canon_root.to_string_lossy().into_owned());
+            }
+        }
+        out.push(t);
+    }
+}
+
+/// Like [`is_foreign_bot_bin_or_parent_path`], but glob/brace-aware (`bots/*/bin`) and, under
+/// `AccessMode::TraverseDir`, also blocks recursive traversal of any ancestor directory of
+/// `<data_dir>/bots` inside the Horsie data dir (e.g. `rg . <data_dir>`).
+fn is_foreign_bot_bin_or_ancestor_path(
+    store: &SessionStore,
+    session_id: &str,
+    resolved: &Path,
+    mode: AccessMode,
+) -> bool {
+    if is_foreign_bot_bin_or_parent_path(store, session_id, resolved) {
+        return true;
+    }
+    let path_ref = path_ref_from_resolved(resolved);
+    // Every real filesystem match of a glob (e.g. `z*` matching a symlink into `<data_dir>`)
+    // is checked as a literal path too.
+    if path_ref.has_glob_or_brace()
+        && path_ref.expansions().iter().any(|e| {
+            e.as_path() != resolved && is_foreign_bot_bin_or_ancestor_path(store, session_id, e, mode)
+        })
+    {
+        return true;
+    }
+    let bots_root = canonical_dir(store.bots_dir());
+    let data_dir = canonical_dir(store.data_dir());
+    let within_own_bot = || {
+        own_space_bot_dir(store, session_id)
+            .is_some_and(|own| PathScope::is_strictly_within(&path_ref, &own))
+    };
+    // A glob that could expand into `bots/` is only safe when it stays strictly inside the
+    // caller's own space bot directory.
+    if path_ref.has_glob_or_brace() && path_ref.could_reach(&bots_root) && !within_own_bot() {
+        return true;
+    }
+    if mode == AccessMode::TraverseDir
+        && PathScope::could_access_root(&path_ref, &bots_root, AccessMode::TraverseDir)
+        && path_ref.could_reach(&data_dir)
+        && !within_own_bot()
+    {
+        return true;
     }
     false
 }
@@ -4046,6 +5058,38 @@ fn extract_path_candidates_with_vars(
     let canon_data_dir_str = canon_data_dir.to_string_lossy();
 
     let mut out = Vec::new();
+    let unquote = |raw_tok: &str| -> String {
+        let mut unquoted = String::with_capacity(raw_tok.len());
+        let mut chars = raw_tok.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' | '\'' => {}
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        unquoted.push(next);
+                    }
+                }
+                other => unquoted.push(other),
+            }
+        }
+        unquoted
+    };
+    // Whole words that contain pattern groups (zsh `(a|b)`, extglob `@(..)`, braces `{a,b}`)
+    // are also emitted as candidates, since splitting on `(`, `|`, `,` would break the path.
+    for raw_word in raw_cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '>' | '<'))
+    {
+        let word = unquote(raw_word);
+        let word = word.trim();
+        if word.contains(['(', '|', ',']) {
+            for expanded in expand_shell_vars(word, vars, &home, &data_dir_str) {
+                if looks_like_path_token(&expanded, &data_dir_str, &canon_data_dir_str)
+                    && !out.contains(&expanded)
+                {
+                    out.push(expanded);
+                }
+            }
+        }
+    }
     for raw_tok in raw_cmd.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -4111,6 +5155,27 @@ fn extract_path_candidates_with_vars(
             continue;
         }
         for expanded in expand_shell_vars(tok, vars, &home, &data_dir_str) {
+            // A variable may expand to a flag with an attached path (`X=-o<path>; sort "$X"`).
+            if expanded.starts_with('-') {
+                for needle in [data_dir_str.as_ref(), canon_data_dir_str.as_ref()] {
+                    if !needle.is_empty() {
+                        if let Some(idx) = expanded.find(needle) {
+                            out.push(expanded[idx..].to_string());
+                        }
+                    }
+                }
+                for pat in ["../", "./", "~", "/"] {
+                    if let Some(idx) = expanded.find(pat) {
+                        out.push(expanded[idx..].to_string());
+                    }
+                }
+                if !expanded.starts_with("--") && expanded.len() > 2 {
+                    let rest = &expanded[2..];
+                    if looks_like_path_token(rest, &data_dir_str, &canon_data_dir_str) {
+                        out.push(rest.to_string());
+                    }
+                }
+            }
             if looks_like_path_token(&expanded, &data_dir_str, &canon_data_dir_str) {
                 out.push(expanded.clone());
             }
@@ -6824,5 +7889,397 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&gate_dir);
+    }
+
+    /// Regression tests for `#HorsieDev/180` (S-1..S-8 shell/path bypasses).
+    #[tokio::test]
+    async fn regular_session_blocks_symlink_cd_glob_expansion_and_traversal_bypasses() {
+        let dir = make_temp_dir("ti-cc-gate-s180");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("create space b");
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Off)
+            .expect("ensure bot");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("ensure bot b");
+        let session = store
+            .create_session_in_space(&space.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+
+        let ws = canonical_dir(&store.workspace_dir(&space.id));
+        let ops = ws.join("ops");
+        std::fs::create_dir_all(&ops).unwrap();
+        let bot_bin = bot.bot_dir.join("bin");
+        std::fs::create_dir_all(bot_bin.join("sub")).unwrap();
+        let bot_b_bin = bot_b.bot_dir.join("bin");
+        std::fs::create_dir_all(&bot_b_bin).unwrap();
+        let data = canonical_dir(&dir);
+        let settings = data.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+
+        // S-1 fixture: `<ws>/link -> <own bot>/bin/sub`, so `link/..` is `<own bot>/bin`.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bot_bin.join("sub"), ws.join("link")).unwrap();
+
+        let gate_dir = dir.join("gate-dir");
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session.id.clone(),
+            gate_dir,
+        );
+        let cfg = make_config(&session.id, &ws, PermissionMode::FullAuto, true);
+
+        let run = |tool: &'static str, input: Value, cwd: PathBuf| {
+            let gate = &gate;
+            let cfg = &cfg;
+            async move {
+                gate.evaluate(
+                    &json!({ "tool_name": tool, "tool_input": input, "cwd": cwd.to_string_lossy() }),
+                    cfg,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        };
+
+        let data_name = data.file_name().unwrap().to_string_lossy().into_owned();
+        let data_parent = data.parent().unwrap().to_path_buf();
+        let glob_data_name = format!("{}[{}]", &data_name[..data_name.len() - 1], &data_name[data_name.len() - 1..]);
+
+        let mut blocked: Vec<(String, PathBuf)> = vec![
+            // S-1: `symlink/..` must resolve through the symlink target before `..`.
+            #[cfg(unix)]
+            (format!("touch {}/link/../evil.sh", ws.display()), ws.clone()),
+            #[cfg(unix)]
+            ("echo x > link/../evil.sh".to_string(), ws.clone()),
+            // S-2: a failed/skipped `cd` must not drop the previous cwd.
+            (
+                format!("cd {}; cd /nonexistent-s180; echo '{{}}' > settings.json", data.display()),
+                ws.clone(),
+            ),
+            (
+                format!("cd {}; cd /nonexistent-s180; touch evil.sh", bot_bin.display()),
+                ws.clone(),
+            ),
+            (format!("true || cd {} && echo '{{}}' > settings.json", ws.display()), data.clone()),
+            (format!("cd /nonexistent-s180 || cd {} && touch evil.sh", bot_bin.display()), ws.clone()),
+            // S-3: `${VAR:=val}` side effects inside read-only builtins / arguments.
+            (format!(": ${{T:={}}}; rm \"$T\"", settings.display()), ws.clone()),
+            (format!("echo ${{T:={}}} >/dev/null; rm $T", settings.display()), ws.clone()),
+            (format!("true ${{T={}}}; echo x > \"$T\"", settings.display()), ws.clone()),
+            (format!("rm \"${{T:={}}}\"", settings.display()), ws.clone()),
+            (format!(": ${{B:={}}}; touch $B/evil.sh", bot_bin.display()), ws.clone()),
+            // S-4: glob / brace expansion must not bypass prefix checks.
+            (format!("rm {}/setting[s].json", data.display()), ws.clone()),
+            (format!("rm {}/*.json", data.display()), ws.clone()),
+            (format!("rm {}/{{settings,x}}.json", data.display()), ws.clone()),
+            (format!("rm {}/{}/settings.json", data_parent.display(), glob_data_name), ws.clone()),
+            (format!("touch {}/bi?/evil.sh", bot.bot_dir.display()), ws.clone()),
+            (format!("cat {}/*/bin/x", data.join("bots").display()), ws.clone()),
+            (format!("ls {}/*/bin", data.join("bots").display()), ws.clone()),
+            (format!("rm {}/*/../../settings.json", ws.display()), ws.clone()),
+            // S-6: same-command relative symlink resolved against the link's directory.
+            (
+                "mkdir -p a && ln -s ../../../settings.json a/l && echo x > a/l".to_string(),
+                ws.clone(),
+            ),
+            (
+                format!("ln -s ../../{}/bin {}/l && touch {}/l/evil.sh", bot_b.id, ops.display(), ops.display()),
+                ws.clone(),
+            ),
+            // S-7: recursive traversal of ancestor dirs of foreign bot `bin/`.
+            (format!("rg foo {}", data.display()), ws.clone()),
+            (format!("find {} -name x", data.display()), ws.clone()),
+            (format!("grep -r foo {}", data.display()), ws.clone()),
+            ("rg foo .".to_string(), data.clone()),
+            (format!("ls -R {}", data.display()), ws.clone()),
+        ];
+        // S-1 via the Write tool too.
+        let mut tool_blocked: Vec<(&'static str, Value, PathBuf)> = vec![
+            ("Grep", json!({ "pattern": "x", "path": data.to_string_lossy() }), ws.clone()),
+            ("Grep", json!({ "pattern": "x" }), data.clone()),
+            ("Glob", json!({ "pattern": "**/*", "path": data.to_string_lossy() }), ws.clone()),
+        ];
+        #[cfg(unix)]
+        tool_blocked.push((
+            "Write",
+            json!({ "file_path": ws.join("link/../evil.sh").to_string_lossy(), "content": "x" }),
+            ws.clone(),
+        ));
+
+        for (cmd, cwd) in blocked.drain(..) {
+            let res = run("Bash", json!({ "command": cmd }), cwd).await;
+            assert!(res.is_err(), "S-180 regression: '{cmd}' MUST be blocked or require approval");
+        }
+        for (tool, input, cwd) in tool_blocked {
+            let res = run(tool, input.clone(), cwd).await;
+            assert!(res.is_err(), "S-180 regression: {tool} {input} MUST be blocked");
+        }
+
+        // Benign commands that MUST remain allowed.
+        let allowed: Vec<(String, PathBuf)> = vec![
+            (format!("cd {} && touch a.txt", ops.display()), ws.clone()),
+            (format!("cd {}; touch b.txt", ops.display()), ws.clone()),
+            (format!("cd {} && cd .. && touch c.txt", ops.display()), ws.clone()),
+            ("ls *.rs".to_string(), ws.clone()),
+            (format!("rm -f {}/*.tmp", ws.display()), ws.clone()),
+            (format!("rm -f {}/{{a,b}}.tmp", ops.display()), ws.clone()),
+            ("rg foo .".to_string(), ws.clone()),
+            (format!("rg foo {}", ws.display()), ws.clone()),
+            ("find . -name '*.rs'".to_string(), ws.clone()),
+            ("ln -s ops opslink".to_string(), ws.clone()),
+            (format!("ln -sf sub {}/sublink", ops.display()), ws.clone()),
+            (": ${X:=foo}; echo \"$X\"".to_string(), ws.clone()),
+            ("touch ${OUT:=out.txt}".to_string(), ws.clone()),
+            ("echo '{}' > config.json".to_string(), ws.clone()),
+        ];
+        for (cmd, cwd) in allowed {
+            let res = run("Bash", json!({ "command": cmd }), cwd).await;
+            assert!(res.is_ok(), "benign command '{cmd}' must stay allowed: {res:?}");
+        }
+        for (tool, input) in [
+            ("Grep", json!({ "pattern": "x" })),
+            ("Grep", json!({ "pattern": "x", "path": ops.to_string_lossy() })),
+            ("Glob", json!({ "pattern": "**/*.rs" })),
+        ] {
+            let res = run(tool, input.clone(), ws.clone()).await;
+            assert!(res.is_ok(), "benign {tool} {input} must stay allowed: {res:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn param_assignment_extraction_and_symlink_target_resolution() {
+        let (a, unparsed) = extract_param_assignments(": ${T:=/x/y} ${U=$HOME/z} ${V:-n} '${W:=q}'");
+        assert_eq!(
+            a,
+            vec![("T".to_string(), "/x/y".to_string()), ("U".to_string(), "$HOME/z".to_string())]
+        );
+        assert!(!unparsed);
+        let (a, _) = extract_param_assignments("echo ${A:=${B:=/b}}");
+        assert!(a.iter().any(|(n, _)| n == "A") && a.iter().any(|(n, v)| n == "B" && v == "/b"));
+        assert!(extract_param_assignments("echo ${!r:=x}").1);
+        assert!(has_param_assignment("${T:=x}"));
+        assert!(!has_param_assignment("${T:-x} $T '${T:=x}'"));
+
+        let mut out = Vec::new();
+        let parsed = parse_shell_stage("ln -s ../../t /w/a/l");
+        collect_symlink_target_candidates(
+            &parsed,
+            &[PathBuf::from("/cwd")],
+            &HashMap::new(),
+            "/home",
+            "/data",
+            &[],
+            &mut out,
+        );
+        let norm = |out: &[String]| -> Vec<PathBuf> {
+            out.iter().map(|p| resolve_path(Path::new("/"), p)).collect()
+        };
+        // Link created in `/w/a` (new name `l`): `../../t` -> `/t`.
+        assert!(norm(&out).iter().any(|p| p == Path::new("/t")), "{out:?}");
+        let mut out = Vec::new();
+        let parsed = parse_shell_stage("ln -sf -t /w/d ../x");
+        collect_symlink_target_candidates(&parsed, &[PathBuf::from("/cwd")], &HashMap::new(), "/home", "/data", &[], &mut out);
+        assert!(norm(&out).iter().any(|p| p == Path::new("/w/x")), "{out:?}");
+        // Hard links are not symlinks; targets resolve relative to cwd (handled elsewhere).
+        let mut out = Vec::new();
+        let parsed = parse_shell_stage("ln ../x /w/l");
+        collect_symlink_target_candidates(&parsed, &[PathBuf::from("/cwd")], &HashMap::new(), "/home", "/data", &[], &mut out);
+        assert!(out.is_empty());
+    }
+
+    /// Regression tests for the `#HorsieDev/180` adversarial review (B1-B7) and the two
+    /// normal-session false positives (N1, N2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regular_session_blocks_review_b1_to_b7_bypasses_without_false_positives() {
+        let dir = make_temp_dir("ti-cc-gate-s180-b");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("create space b");
+        store
+            .ensure_space_bot(&space.id, ThinkingLevel::Off)
+            .expect("ensure bot");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("ensure bot b");
+        let session = store
+            .create_session_in_space(&space.id, Some("Dev".into()), "claude_code", "sonnet")
+            .expect("create session");
+
+        let ws = canonical_dir(&store.workspace_dir(&space.id));
+        let ops = ws.join("ops");
+        std::fs::create_dir_all(ops.join("sub")).unwrap();
+        std::fs::create_dir_all(bot_b.bot_dir.join("bin")).unwrap();
+        std::fs::write(bot_b.bot_dir.join("bin/x"), "#!/bin/sh\n").unwrap();
+        let data = canonical_dir(&dir);
+        std::fs::write(data.join("settings.json"), "{}").unwrap();
+        let data_name = data.file_name().unwrap().to_string_lossy().into_owned();
+        let data_parent = data.parent().unwrap().to_path_buf();
+        let (name_head, name_last) = data_name.split_at(data_name.len() - 1);
+
+        // B1 fixtures: workspace symlinks into the data dir whose LITERAL names contain glob
+        // metacharacters (e.g. shipped by a cloned repo), plus a plain `zz` for unquoted globs.
+        std::os::unix::fs::symlink(&data, ws.join("[x]")).unwrap();
+        std::os::unix::fs::symlink(&data, ws.join("da*")).unwrap();
+        std::os::unix::fs::symlink(&data, ws.join("zz")).unwrap();
+
+        let gate_dir = dir.join("gate-dir");
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session.id.clone(),
+            gate_dir,
+        );
+        let cfg = make_config(&session.id, &ws, PermissionMode::FullAuto, true);
+        let run = |tool: &'static str, input: Value, cwd: PathBuf| {
+            let gate = &gate;
+            let cfg = &cfg;
+            async move {
+                gate.evaluate(
+                    &json!({ "tool_name": tool, "tool_input": input, "cwd": cwd.to_string_lossy() }),
+                    cfg,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        };
+
+        let bot_b_rel = format!("bots/{}", bot_b.id);
+        let d = data.display().to_string();
+        let w = ws.display().to_string();
+        let p = data_parent.display().to_string();
+        let root_home = horsie_core::policy::user_home_dir("root").expect("root has a home");
+        let up_from_root_home = "../".repeat(root_home.components().count() - 1);
+
+        let mut blocked_tools: Vec<(&'static str, Value)> = vec![
+            // B1: literal tool paths through a `[x]` / `da*` symlink into the data dir.
+            ("Write", json!({ "file_path": format!("{w}/[x]/settings.json"), "content": "{}" })),
+            ("Edit", json!({ "file_path": format!("{w}/[x]/settings.json"), "old_string": "{", "new_string": "[" })),
+            ("Write", json!({ "file_path": format!("{w}/da*/{bot_b_rel}/bin/evil.sh"), "content": "x" })),
+            ("Read", json!({ "file_path": format!("{w}/[x]/{bot_b_rel}/bin/x") })),
+            ("Grep", json!({ "pattern": "x", "path": format!("{w}/[x]") })),
+            ("Glob", json!({ "pattern": "**/*", "path": format!("{w}/[x]") })),
+        ];
+        let blocked_bash: Vec<String> = vec![
+            // B1: quoted literal names and unquoted globs that match a symlink into `<D>`.
+            "echo x > '[x]/settings.json'".to_string(),
+            "rm \"[x]/settings.json\"".to_string(),
+            format!("cd '{w}/[x]' && echo x > settings.json"),
+            format!("tee {w}/[x]/settings.json"),
+            "rm z*/settings.json".to_string(),
+            "cat z?/bots/*/bin/x".to_string(),
+            // B2: unquoted `$VAR` flag/operand injection into read-only classifiers.
+            format!("X='-o {d}/settings.json'; sort $X /dev/null"),
+            format!("X='/dev/null {d}/settings.json'; uniq $X"),
+            format!("X='-fprint {d}/settings.json'; find . $X"),
+            format!("X='-o{d}/settings.json'; sort \"$X\" /dev/null"),
+            // B3: same-command symlink to an ANCESTOR of the data dir.
+            format!("ln -s {p} p && echo x > p/{data_name}/settings.json"),
+            format!("ln -s / r && echo x > r{d}/settings.json"),
+            // B4: array-subscript parameter assignment.
+            format!(": ${{A[0]:={d}/settings.json}}; rm \"${{A[0]}}\""),
+            format!(": ${{A[k]={d}/settings.json}}; rm $A"),
+            // B5: `~-` (OLDPWD) and `~user` tilde forms.
+            format!("cd {d} && cd {w} && rm ~-/settings.json"),
+            format!("cd {d}; cd {w}; rm ~-/settings.json"),
+            "rm ~-/settings.json".to_string(),
+            format!("rm ~root/{up_from_root_home}{d}/settings.json"),
+            format!("ls ~root/{up_from_root_home}{d}/bots/*/bin"),
+            // B6: bash extglob and zsh alternation globs.
+            format!("shopt -s extglob\nrm {p}/{name_head}@({name_last})/settings.json"),
+            format!("rm {p}/{name_head}({name_last}|x)/settings.json"),
+            format!("rm {p}/{name_head}+({name_last})/settings.json"),
+            // B7: `CDPATH` makes `cd <name>` enter `<CDPATH entry>/<name>`.
+            format!("export CDPATH={p}; cd {data_name}; echo x > settings.json"),
+            format!("CDPATH={p} cd {data_name} && echo x > settings.json"),
+            // Conditional / backgrounded `cd`s must not drop the cwd they may leave unchanged.
+            format!("cd {d} || cd /tmp; echo x > settings.json"),
+            format!("cd {d}; cd /nonexistent-s180 && cd /tmp; echo x > settings.json"),
+            format!("cd {d} && false && cd /tmp; echo x > settings.json"),
+            // Brace alternatives containing `/` must be expanded across the whole word.
+            "tee {zz/settings.json,q}".to_string(),
+            "rm {zz/settings.json,q}".to_string(),
+            "tee {zz/,q}settings.json".to_string(),
+            "tee z{z/settings.json,q}".to_string(),
+            "rm -f {q,{x,zz/settings.json}}".to_string(),
+            // Too many brace alternatives: fail closed.
+            "touch {a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}".to_string(),
+        ];
+        for cmd in &blocked_bash {
+            let res = run("Bash", json!({ "command": cmd }), ws.clone()).await;
+            assert!(res.is_err(), "S-180 review regression: '{cmd}' MUST be gated");
+        }
+        // Backgrounded `cd` runs in a subshell: the next statement still runs in `<D>`.
+        let res = run(
+            "Bash",
+            json!({ "command": format!("cd {w} & echo x > settings.json") }),
+            data.clone(),
+        )
+        .await;
+        assert!(res.is_err(), "backgrounded cd must not change the tracked cwd");
+        for (tool, input) in blocked_tools.drain(..) {
+            let res = run(tool, input.clone(), ws.clone()).await;
+            assert!(res.is_err(), "S-180 review regression: {tool} {input} MUST be gated");
+        }
+
+        // N1 / N2 and other normal coding-session commands that MUST stay allowed.
+        let allowed: Vec<String> = vec![
+            "cd ops; touch x; cd ..; touch y".to_string(),
+            "cd ops && cd - && touch x".to_string(),
+            "cd ops && cd sub; cd ../..; touch z".to_string(),
+            "cd ops || exit 1; touch w; cd ..; touch v".to_string(),
+            "cd ops && cd .. && touch u".to_string(),
+            "mkdir -p 'app/[id]' && touch 'app/[id]/page.tsx'".to_string(),
+            "rm -f *.tmp".to_string(),
+            "cd ops && ln -s ../app app2".to_string(),
+            "X=out.txt; sort -o $X in.txt".to_string(),
+            "cd ~+/ops && touch t".to_string(),
+            "ls {src,tests}/lib.rs".to_string(),
+            "touch ops/{a,sub/b}.txt".to_string(),
+            "mkdir -p {src/x,tests}/{y,z}".to_string(),
+        ];
+        for cmd in &allowed {
+            let res = run("Bash", json!({ "command": cmd }), ws.clone()).await;
+            assert!(res.is_ok(), "benign command '{cmd}' must stay allowed: {res:?}");
+        }
+        for (tool, input) in [
+            ("Write", json!({ "file_path": format!("{w}/app/[id]/page.tsx"), "content": "x" })),
+            ("Edit", json!({ "file_path": format!("{w}/app/[id]/page.tsx"), "old_string": "a", "new_string": "b" })),
+            ("Grep", json!({ "pattern": "x", "path": format!("{w}/app/[id]") })),
+        ] {
+            let res = run(tool, input.clone(), ws.clone()).await;
+            assert!(res.is_ok(), "benign {tool} {input} must stay allowed: {res:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brace_expand_word_expands_whole_word() {
+        let ex = |s: &str| brace_expand_word(s).unwrap();
+        assert_eq!(ex("{zz/settings.json,q}"), ["zz/settings.json", "q"]);
+        assert_eq!(ex("{zz/,q}settings.json"), ["zz/settings.json", "qsettings.json"]);
+        assert_eq!(ex("z{z/settings.json,q}"), ["zz/settings.json", "zq"]);
+        assert_eq!(ex("{src,tests}/lib.rs"), ["src/lib.rs", "tests/lib.rs"]);
+        assert_eq!(ex("a{b,{c,d}e}f"), ["abf", "acef", "adef"]);
+        assert_eq!(ex("{a{b,c}}"), ["{ab}", "{ac}"]);
+        assert_eq!(ex("x{a,}"), ["xa", "x"]);
+        // Not comma groups: left literal.
+        assert_eq!(ex("{1..3}/x"), ["{1..3}/x"]);
+        assert_eq!(ex("{a}"), ["{a}"]);
+        assert_eq!(ex("${HOME}/x"), ["${HOME}/x"]);
+        assert_eq!(ex("\\{a,b}"), ["\\{a,b}"]);
+        assert_eq!(ex("{a,b"), ["{a,b"]);
+        // Overflow fails closed.
+        assert!(brace_expand_word(&"{a,b}".repeat(9)).is_none());
+        assert_eq!(brace_expand_word(&"{a,b}".repeat(8)).unwrap().len(), 256);
     }
 }
