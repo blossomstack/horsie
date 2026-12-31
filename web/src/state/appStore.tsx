@@ -144,16 +144,6 @@ export function AppStoreProvider({
         nextBots[bot.spaceId] = bot;
       }
     }
-    // The server creates the built-in Horsie bot on the first space view, so a fresh headless
-    // server doesn't list it yet: the root space view creates and returns it.
-    const root = spacesRes.spaces.find((s) => s.isRoot);
-    if (root && !nextBots[root.id]) {
-      const rootBot = await client
-        .getSpaceView(root.id)
-        .then((view) => view.rootBot?.bot)
-        .catch(() => undefined);
-      if (rootBot) nextBots[root.id] = rootBot;
-    }
     setBotsBySpace(nextBots);
 
     const runningCounts: Record<string, number> = {};

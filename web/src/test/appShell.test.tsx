@@ -236,6 +236,13 @@ describe("AppShell & AuthGate", () => {
     expect(screen.getByRole("dialog", { name: /quick switcher/i })).toBeInTheDocument();
   });
 
+  it("shows an error with Retry when the built-in Horsie bot can't be loaded", async () => {
+    // The mock lists no root bot and 404s the root space view.
+    render(<Harness authenticated={true} />);
+    expect(await screen.findByText(/Couldn't load Horsie/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
   it("on macOS leaves Ctrl+B / Ctrl+K to a focused text field", async () => {
     const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
     render(<Harness authenticated={true} />);

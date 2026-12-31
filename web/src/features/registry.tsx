@@ -1,5 +1,5 @@
-import { Loader2 } from "lucide-react";
-import { lazy, Suspense, type ReactNode } from "react";
+import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
+import { Component, lazy, Suspense, type ReactNode } from "react";
 import type { AppRoute } from "../state";
 
 // Route-level code splitting: each feature view is its own chunk, loaded on first visit.
@@ -32,9 +32,56 @@ function ViewFallback() {
   );
 }
 
-/** Suspense boundary for a lazily loaded feature view. */
-export function LazyView({ children }: { children: ReactNode }) {
-  return <Suspense fallback={<ViewFallback />}>{children}</Suspense>;
+/**
+ * Catches a view that failed to load or render (e.g. a route chunk missing after a redeploy,
+ * once the one-time auto reload in utils/chunkReload.ts is used up) instead of blanking the app.
+ */
+class ViewErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    console.warn("[horsie] view failed to load", error);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div
+        role="alert"
+        className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center"
+      >
+        <AlertTriangle className="h-5 w-5 text-[var(--status-danger-text)]" />
+        <p className="max-w-sm text-[13px] text-[var(--text-secondary)]">
+          This view couldn't be loaded. Horsie may have been updated; reload to get the latest
+          version.
+        </p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          Reload
+        </button>
+      </div>
+    );
+  }
+}
+
+/**
+ * Suspense + error boundary for a lazily loaded feature view. `resetKey` remounts the boundary
+ * (clearing an error) when the user navigates to another view.
+ */
+export function LazyView({ children, resetKey }: { children: ReactNode; resetKey?: string }) {
+  return (
+    <ViewErrorBoundary key={resetKey}>
+      <Suspense fallback={<ViewFallback />}>{children}</Suspense>
+    </ViewErrorBoundary>
+  );
 }
 
 /**
@@ -43,7 +90,7 @@ export function LazyView({ children }: { children: ReactNode }) {
  * feature implementation isolated under `web/src/features/<feature>/`.
  */
 export function FeatureView({ route }: { route: AppRoute }) {
-  return <LazyView>{routeView(route)}</LazyView>;
+  return <LazyView resetKey={route.kind}>{routeView(route)}</LazyView>;
 }
 
 function routeView(route: AppRoute) {

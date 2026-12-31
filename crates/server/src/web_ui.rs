@@ -7,9 +7,12 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use rust_embed::Embed;
 
+// A missing `web/dist` compiles to an empty bundle (the "not built" page). `build.rs` makes
+// Cargo rebuild this crate when the bundle changes.
 #[derive(Embed)]
 #[folder = "../../web/dist"]
 #[exclude = ".gitkeep"]
+#[allow_missing = true]
 struct WebUiAssets;
 
 pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";

@@ -28,6 +28,15 @@ test("web UI smoke walkthrough", async ({ page }, testInfo) => {
   const nav = page.getByRole("complementary", { name: "Global navigation" });
   const main = page.getByRole("main");
 
+  await test.step("server creates the built-in Horsie bot at startup", async () => {
+    const res = await page.request.get(`${process.env.HORSIE_E2E_BASE_URL}/api/v1/bots`, {
+      headers: { Authorization: `Bearer ${process.env.HORSIE_E2E_TOKEN}` },
+    });
+    expect(res.ok()).toBe(true);
+    const { bots } = (await res.json()) as { bots: Array<{ spaceId: string }> };
+    expect(bots.some((b) => b.spaceId === "__horsie_root__")).toBe(true);
+  });
+
   await test.step("auth login", async () => {
     await page.goto(process.env.HORSIE_E2E_BASE_URL!);
     await expect(page.getByRole("heading", { name: "Sign in to Horsie" })).toBeVisible();

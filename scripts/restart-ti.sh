@@ -350,20 +350,28 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
+# Step 0: Web UI (release binaries embed web/dist). Runs before the slow cargo gates so a
+# missing Node or a broken web build fails in seconds, not after the test run.
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    if [ "$PROFILE" = "release" ]; then
+        "$REPO_ROOT/scripts/build-web.sh"
+    else
+        "$REPO_ROOT/scripts/build-web.sh" --if-available
+    fi
+fi
+
 # Step 1: Pre-flight test gate
 if [ "$SKIP_TESTS" -eq 0 ]; then
     echo "[restart-ti] Running pre-flight tests: cargo test --workspace"
     (cd "$REPO_ROOT" && cargo test --workspace)
 fi
 
-# Step 2: Build gate (the Web UI first: release binaries embed web/dist)
+# Step 2: Build gate
 if [ "$SKIP_BUILD" -eq 0 ]; then
     if [ "$PROFILE" = "release" ]; then
-        "$REPO_ROOT/scripts/build-web.sh"
         echo "[restart-ti] Building release binary: cargo build --release -p horsie-app"
         (cd "$REPO_ROOT" && cargo build --release -p horsie-app)
     else
-        "$REPO_ROOT/scripts/build-web.sh" --if-available
         echo "[restart-ti] Building debug binary: cargo build -p horsie-app"
         (cd "$REPO_ROOT" && cargo build -p horsie-app)
     fi

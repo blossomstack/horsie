@@ -111,6 +111,13 @@ async fn main() -> anyhow::Result<()> {
     })
     .await?;
 
+    // The built-in Horsie bot (root space maintainer) is otherwise only created by the first
+    // space view, so `/bots` (and the Web UI's root chat) wouldn't see it on a fresh data dir.
+    let thinking = handle.state.settings.read(|s| s.thinking_level);
+    if let Err(err) = handle.state.store.ensure_builtin_ti_bot(thinking) {
+        tracing::warn!(error = %err, "failed to create the built-in Horsie bot");
+    }
+
     tracing::info!(
         addr = %handle.local_addr,
         data_dir = %data_dir.display(),

@@ -201,8 +201,11 @@ On macOS, `Ctrl+B` and `Ctrl+K` inside a text field keep their usual text-editin
 The UI is a Vite + React app in `web/`. `npm run build` writes `web/dist/`, which `horsie-server` embeds with `rust-embed`:
 
 - **Release builds** (`cargo build --release`) bake `web/dist` into the binary at compile time. Build the UI **before** `cargo build`. The GitHub release workflow does this for every `horsie-server` binary and `Horsie.app`, and so do `scripts/restart-ti.sh` and `scripts/test-instance.sh --build` (via `scripts/build-web.sh`).
+- `crates/server/build.rs` tells Cargo to rebuild `horsie-server` whenever `web/dist` changes, so a new UI build is picked up by the next `cargo build --release` (no `cargo clean` needed).
 - **Debug builds** read `web/dist` from disk at runtime, so a rebuilt UI shows up without recompiling Rust.
-- If `web/dist` is empty, `/` returns `503` with a "Web UI assets are not built" page and the API keeps working.
+- If `web/dist` is empty or missing, `/` returns `503` with a "Web UI assets are not built" page and the API keeps working.
+- `scripts/build-web.sh` finds Node on `PATH`, then in `~/.nvm/versions/node/v<web/.nvmrc>`, then via `nvm.sh`. If none is found but `web/dist` is already built, it reuses that bundle with a warning.
+- After a redeploy, an open tab whose old route chunks are gone reloads itself once; if a view still can't load, it shows a **Reload** button.
 
 ```bash
 scripts/build-web.sh                      # npm ci && npm run build in web/
