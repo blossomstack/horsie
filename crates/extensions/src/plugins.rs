@@ -1147,6 +1147,13 @@ pub fn hook_matcher_matches(matcher: Option<&str>, target: Option<&str>) -> bool
     }
 }
 
+/// Off Unix, hooks run via `cmd /C`, so a POSIX hook body usually errors out. Treating that as
+/// "continue" would silently disable a user's blocking PreToolUse hook, so on those OSes a hook
+/// execution error blocks instead (#HorsieDev/211). Unix keeps failing open.
+fn hook_errors_fail_closed() -> bool {
+    cfg!(not(unix))
+}
+
 /// Outcome of executing a single command hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookExecutionOutcome {
@@ -1396,6 +1403,12 @@ impl PluginHooksHook {
                         error = %err,
                         "plugin hook execution error"
                     );
+                    if allow_block && hook_errors_fail_closed() {
+                        return HookAction::Block(format!(
+                            "Plugin hook `{}` failed, and hook errors block on this OS: {err}",
+                            hook.plugin_id
+                        ));
+                    }
                 }
             }
         }
@@ -2790,6 +2803,56 @@ Explore files quickly.
         assert_eq!(res, HookExecutionOutcome::TimedOut);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #HorsieDev/211: runs on every OS. A PreToolUse hook that errors (bad exit code, missing
+    /// program) must block off Unix, where POSIX hook bodies fail under `cmd /C`; Unix keeps
+    /// failing open.
+    #[tokio::test]
+    async fn pre_tool_use_hook_errors_fail_closed_off_unix() {
+        let data_dir = temp_dir("hook-fail-closed");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("Space A").unwrap();
+        let sess = store
+            .create_session_in_space(&space.id, None, "p", "m")
+            .unwrap();
+        // Both commands mean the same in `sh -c` and `cmd /C`: an error exit, not 0 or 2.
+        for (bundle, command) in [
+            ("bad-exit", "exit 7"),
+            ("missing-program", "horsie-no-such-hook-program-211"),
+        ] {
+            store
+                .write_plugin_file(
+                    &SessionStore::space_profile_id(&space.id),
+                    PLUGIN_KIND_INSTALLED,
+                    &format!("{bundle}/hooks/hooks.json"),
+                    &json!({"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":command}]}]}})
+                        .to_string(),
+                )
+                .unwrap();
+        }
+        let hook = PluginHooksHook {
+            store: store.clone(),
+        };
+        let mut call = ToolCall {
+            id: "c1".to_string(),
+            name: "bash".to_string(),
+            arguments: json!({"command": "echo hi"}),
+            provider_meta: BTreeMap::new(),
+        };
+        let action = hook.before_tool_call(&sess.id, &mut call).await.unwrap();
+        if hook_errors_fail_closed() {
+            match action {
+                HookAction::Block(reason) => assert!(
+                    reason.contains("hook errors block on this OS"),
+                    "unexpected reason: {reason}"
+                ),
+                other => panic!("an erroring hook must block off Unix, got {other:?}"),
+            }
+        } else {
+            assert_eq!(action, HookAction::Continue);
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
