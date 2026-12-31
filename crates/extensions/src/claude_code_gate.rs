@@ -5550,12 +5550,12 @@ fn extract_path_candidates_with_vars(
                     }
                     if !expanded.starts_with("--") && expanded.len() > 2 {
                         if let Some(rest) = expanded.get(2..) {
-                            if looks_like_path_token(rest, &data_dir_str, &canon_data_dir_str) {
+                            if looks_like_windows_path_token(rest, &data_dir_str, &canon_data_dir_str) {
                                 push(rest);
                             }
                         }
                     }
-                } else if looks_like_path_token(&expanded, &data_dir_str, &canon_data_dir_str)
+                } else if looks_like_windows_path_token(&expanded, &data_dir_str, &canon_data_dir_str)
                     || expanded == ".."
                 {
                     push(&expanded);
@@ -5626,10 +5626,16 @@ const WINDOWS_PATH_ENV_VARS: &[&str] = &[
     "SystemDrive", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir",
 ];
 
+/// [`looks_like_path_token`] plus Windows separators and drives, for the Windows-only passes
+/// whose words keep their backslashes. (The Unix pass strips backslashes as escapes, so its
+/// leftovers like `\?C:Users` from `\\?\C:\Users` must not count as Windows paths.)
+fn looks_like_windows_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str) -> bool {
+    word_has_separator(tok)
+        || word_is_absolute(tok)
+        || looks_like_path_token(tok, data_dir_str, canon_data_dir_str)
+}
+
 fn looks_like_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str) -> bool {
-    if cfg!(windows) && (word_has_separator(tok) || word_is_absolute(tok)) {
-        return true;
-    }
     tok.starts_with('/')
         || tok.starts_with('~')
         || tok.starts_with("./")

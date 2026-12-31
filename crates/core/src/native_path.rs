@@ -232,6 +232,11 @@ pub fn to_native(working_dir: &Path, raw: &str, syntax: PathSyntax) -> PathBuf {
                 working_dir.join(p)
             }
         }
+        // `s:a:b:` (a sed script), `a:b`: on a drive that doesn't exist it can't reach any
+        // file, so it is just a path nobody protects.
+        WinPath::DriveRelative { drive, rest } if !Path::new(&format!("{drive}:\\")).exists() => {
+            PathBuf::from(format!("{drive}:\\{rest}"))
+        }
         // A tool's `C:foo` is resolved by the process doing the I/O against ITS current
         // directory on drive C (Horsie's own for native tools), not the session's.
         WinPath::DriveRelative { drive, rest } if syntax == PathSyntax::Literal => {
@@ -631,7 +636,15 @@ mod tests {
         let wd = Path::new(r"C:\ws");
         assert_eq!(to_native(wd, "C:x", PathSyntax::ShellWord), PathBuf::from(r"C:\ws\x"));
         assert!(is_unresolvable(&to_native(wd, "C:x", PathSyntax::Literal)));
-        assert!(is_unresolvable(&to_native(wd, "D:x", PathSyntax::ShellWord)));
+        // A drive that doesn't exist can't reach anything.
+        let missing = (b'D'..=b'Z')
+            .map(|d| d as char)
+            .find(|d| !Path::new(&format!("{d}:\\")).exists())
+            .unwrap();
+        assert_eq!(
+            to_native(wd, &format!("{missing}:a:b"), PathSyntax::ShellWord),
+            PathBuf::from(format!("{missing}:\\a:b"))
+        );
         assert!(is_unresolvable(&to_native(wd, "/c/x", PathSyntax::Literal)));
         assert_eq!(to_native(wd, "/c/x", PathSyntax::ShellWord), PathBuf::from(r"C:\x"));
         assert_eq!(native_from_os(Path::new(r"\\?\C:\x")), PathBuf::from(r"C:\x"));
