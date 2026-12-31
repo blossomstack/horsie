@@ -476,6 +476,8 @@ pub struct ServerState {
     pub agy_sign_in: AgySignIn,
     /// The Claude Code runtime, for its kept-alive CLIs (also registered in `runtimes`).
     pub claude_code: Arc<ClaudeCodeRuntime>,
+    /// The Pi runtime, for mid-turn steering notifications (also registered in `runtimes`).
+    pub pi: Arc<PiAgentRuntime>,
     /// The Antigravity (agy) runtime, for mid-turn steering notifications (also registered in `runtimes`).
     pub agy: Arc<AgyRuntime>,
     /// Whether this server is embedded in the desktop app or running headless.
@@ -723,7 +725,7 @@ impl ServerState {
             runtimes.register(cc_runtime.clone());
             cc_runtime
         };
-        {
+        let pi_runtime = {
             let pi_settings = settings.clone();
             let pi_runtime = PiAgentRuntime::new(
                 store.clone(),
@@ -734,8 +736,9 @@ impl ServerState {
                 store.clone(),
                 active_run_unattended.clone(),
             ));
-            runtimes.register(pi_runtime);
-        }
+            runtimes.register(pi_runtime.clone());
+            pi_runtime
+        };
         let agy_runtime = {
             let agy_settings = settings.clone();
             let agy_runtime = AgyRuntime::new(
@@ -785,6 +788,7 @@ impl ServerState {
             claude_code_sign_in,
             agy_sign_in,
             claude_code: cc_runtime.clone(),
+            pi: pi_runtime,
             agy: agy_runtime,
             mode: AtomicU8::new(ServerRunMode::HeadlessServer.to_u8()),
             draining: AtomicBool::new(false),
@@ -2087,10 +2091,12 @@ impl ServerState {
                         last_activity_at: now,
                     };
                     let delivery = classify_message_delivery(&status, &sess.target);
-                    if delivery == MessageDeliveryMode::Steered
-                        && matches!(sess.target, AgentTarget::Agy { .. })
-                    {
-                        self.agy.notify_pending_message(session_id);
+                    if delivery == MessageDeliveryMode::Steered {
+                        match sess.target {
+                            AgentTarget::Agy { .. } => self.agy.notify_pending_message(session_id),
+                            AgentTarget::Pi { .. } => self.pi.notify_steer(session_id),
+                            _ => {}
+                        }
                     }
                     delivery
                 };
@@ -5664,5 +5670,160 @@ mod maintainer_reply_comms_tests {
     fn silent_turn_without_attachments_has_no_reply() {
         let turn = vec![Message::new(Role::Assistant, vec![text("")])];
         assert!(maintainer_reply_for_comms(&turn).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pi_mid_turn_user_message_invokes_notify_steer_and_reports_steered() {
+        use horsie_core::AgentRuntime;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ti-runtime-pi-steer-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let steer_log = dir.join("steer.jsonl");
+        let mock_bin = dir.join("mock-pi-runtime-steer.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"id":"ti-get-state","type":"response","command":"get_state","success":true,"data":{{"sessionFile":"/tmp/pi-rt-steer.jsonl","sessionId":"pi-rt-steer-1"}}}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+      printf '%s\n' '{{"type":"agent_start"}}'
+      printf '%s\n' '{{"type":"turn_start"}}'
+      printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
+      printf '%s\n' '{{"type":"tool_execution_start","toolCallId":"call_rt_1","toolName":"bash","args":{{"command":"sleep 5"}}}}'
+      printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"call_rt_1","name":"bash","arguments":{{"command":"sleep 5"}}}}],"stopReason":"toolUse"}}}}'
+      while IFS= read -r steer_line; do
+        case "$steer_line" in
+          *'"type":"prompt"'*'"streamingBehavior":"steer"'*|*'"streamingBehavior":"steer"'*'"type":"prompt"'*)
+            printf '%s\n' "$steer_line" >> "{steer_log}"
+            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"queued"}}}}'
+            printf '%s\n' '{{"type":"tool_execution_end","toolCallId":"call_rt_1","toolName":"bash","result":{{"content":[{{"type":"text","text":"done"}}]}},"isError":false}}'
+            printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
+            printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Steered!"}}],"stopReason":"stop"}}}}'
+            printf '%s\n' '{{"type":"agent_end","messages":[],"willRetry":false}}'
+            printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+            break
+            ;;
+        esac
+      done
+      ;;
+  esac
+done
+"#,
+            steer_log = steer_log.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handle = crate::start_server(crate::ServerConfig::local_ephemeral(
+            dir.clone(),
+            Some("pi-steer-token".into()),
+        ))
+        .await
+        .expect("start server");
+        let state = handle.state.clone();
+
+        // Point Pi external agent config at our mock script and disable the MCP ready wait
+        // (mock script doesn't connect to the MCP bridge).
+        state.pi.set_mcp_ready_timeout(Duration::from_millis(50));
+        state
+            .settings
+            .update(|s| {
+                s.external_agents.pi.enabled = true;
+                s.external_agents.pi.binary_path = mock_bin.to_string_lossy().to_string();
+            })
+            .expect("update pi settings");
+
+        let space = state.store.create_space("PiSteerSpace").unwrap();
+        let sess = state
+            .store
+            .create_session_with_target(
+                &space.id,
+                Some("Pi Steer Test".to_string()),
+                AgentTarget::Pi { model: None },
+            )
+            .expect("create pi session");
+
+        let mut events = state.pi.event_sender().subscribe();
+
+        // Start turn 1.
+        let (_id1, queued1, delivery1) = state
+            .send_or_queue_content_message_with_delivery(
+                &sess.id,
+                vec![ContentBlock::Text {
+                    text: "Run slow tool".to_string(),
+                }],
+                None,
+                false,
+                None,
+            )
+            .expect("dispatch initial message");
+        assert!(!queued1);
+        assert_eq!(delivery1, MessageDeliveryMode::Started);
+
+        // Wait until the mock Pi tool call is in flight.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(AgentEvent::ToolCallStarted { session_id, call }) = events.recv().await
+                    && session_id == sess.id
+                    && call.id == "call_rt_1"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ToolCallStarted");
+
+        // Send a second user message while the tool is still executing.
+        let (_id2, queued2, delivery2) = state
+            .send_or_queue_content_message_with_delivery(
+                &sess.id,
+                vec![ContentBlock::Text {
+                    text: "Instant steer via ServerState".to_string(),
+                }],
+                None,
+                false,
+                None,
+            )
+            .expect("dispatch mid-turn steer message");
+        assert!(queued2);
+        assert_eq!(delivery2, MessageDeliveryMode::Steered);
+
+        // Turn must complete promptly (mock Pi only emits tool_execution_end after receiving
+        // the instant RPC `steer` command).
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(AgentEvent::TurnEnd {
+                    session_id,
+                    stop_reason,
+                }) = events.recv().await
+                    && session_id == sess.id
+                {
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TurnEnd after mid-turn steer");
+
+        let steer_raw = std::fs::read_to_string(&steer_log).expect("steer log written");
+        let steer_json: serde_json::Value =
+            serde_json::from_str(steer_raw.trim()).expect("valid steer json");
+        assert_eq!(steer_json["type"], "prompt");
+        assert_eq!(steer_json["streamingBehavior"], "steer");
+        assert_eq!(steer_json["message"], "Instant steer via ServerState");
+
+        let _ = handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

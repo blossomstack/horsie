@@ -156,6 +156,7 @@ pub async fn submit_question_answer(
     if delivered {
         if let Some(question_req) = pending_request {
             state.record_question_answer_comms_feed_item(&question_req, &answer);
+            state.pi.notify_steer(&question_req.session_id);
         }
     }
     Ok(Json(BrokerSubmitResponse::new(delivered)))
@@ -166,7 +167,13 @@ pub async fn submit_approval_decision(
     Path(request_id): Path<String>,
     Json(req): Json<SubmitApprovalDecisionRequest>,
 ) -> ApiResult<Json<BrokerSubmitResponse>> {
+    let pending_request = state.agent.approval_broker.get_pending_by_id(&request_id);
     let decision = from_api_approval_decision(req.decision);
     let delivered = state.agent.approval_broker.submit(&request_id, decision);
+    if delivered {
+        if let Some(approval_req) = pending_request {
+            state.pi.notify_steer(&approval_req.session_id);
+        }
+    }
     Ok(Json(BrokerSubmitResponse::new(delivered)))
 }
