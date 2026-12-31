@@ -95,6 +95,33 @@ export function rebaseProviderDraft(
   };
 }
 
+/** `scheme://host[:port]`, lowercased (what the server compares when a base URL changes). */
+export function originOf(url: string): string {
+  const u = url.trim().toLowerCase();
+  const sep = u.indexOf("://");
+  const scheme = sep >= 0 ? u.slice(0, sep) : "";
+  const rest = sep >= 0 ? u.slice(sep + 3) : u;
+  return `${scheme}://${rest.split(/[/?#]/)[0]}`;
+}
+
+/** True when a save moved the provider to another host and the server dropped its key. */
+export function keyDroppedByHostChange(
+  prev: ProviderConfig,
+  next: ProviderConfig,
+  req: UpdateProviderConfigRequest,
+): boolean {
+  return (
+    prev.apiKeySet &&
+    !next.apiKeySet &&
+    req.apiKey === undefined &&
+    req.baseUrl !== undefined &&
+    prev.baseUrl.trim() !== "" &&
+    originOf(prev.baseUrl) !== originOf(req.baseUrl)
+  );
+}
+
+export const KEY_REQUIRED_FOR_NEW_HOST = "API key required for the new host";
+
 /** Minimal PATCH body for a provider draft; the API key is only sent when typed. */
 export function buildProviderUpdate(
   p: ProviderConfig,
@@ -232,6 +259,9 @@ function ProviderCard({
   const [notice, setNotice] = useState<string | null>(null);
   const [newModel, setNewModel] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
+  // Set when a save moved the base URL to another host and the server dropped the saved key.
+  const [keyDropped, setKeyDropped] = useState(false);
+  const needsKey = keyDropped && !provider.apiKeySet;
 
   const prevProviderRef = useRef(provider);
   useEffect(() => {
@@ -268,7 +298,14 @@ function ProviderCard({
       prevProviderRef.current = next; // saved: start fresh from the server's values
       setDraft(createProviderDraft(next));
       onUpdated(next);
-      setNotice("Saved");
+      if (keyDroppedByHostChange(provider, next, update)) {
+        setKeyDropped(true);
+        setNotice(null);
+        setError(`${KEY_REQUIRED_FOR_NEW_HOST}: the saved key was removed because the base URL moved to another host.`);
+      } else {
+        if (next.apiKeySet) setKeyDropped(false);
+        setNotice("Saved");
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to save provider");
     } finally {
@@ -311,11 +348,15 @@ function ProviderCard({
           <button
             type="button"
             className={BTN_SECONDARY}
-            disabled={busy !== null}
+            // Test checks the saved config, so unsaved edits would test the wrong endpoint.
+            disabled={busy !== null || update !== null}
+            title={update !== null ? "Save changes before testing" : undefined}
             onClick={() =>
               void run("test", async () => {
                 const res = await testProviderAuth(api, provider.id);
                 if (res.ok) setNotice(res.message || "Authentication OK");
+                else if (needsKey || (keyDropped && /\b(401|403)\b/.test(res.message)))
+                  setError("Re-enter the API key for the new host.");
                 else setError(res.message || "Authentication failed");
               })
             }
@@ -376,7 +417,13 @@ function ProviderCard({
           {provider.kind !== "Vertex" && (
             <FieldLabel
               label="API Key"
-              hint={provider.apiKeySet ? "Leave blank to keep the current key" : undefined}
+              hint={
+                needsKey
+                  ? KEY_REQUIRED_FOR_NEW_HOST
+                  : provider.apiKeySet
+                    ? "Leave blank to keep the current key"
+                    : undefined
+              }
               htmlFor={`${idp}-key`}
             >
               <input
