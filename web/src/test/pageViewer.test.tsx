@@ -9,6 +9,7 @@ const savePageResponsesMock = vi.fn();
 const submitPageMock = vi.fn<(pageId: string, req?: SubmitPageRequest) => Promise<SubmitPageResponse>>();
 const reopenPageMock = vi.fn<(pageId: string) => Promise<Page>>();
 const deletePageMock = vi.fn();
+const archivePageMock = vi.fn();
 const getPageQaSessionViewMock = vi.fn<(sessionId: string) => Promise<SessionViewResponse>>();
 const sendPageQaMessageMock = vi.fn();
 const navigateMock = vi.fn();
@@ -36,6 +37,7 @@ vi.mock("../api/pages", async () => {
     submitPage: (pageId: string, req?: SubmitPageRequest) => submitPageMock(pageId, req),
     reopenPage: (pageId: string) => reopenPageMock(pageId),
     deletePage: (...args: unknown[]) => deletePageMock(...args),
+    archivePage: (...args: unknown[]) => archivePageMock(...args),
     getPageQaSessionView: (sessionId: string) => getPageQaSessionViewMock(sessionId),
     sendPageQaMessage: (...args: unknown[]) => sendPageQaMessageMock(...args),
   };
@@ -374,9 +376,13 @@ describe("PageViewer component", () => {
     expect(input).toHaveValue("");
   });
 
-  it("confirms before archiving a page and navigates back", async () => {
-    getPageMock.mockResolvedValue(buildRichPage());
-    deletePageMock.mockResolvedValue({ ok: true });
+  it("confirms before archiving, soft-archives and shows the Archived badge", async () => {
+    archivePageMock.mockReset();
+    deletePageMock.mockReset();
+    navigateMock.mockReset();
+    const page = buildRichPage();
+    getPageMock.mockResolvedValue(page);
+    archivePageMock.mockResolvedValue({ ...page, status: "Archived" });
 
     render(<PageViewer pageId="pg-rich" spaceId="sp-eng" />);
     await screen.findByRole("heading", { name: "Q1 Launch Plan", level: 1 });
@@ -386,8 +392,14 @@ describe("PageViewer component", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Archive Page" }));
     await waitFor(() => {
-      expect(deletePageMock).toHaveBeenCalledWith("pg-rich", expect.anything());
+      expect(archivePageMock).toHaveBeenCalledWith("pg-rich", expect.anything());
     });
-    expect(navigateMock).toHaveBeenCalledWith({ kind: "maintainer", spaceId: "sp-eng" });
+    expect(await screen.findByText("Archived")).toBeInTheDocument();
+    expect(screen.getByText("Page archived")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Archive$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Reopen/i })).toBeInTheDocument();
+    expect(deletePageMock).not.toHaveBeenCalled();
+    expect(navigateMock).not.toHaveBeenCalled();
   });
 });

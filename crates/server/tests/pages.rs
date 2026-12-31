@@ -242,7 +242,50 @@ async fn pages_http_crud_submit_wakes_session_and_emits_sse() {
         .unwrap();
     assert_eq!(reopen_resp["status"], "Open");
 
-    // 6. DELETE -> emits PageDeleted
+    // 6. POST archive -> soft-archives (page kept), emits PagesUpdated
+    // Fresh receiver so earlier submit/reopen PagesUpdated events can't satisfy the match.
+    let mut events = handle.state.event_tx.subscribe();
+    let archive_resp: Value = client
+        .post(format!("{base}/api/v1/pages/{}/archive", page.id))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(archive_resp["status"], "Archived");
+    assert_eq!(archive_resp["responses"][0]["blockId"], "ch-1");
+    next_matching(
+        &mut events,
+        |ev| matches!(ev, ServerEvent::PagesUpdated(p) if p.entity_id.as_deref() == Some(page.id.as_str())),
+    )
+    .await;
+    let archived: Value = client
+        .get(format!("{base}/api/v1/pages/{}", page.id))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(archived["status"], "Archived");
+
+    // archive of an unknown page -> 404
+    let missing = client
+        .post(format!("{base}/api/v1/pages/does-not-exist/archive"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 7. DELETE -> emits PageDeleted
     let del_resp: Value = client
         .delete(format!("{base}/api/v1/pages/{}", page.id))
         .header("Authorization", auth)

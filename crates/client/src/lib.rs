@@ -821,6 +821,10 @@ impl TiClient {
         self.post_empty(&["pages", page_id, "reopen"]).await
     }
 
+    pub async fn archive_page(&self, page_id: &str) -> ClientResult<Page> {
+        self.post_empty(&["pages", page_id, "archive"]).await
+    }
+
     pub async fn delete_page(&self, page_id: &str) -> ClientResult<OkResponse> {
         self.delete_json(&["pages", page_id]).await
     }

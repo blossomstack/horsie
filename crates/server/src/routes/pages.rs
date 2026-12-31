@@ -157,6 +157,16 @@ pub async fn reopen_page(
     Ok(Json(to_api_page(&page)))
 }
 
+/// Soft-archives a page (`status = 'archived'`), keeping it and its responses.
+pub async fn archive_page(
+    State(state): State<Arc<ServerState>>,
+    Path(page_id): Path<String>,
+) -> ApiResult<Json<Page>> {
+    let page = state.store.archive_page(&page_id, None)?;
+    state.emit_pages_updated(Some(page.space_id.clone()), Some(page.id.clone()));
+    Ok(Json(to_api_page(&page)))
+}
+
 pub async fn delete_page(
     State(state): State<Arc<ServerState>>,
     Path(page_id): Path<String>,

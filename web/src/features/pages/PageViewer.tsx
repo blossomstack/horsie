@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import {
-  deletePage,
+  archivePage,
   getPage,
   reopenPage,
   savePageResponses,
@@ -342,14 +342,13 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
     setArchiving(true);
     setActionError(null);
     try {
-      await deletePage(page.id, api);
+      const updated = await archivePage(page.id, api);
       setArchiveConfirmOpen(false);
-      const targetSpace = page.spaceId ?? spaceId;
-      if (targetSpace) {
-        navigate({ kind: "maintainer", spaceId: targetSpace });
-      } else {
-        navigate({ kind: "inbox" });
-      }
+      setPage(updated);
+      setDraft(buildInitialDraft(updated));
+      setDirty(false);
+      setValidationErrors({});
+      showToast("Page archived");
     } catch (err) {
       setArchiveConfirmOpen(false);
       setActionError(err instanceof Error ? err.message : "Failed to archive page");
@@ -495,6 +494,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
             </button>
           )}
 
+          {page.status !== "Archived" && (
           <button
             type="button"
             onClick={() => setArchiveConfirmOpen(true)}
@@ -504,6 +504,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
             <Archive className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Archive</span>
           </button>
+          )}
         </div>
       </header>
 
@@ -927,8 +928,8 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
               Archive this page?
             </h2>
             <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-              &ldquo;{page.title}&rdquo; will be removed from this space. This action cannot be
-              undone.
+              &ldquo;{page.title}&rdquo; will be marked as archived and become read-only. Its
+              responses are kept, and you can reopen it later.
             </p>
             <div className="mt-5 flex items-center justify-end gap-2">
               <button
@@ -943,7 +944,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
                 type="button"
                 disabled={archiving}
                 onClick={() => void handleConfirmArchive()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
               >
                 {archiving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 Archive Page

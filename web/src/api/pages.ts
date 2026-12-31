@@ -200,6 +200,17 @@ export function reopenPage(
   });
 }
 
+// Soft-archives a page (status -> Archived); the page and its responses are kept.
+export function archivePage(
+  pageId: string,
+  client: HorsieApiClient = apiClient,
+): Promise<Page> {
+  return client.request<Page>(`/api/v1/pages/${encodeURIComponent(pageId)}/archive`, {
+    method: "POST",
+  });
+}
+
+// Permanently deletes a page. Not wired to the Archive action.
 export function deletePage(
   pageId: string,
   client: HorsieApiClient = apiClient,

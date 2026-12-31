@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { HorsieApiClient, type Space } from "../api";
 import {
+  archivePage,
   deletePage,
   getPage,
   reopenPage,
@@ -293,6 +294,7 @@ describe("api/pages REST helpers", () => {
       client,
     );
     await reopenPage("pg-1", client);
+    await archivePage("pg-1", client);
     await deletePage("pg-1", client);
     await sendPageQaMessage("sess-1", "[Re: Overview]\nQuestion?", client);
 
@@ -317,8 +319,9 @@ describe("api/pages REST helpers", () => {
       }),
     });
     expect(calls[3]).toMatchObject({ url: "/api/v1/pages/pg-1/reopen", method: "POST" });
-    expect(calls[4]).toMatchObject({ url: "/api/v1/pages/pg-1", method: "DELETE" });
-    expect(calls[5]).toMatchObject({
+    expect(calls[4]).toMatchObject({ url: "/api/v1/pages/pg-1/archive", method: "POST" });
+    expect(calls[5]).toMatchObject({ url: "/api/v1/pages/pg-1", method: "DELETE" });
+    expect(calls[6]).toMatchObject({
       url: "/api/v1/sessions/sess-1/messages",
       method: "POST",
       body: JSON.stringify({ text: "[Re: Overview]\nQuestion?" }),
