@@ -1,7 +1,7 @@
 import type { AppRoute } from "../state";
 import { ChatPlaceholder } from "./chat/ChatPlaceholder";
-import { CommsPlaceholder } from "./comms/CommsPlaceholder";
-import { InboxPlaceholder } from "./inbox/InboxPlaceholder";
+import { CommsView } from "./comms/CommsView";
+import { InboxView } from "./inbox/InboxView";
 import { IssuesPlaceholder } from "./kanban/IssuesPlaceholder";
 import { PagePlaceholder } from "./pages/PagePlaceholder";
 import { SettingsPlaceholder } from "./settings/SettingsPlaceholder";
@@ -28,9 +28,9 @@ export function FeatureView({ route }: { route: AppRoute }) {
     case "issues":
       return <IssuesPlaceholder spaceId={route.spaceId} issueId={route.issueId} />;
     case "comms":
-      return <CommsPlaceholder />;
+      return <CommsView />;
     case "inbox":
-      return <InboxPlaceholder />;
+      return <InboxView />;
     case "page":
       return <PagePlaceholder pageId={route.pageId} spaceId={route.spaceId} />;
     case "settings":
