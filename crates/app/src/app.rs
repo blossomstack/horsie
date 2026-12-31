@@ -12478,7 +12478,8 @@ impl TiApp {
                                                     .child(sender_name),
                                             )
                                         })
-                                        .when(show_recipient, |el| {
+                                        // User bubbles show no "→ @target" line (#HorsieDev/210); the body's @mentions name it.
+                                        .when(show_recipient && !is_user, |el| {
                                             el.child(
                                                 div()
                                                     .flex_shrink_0()

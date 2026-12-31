@@ -200,25 +200,30 @@ export function CommsMessageBubble({
   ) : null;
 
   if (isUser) {
+    // No visible "You → @target" line on the user's own bubbles; the target stays in the
+    // accessible name (and in the body's @mentions).
+    const ariaLabel = showRecipient
+      ? `Your message to ${recipientPillLabel(item)}`
+      : "Your message";
     return (
-      <div className="flex justify-end px-1">
+      <div role="group" aria-label={ariaLabel} className="flex justify-end px-1">
         <div className="flex max-w-[82%] flex-col items-end gap-1 sm:max-w-[74%]">
-          <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-            <span className="font-medium text-[var(--text-secondary)]">You</span>
-            {recipientControl}
-            {autoRouted && (
-              <span
-                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
-                title="Automatically routed by Horsie"
-              >
-                <Sparkles className="h-2.5 w-2.5 text-[var(--accent-text)]" />
-                Auto-routed
-              </span>
-            )}
-            {item.createdAt && (
-              <span className="tabular-nums">{formatRelativeTimestamp(item.createdAt)}</span>
-            )}
-          </div>
+          {(autoRouted || item.createdAt) && (
+            <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+              {autoRouted && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
+                  title="Automatically routed by Horsie"
+                >
+                  <Sparkles className="h-2.5 w-2.5 text-[var(--accent-text)]" />
+                  Auto-routed
+                </span>
+              )}
+              {item.createdAt && (
+                <span className="tabular-nums">{formatRelativeTimestamp(item.createdAt)}</span>
+              )}
+            </div>
+          )}
 
           <div className="w-full rounded-2xl rounded-tr-sm border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
             {displayBody && (
