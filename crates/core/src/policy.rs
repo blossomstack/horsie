@@ -509,15 +509,12 @@ fn evaluate_space_issues(
 }
 
 /// Auto mode off Unix (#HorsieDev/211): shell commands and file writes can't be judged by the
-/// Unix path policy, so they are denied; reads (secret-path check) need the user.
+/// Unix path policy, so they are denied. Reads keep the (component-based) secret-path check.
 fn non_unix_auto_outcome(call: &ToolCall) -> Option<RuleOutcome> {
     match call.name.as_str() {
         "bash" | "write" | "edit" => Some(RuleOutcome::Deny(format!(
             "'{}' is blocked in Auto mode on this OS: {NON_UNIX_PATH_POLICY_REASON}.",
             call.name
-        ))),
-        "read" => Some(RuleOutcome::AskUser(format!(
-            "Reading files needs confirmation in Auto mode on this OS: {NON_UNIX_PATH_POLICY_REASON}."
         ))),
         _ => None,
     }
@@ -3282,6 +3279,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_allows_workspace_writes_and_escalates_escape() {
         let ws = std::env::temp_dir().join(format!("ti-policy-test-{}", std::process::id()));
@@ -3314,6 +3312,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_bash_chaining_and_hard_denies() {
         let ws = std::env::temp_dir();
@@ -3387,6 +3386,7 @@ mod tests {
         evaluate_deterministic_with_context(PermissionMode::Auto, call, ToolRisk::Mutating, ws, ctx)
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_allows_space_memory_markdown_writes_and_blocks_escapes() {
         let ws = std::env::temp_dir().join("ti-policy-space-mem-test");
@@ -3466,6 +3466,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn auto_mode_allows_bot_memory_markdown_writes_and_blocks_escapes() {
         let ws = std::env::temp_dir().join("ti-policy-bot-mem-test");
@@ -3552,8 +3553,6 @@ mod tests {
                     other => panic!("'{name}' must be denied off Unix, got {other:?}"),
                 }
             }
-            let read = auto("read", json!({ "path": "a.txt" }), ToolRisk::ReadOnly);
-            assert!(matches!(read, RuleOutcome::AskUser(_)), "{read:?}");
             assert!(!is_read_only_bash_command("ls", &ws));
             assert!(!is_read_only_bash_command_for_bot("ls", &ws, &ws));
         } else {
@@ -3695,6 +3694,7 @@ mod tests {
         assert!(!has_glob_or_brace_metachar("[]"));
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn hard_deny_rm_is_quote_and_flag_order_aware() {
         let ws = std::env::temp_dir();
@@ -3885,6 +3885,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn custom_plugins_policy_auto_allows_own_skills_and_agents_and_gates_hooks_and_cross_scope() {
         let data_dir = std::env::temp_dir().join("ti-custom-plugins-policy-test");
@@ -4077,6 +4078,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn rejects_single_ampersand_background_chaining() {
         let ws = std::env::temp_dir();
@@ -4102,6 +4104,7 @@ mod tests {
         assert!(is_read_only_bash_command("ls && git status", &ws));
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn tightens_read_only_git_subcommands() {
         let ws = std::env::temp_dir();
@@ -4165,6 +4168,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn allows_widened_read_only_git_global_options_and_subcommands() {
         let ws = std::env::temp_dir();
@@ -4225,6 +4229,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn allows_read_only_system_inspection_and_blocks_mutations() {
         let ws = std::env::temp_dir();
@@ -4302,6 +4307,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[test]
     fn allows_plain_read_only_curl_get_and_blocks_mutating_or_file_flags() {
         let ws = std::env::temp_dir();

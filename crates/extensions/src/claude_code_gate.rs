@@ -5401,6 +5401,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)] // Unix-only: asserts the gate's allows; off Unix it fails closed (#HorsieDev/211, see gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix)
     #[tokio::test]
     async fn maintainer_full_auto_blocks_workspace_space_memory_and_ti_state_but_allows_own_bot_dir()
     {
@@ -6337,6 +6338,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: asserts the gate's allows; off Unix it fails closed (#HorsieDev/211, see gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix)
     #[tokio::test]
     async fn regular_session_allows_readonly_protected_refs_dev_null_sinks_and_cd_relative_workspace_paths()
     {
@@ -7400,6 +7402,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: needs a Write that reaches the approval prompt; off Unix the gate blocks it first (#HorsieDev/211)
     #[tokio::test]
     async fn server_side_approval_timeout_returns_clear_error_and_clears_pending() {
         let dir = make_temp_dir("horsie-gate-timeout-test");
