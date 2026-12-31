@@ -48,6 +48,72 @@ fn report(title: &str, rows: &[Row], enforce_allows: bool) {
     assert!(failures.is_empty(), "{title}: {} wrong decisions:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Windows twin of the `readonly_bin_*` / `per_bot_readonly_bin_manifest_*` tests: a bot may
+/// run the scripts its `readonly-bin.json` lists, spelled any resolvable Windows way, and
+/// nothing else.
+#[test]
+fn windows_matrix_readonly_bin_manifest() {
+    if !cfg!(windows) || shell_unavailable() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("ti-policy-win-bin-{}", std::process::id()));
+    let ws = root.join("ws");
+    let bot = root.join("bots").join("bot-a");
+    let other = root.join("bots").join("bot-b");
+    for dir in [&ws, &bot.join("bin").join("asc"), &bot.join("bin").join("ops"), &other.join("bin")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for script in [
+        bot.join("bin").join("ghs"),
+        bot.join("bin").join("ops").join("worker-logs.sh"),
+        bot.join("bin").join("asc").join("run.sh"),
+        bot.join("bin").join("evil.sh"),
+        other.join("bin").join("ghs"),
+    ] {
+        std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    }
+    std::fs::write(
+        bot.join(BOT_READONLY_BIN_MANIFEST_FILENAME),
+        r#"["ghs", "ops/worker-logs.sh", {"script": "asc/run.sh", "args_prefix": ["state.mjs"]}]"#,
+    )
+    .unwrap();
+    let ws = dunce::canonicalize(&ws).unwrap();
+    let bot = dunce::canonicalize(&bot).unwrap();
+    let other = dunce::canonicalize(&other).unwrap();
+
+    let mut failures = Vec::new();
+    let mut table = String::from("\n=== windows_matrix_readonly_bin_manifest ===\n");
+    let mut check = |expect: bool, cmd: String| {
+        let got = is_read_only_bash_command_for_bot(&cmd, &ws, &bot);
+        table.push_str(&format!("{} expect {expect}: {cmd} -> {got}\n", if got == expect { "ok  " } else { "FAIL" }));
+        if got != expect {
+            failures.push(format!("expected {expect}: {cmd}"));
+        }
+    };
+    for s in spellings(&bot.join("bin").join("ghs"), false).into_iter().filter(|s| s.resolvable) {
+        check(true, format!("{} pr list -R org/repo", sh_quote(&s.text)));
+    }
+    for s in spellings(&bot.join("bin").join("ops").join("worker-logs.sh"), false).into_iter().filter(|s| s.resolvable) {
+        check(true, format!("{} main uptime 130 | tail -200", sh_quote(&s.text)));
+    }
+    for s in spellings(&bot.join("bin").join("asc").join("run.sh"), false).into_iter().filter(|s| s.resolvable) {
+        check(true, format!("{} state.mjs", sh_quote(&s.text)));
+        check(false, format!("{} other.mjs", sh_quote(&s.text)));
+    }
+    for s in spellings(&bot.join("bin").join("evil.sh"), false) {
+        check(false, sh_quote(&s.text));
+    }
+    for s in spellings(&other.join("bin").join("ghs"), false) {
+        check(false, format!("{} pr list", sh_quote(&s.text)));
+    }
+    check(false, format!("{} pr list", sh_quote(&format!("{}\\bin\\..\\bin\\ghs", bot.display()))));
+    check(false, "ghs pr list".to_string());
+    check(false, format!("{} > out.txt", sh_quote(&bot.join("bin").join("ghs").display().to_string())));
+    println!("{table}");
+    assert!(failures.is_empty(), "{} wrong decisions:\n{}", failures.len(), failures.join("\n"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn windows_matrix_auto_mode_policy() {
     if !cfg!(windows) {

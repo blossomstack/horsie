@@ -4356,6 +4356,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix-only: uses `/path/to/repo`, which Git Bash maps into the Git for Windows root in Program Files, a sensitive dir (#HorsieDev/214)
     fn allows_widened_read_only_git_global_options_and_subcommands() {
         let ws = std::env::temp_dir();
 
@@ -4416,6 +4417,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix-only: allows `df -h /`; under Git Bash `/` is the Git for Windows root in Program Files, a sensitive dir. Windows twins: policy_windows_matrix.rs (#HorsieDev/214)
     fn allows_read_only_system_inspection_and_blocks_mutations() {
         let ws = std::env::temp_dir();
 
@@ -4655,6 +4657,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix-only: uses `git -C /repo`, which Git Bash maps into the Git for Windows root in Program Files, a sensitive dir (#HorsieDev/214)
     fn read_only_pipelines_allow_safe_chains_and_reject_unsafe_stages() {
         let ws = std::env::temp_dir();
 
@@ -4717,6 +4720,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twin: windows_matrix_readonly_bin_manifest (#HorsieDev/214)
     fn per_bot_readonly_bin_manifest_enforces_strict_isolation_and_canonicalization() {
         let base = std::env::temp_dir().join(format!(
             "horsie-ro-bin-test-{}-{}",
@@ -4904,6 +4908,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twin: windows_matrix_readonly_bin_manifest (#HorsieDev/214)
     fn readonly_bin_manifest_supports_clean_subdirs_and_rejects_symlinks_and_traversals() {
         // Validation of manifest entry names.
         for valid in ["ghs", "ops/worker-logs.sh", "ops/nested/web-timing.sh"] {
@@ -5024,6 +5029,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twin: windows_matrix_readonly_bin_manifest (#HorsieDev/214)
     fn readonly_bin_arg_pinned_entries_validate_and_match_strictly() {
         // Validation of arg-pinned JSON entries (fail-closed on invalid shapes/tokens).
         assert_eq!(

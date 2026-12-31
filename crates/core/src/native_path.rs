@@ -147,9 +147,12 @@ pub fn windows_text_to_native(raw: &str, syntax: PathSyntax, mounts: &MsysMounts
                 second.to_ascii_lowercase().as_str(),
                 "null" | "zero" | "random" | "urandom" | "stdin" | "stdout" | "stderr" | "tty" | "fd"
             );
-            match (&mounts.root, harmless) {
-                (Some(root), true) => WinPath::Path(join_root(root, posix)),
-                _ => WinPath::Unresolvable(raw.to_string()),
+            // `/dev/null`, `/dev/stdout`, ...: Windows' `NUL` device (a reserved name in every
+            // directory), so they stay harmless relative paths.
+            if harmless {
+                WinPath::Path("NUL".to_string())
+            } else {
+                WinPath::Unresolvable(raw.to_string())
             }
         }
         "tmp" => match &mounts.tmp {
@@ -292,6 +295,59 @@ pub fn comparable(path: &Path) -> PathBuf {
     PathBuf::from(windows_case_key(&folded.to_string_lossy()))
 }
 
+/// Windows: the words of shell text `raw` with quotes removed but every backslash kept, i.e.
+/// read the way a native `C:\x` path pasted unquoted looks rather than the way bash parses it.
+/// The gate checks these as extra path candidates (#HorsieDev/214).
+pub fn backslash_kept_words(raw: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                cur.push('\\');
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (None, c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`') => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Windows: one more reading of an absolute `X:\...` word whose backslashes may each be a path
+/// separator (a native path) or a bash escape (`b\in` = `bin`): a backslash counts as a
+/// separator when the path before it is an existing directory, as an escape otherwise. `None`
+/// for other words or when the reading is the word itself.
+pub fn fs_guided_backslash_reading(word: &str) -> Option<String> {
+    if !is_drive_prefix(word) || !word.contains('\\') {
+        return None;
+    }
+    let mut parts = word.split('\\');
+    let mut cur = parts.next()?.to_string();
+    for part in parts {
+        let dir = if cur.ends_with(':') { format!("{cur}\\") } else { cur.clone() };
+        if part.is_empty() || Path::new(&dir).is_dir() {
+            cur.push('\\');
+        }
+        cur.push_str(part);
+    }
+    (cur != word).then_some(cur)
+}
+
 /// `true` if `word` is an absolute path. Unix: starts with `/`. Windows also accepts `\` and
 /// drive-prefixed words (`C:`, which includes drive-relative ones).
 pub fn word_is_absolute(word: &str) -> bool {
@@ -396,12 +452,13 @@ mod tests {
         assert_eq!(sh("/usr/bin/sh"), p(r"C:\Program Files\Git\usr\bin\sh"));
         assert_eq!(sh("/bin/sh"), p(r"C:\Program Files\Git\usr\bin\sh"));
         assert_eq!(sh("/"), p(r"C:\Program Files\Git\"));
-        assert_eq!(sh("/dev/null"), p(r"C:\Program Files\Git\dev\null"));
+        assert_eq!(sh("/dev/null"), p("NUL"));
+        assert_eq!(sh("/dev/fd/3"), p("NUL"));
         for raw in ["/proc/self/cwd/../x", "/proc/1/root", "/cygdrive", "/dev/sda", "/dev/shm/x"] {
             assert!(matches!(sh(raw), WinPath::Unresolvable(_)), "{raw}");
         }
         let no_git = MsysMounts::default();
-        for raw in ["/etc/profile", "/tmp/x", "/dev/null"] {
+        for raw in ["/etc/profile", "/tmp/x"] {
             assert!(matches!(
                 windows_text_to_native(raw, PathSyntax::ShellWord, &no_git),
                 WinPath::Unresolvable(_)
@@ -434,6 +491,16 @@ mod tests {
             WinPath::DriveRelative { drive: 'C', rest: "settings.json".into() }
         );
         assert_eq!(sh("d:"), WinPath::DriveRelative { drive: 'D', rest: String::new() });
+    }
+
+    #[test]
+    fn backslash_kept_words_keep_native_paths() {
+        assert_eq!(
+            backslash_kept_words(r#"cat C:\Users\me/b\in/x 'a b' "C:\q" > ..\..\s; ls"#),
+            vec!["cat", r"C:\Users\me/b\in/x", "a b", r"C:\q", r"..\..\s", "ls"]
+        );
+        assert_eq!(fs_guided_backslash_reading("relative\\x"), None);
+        assert_eq!(fs_guided_backslash_reading("C:/x"), None);
     }
 
     #[test]
@@ -493,5 +560,14 @@ mod tests {
         assert_eq!(to_native(wd, "/c/x", PathSyntax::ShellWord), PathBuf::from(r"C:\x"));
         assert_eq!(native_from_os(Path::new(r"\\?\C:\x")), PathBuf::from(r"C:\x"));
         assert!(is_unresolvable(&native_from_os(Path::new(r"\\?\UNC\s\x"))));
+
+        let t = dunce::canonicalize(std::env::temp_dir()).unwrap().join(format!("np-{}", std::process::id()));
+        std::fs::create_dir_all(t.join("bin").join("ops")).unwrap();
+        let word = format!(r"{}\b\in\ops\x.sh", t.display());
+        assert_eq!(
+            fs_guided_backslash_reading(&word),
+            Some(format!(r"{}\bin\ops\x.sh", t.display()))
+        );
+        let _ = std::fs::remove_dir_all(&t);
     }
 }

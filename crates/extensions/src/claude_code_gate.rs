@@ -45,8 +45,8 @@ use horsie_core::policy::{
     split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
 };
 use horsie_core::native_path::{
-    is_unresolvable, is_windows_unparsed_shell, program_basename, word_has_separator,
-    word_is_absolute,
+    backslash_kept_words, fs_guided_backslash_reading, is_unresolvable,
+    is_windows_unparsed_shell, program_basename, word_has_separator, word_is_absolute,
 };
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
@@ -427,6 +427,27 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
     ))
 }
 
+/// Windows: path-looking words of `raw_cmd` read with their backslashes kept, plus the
+/// filesystem-guided reading of each (see `native_path`). Empty elsewhere.
+fn windows_backslash_readings(raw_cmd: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for word in backslash_kept_words(raw_cmd) {
+        // `--flag=C:\x`, `-C<path>`.
+        let value = match word.split_once('=') {
+            Some((_, v)) if word.starts_with('-') => v.to_string(),
+            _ => word,
+        };
+        if word_has_separator(&value) {
+            out.extend(fs_guided_backslash_reading(&value));
+            out.push(value);
+        }
+    }
+    out
+}
+
 /// Commands that run their arguments as another command (`env cmd /c`, `xargs pwsh`, `find
 /// -exec cmd`): the word after them is in command position too.
 const COMMAND_WRAPPERS: &[&str] = &[
@@ -793,6 +814,7 @@ fn evaluate_maintainer_tool_call(
             for token in path_args
                 .into_iter()
                 .chain(extract_path_candidates(raw_cmd, store.data_dir()))
+                .chain(windows_backslash_readings(raw_cmd))
             {
                 let candidate = resolve_path(effective_cwd, &token);
                 if is_other_space_or_bot_path_with_mode(store, bot, &candidate, access_mode) {
@@ -1050,6 +1072,7 @@ fn evaluate_regular_session_bash(
         for token in ro_path_args
             .into_iter()
             .chain(extract_path_candidates(raw_cmd, store.data_dir()))
+            .chain(windows_backslash_readings(raw_cmd))
         {
             let candidate = resolve_path(effective_cwd, &token);
             if is_foreign_bot_bin_or_ancestor_path(store, session_id, &candidate, access_mode) {
@@ -1610,7 +1633,10 @@ fn evaluate_regular_session_bash_inner(
                     .filter_map(|w| w.win_alt.as_deref())
                     .chain(parsed.redirs.iter().filter_map(|r| r.target_win_alt.as_deref()));
                 for alt in alts {
-                    foreign_check_tokens.extend(expand_shell_vars(alt, vars, home, data_dir_str));
+                    for expanded in expand_shell_vars(alt, vars, home, data_dir_str) {
+                        foreign_check_tokens.extend(fs_guided_backslash_reading(&expanded));
+                        foreign_check_tokens.push(expanded);
+                    }
                 }
             };
             if let Some(stages) = &analyzed_stages {
@@ -5320,6 +5346,15 @@ fn push_windows_word_candidates(
         } else {
             expanded
         };
+        if candidate.contains(char::is_whitespace) && !word_is_absolute(&candidate) {
+            // Data such as `printf '-n ../x\n'`; its parts are checked by the text extractor.
+            continue;
+        }
+        if let Some(guided) = fs_guided_backslash_reading(&candidate) {
+            if !out.iter().any(|existing| existing == &guided) {
+                out.push(guided);
+            }
+        }
         if (word_has_separator(&candidate) || candidate == "..")
             && !out.iter().any(|existing| existing == &candidate)
         {
@@ -5497,7 +5532,12 @@ fn extract_path_candidates_with_vars(
     // Windows: the same words with backslashes kept where bash keeps them, plus paths attached
     // to short flags (`-oC:\x`) and `\`-separated relative paths.
     if cfg!(windows) {
-        for word in windows_quote_aware_words(raw_cmd) {
+        // A quoted string with spaces is data, not one path (the split above covers its parts),
+        // unless it is an absolute path (`'C:\Users\John Smith\...'`).
+        for word in windows_quote_aware_words(raw_cmd)
+            .into_iter()
+            .filter(|w| !w.contains(char::is_whitespace) || word_is_absolute(w))
+        {
             for expanded in expand_shell_vars(&word, vars, &home, &data_dir_str) {
                 let mut push = |s: &str| {
                     if !s.is_empty() && !out.iter().any(|existing| existing == s) {
@@ -5694,7 +5734,16 @@ mod tests {
     }
 
     async fn run_hook_script(script: &Path, stdin_bytes: &[u8]) -> (i32, String, String) {
-        let mut child = tokio::process::Command::new(script)
+        // Windows can't exec a `.sh`; Claude Code runs hooks there through Git Bash.
+        let mut command = match horsie_core::git_bash::git_bash() {
+            Some(git_bash) if cfg!(windows) => {
+                let mut c = tokio::process::Command::new(&git_bash.bash);
+                c.arg(script);
+                c
+            }
+            _ => tokio::process::Command::new(script),
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5712,6 +5761,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)] // Unix-only: allows `df -h /`; under Git Bash `/` is the Git for Windows root in Program Files, a sensitive dir. Windows twin: windows_matrix_maintainer (#HorsieDev/214)
     #[tokio::test]
     async fn maintainer_full_auto_blocks_workspace_space_memory_and_ti_state_but_allows_own_bot_dir()
     {
@@ -6513,6 +6563,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn maintainer_gate_allows_readonly_pipelines_and_own_manifest_bin_and_blocks_escalation() {
         let dir = make_temp_dir("ti-cc-gate-ro-pipelines-bin");
@@ -6638,6 +6689,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_allows_readonly_protected_refs_dev_null_sinks_and_cd_relative_workspace_paths()
     {
@@ -6890,6 +6942,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_restricts_bot_bin_exec_and_reads_strictly_to_own_space_bot() {
         let dir = make_temp_dir("ti-cc-gate-cross-space-bin");
@@ -7125,6 +7178,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_blocks_param_expansion_export_env_read_herestring_short_flag_rel_and_unknown_cd()
     {
@@ -7230,6 +7284,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_allows_readonly_sed_bare_export_tracking_heredocs_and_compound_own_bin()
     {
@@ -7493,6 +7548,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn maintainer_gate_enforces_arg_pinned_readonly_bin_entries() {
         let dir = make_temp_dir("ti-cc-gate-arg-pinned-ro-bin");
@@ -7763,6 +7819,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_allows_readonly_cd_own_bin_verify_cmds_and_blocks_bypasses() {
         let dir = make_temp_dir("horsie-gate-ro-verify");
@@ -8376,6 +8433,7 @@ mod tests {
     }
 
     /// Regression tests for `#HorsieDev/180` (S-1..S-8 shell/path bypasses).
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_blocks_symlink_cd_glob_expansion_and_traversal_bypasses() {
         let dir = make_temp_dir("ti-cc-gate-s180");
