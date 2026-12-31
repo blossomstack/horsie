@@ -362,7 +362,29 @@ pub fn backslash_kept_words(raw: &str) -> Vec<String> {
 pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
-    let mut chars = raw.chars().peekable();
+    let all: Vec<char> = raw.chars().collect();
+    let mut idx = 0;
+    // `$'...'` (ANSI-C quoting) decodes to its text; `$"..."` is a double-quoted string.
+    let mut cleaned = String::with_capacity(raw.len());
+    while idx < all.len() {
+        if all[idx] == '$' && all.get(idx + 1) == Some(&'\'') {
+            if let Some((text, next)) = ansi_c_quoted(&all, idx + 1) {
+                // Re-quote as a plain single-quoted string (`'` inside becomes `'\''`).
+                cleaned.push('\'');
+                cleaned.push_str(&text.replace('\'', "'\\''"));
+                cleaned.push('\'');
+                idx = next;
+                continue;
+            }
+        }
+        if all[idx] == '$' && all.get(idx + 1) == Some(&'"') {
+            idx += 1;
+            continue;
+        }
+        cleaned.push(all[idx]);
+        idx += 1;
+    }
+    let mut chars = cleaned.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
@@ -480,7 +502,11 @@ fn is_drive_word(word: &str) -> bool {
 /// `/`. Windows also splits on `\`, lower-cases, and drops `.exe`/`.com`.
 pub fn program_basename(word: &str) -> std::borrow::Cow<'_, str> {
     if cfg!(windows) {
-        let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let base = if is_drive_prefix(base) { &base[2..] } else { base };
+        // Win32 drops a `:stream` suffix and trailing dots/spaces: `cmd.exe.` runs cmd.exe.
+        let base = base.split(':').next().unwrap_or(base);
+        let base = windows_case_key(base.trim_end_matches(['.', ' ']));
         let base = base
             .strip_suffix(".exe")
             .or_else(|| base.strip_suffix(".com"))
@@ -492,6 +518,95 @@ pub fn program_basename(word: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Decodes a bash ANSI-C quoted string `$'...'`. `chars[start]` is the opening `'` (after the
+/// `$`). Returns the decoded text and the index just past the closing `'`, or `None` when it
+/// is unterminated. Used on Windows so `$'cmd'` is seen as `cmd` (#HorsieDev/214).
+pub fn ansi_c_quoted(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut i = start + 1;
+    let hex = |chars: &[char], i: &mut usize, max: usize| -> Option<u32> {
+        let mut v = 0u32;
+        let mut n = 0;
+        while n < max && *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+            v = v * 16 + chars[*i].to_digit(16)?;
+            *i += 1;
+            n += 1;
+        }
+        (n > 0).then_some(v)
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            return Some((out, i + 1));
+        }
+        if c != '\\' || i + 1 >= chars.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let e = chars[i + 1];
+        i += 2;
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            'e' | 'E' => out.push('\u{1b}'),
+            'f' => out.push('\u{c}'),
+            'v' => out.push('\u{b}'),
+            'x' => out.extend(hex(chars, &mut i, 2).and_then(char::from_u32)),
+            'u' => out.extend(hex(chars, &mut i, 4).and_then(char::from_u32)),
+            'U' => out.extend(hex(chars, &mut i, 8).and_then(char::from_u32)),
+            'c' => i += 1,
+            '0'..='7' => {
+                let mut v = e.to_digit(8).unwrap_or(0);
+                let mut n = 1;
+                while n < 3 && i < chars.len() && chars[i].is_digit(8) {
+                    v = v * 8 + chars[i].to_digit(8).unwrap_or(0);
+                    i += 1;
+                    n += 1;
+                }
+                out.extend(char::from_u32(v));
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Windows: a reason when a command's words could run a command line the policy can't parse:
+/// a Windows shell or launcher (by name, path, or a copy of its binary), a `.bat`/`.cmd` file
+/// (run through cmd.exe), or `alias` / `enable` / `hash -p`, which can rename any program.
+///
+/// EXTRA PROTECTION ONLY, not a security boundary: a renamed copy of cmd.exe made in ways not
+/// caught here still runs. The boundary is the path policy, which judges every path a command
+/// names regardless of the program.
+pub fn windows_shell_escape_hatch<S: AsRef<str>>(words: &[S]) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    for (idx, word) in words.iter().enumerate() {
+        for token in word.split_whitespace() {
+            if is_windows_unparsed_shell(token) {
+                return Some(format!("'{token}' runs commands Horsie's policy can't check"));
+            }
+            let trimmed = token.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+            if trimmed.ends_with(".bat") || trimmed.ends_with(".cmd") {
+                return Some(format!("'{token}' is a batch file, which runs through cmd.exe"));
+            }
+        }
+        let base = program_basename(word);
+        let rebinds = matches!(base.as_ref(), "alias" | "enable" | "unalias")
+            || (base == "hash" && words[idx + 1..].iter().any(|w| w.starts_with("-p")));
+        if rebinds {
+            return Some(format!("'{word}' can rename programs, which Horsie's policy can't follow"));
+        }
+    }
+    None
+}
+
 /// Windows programs whose arguments are their own shell or script language, which the gate
 /// does not parse (PowerShell stays blocked, #HorsieDev/214).
 pub const WINDOWS_UNPARSED_SHELLS: &[&str] = &[
@@ -500,6 +615,9 @@ pub const WINDOWS_UNPARSED_SHELLS: &[&str] = &[
     // Launchers that run a command line the gate would have to parse.
     "forfiles", "schtasks", "wmic", "runas", "mintty", "cygstart", "msiexec", "explorer",
     "conhost",
+    // Environment/registry writers: an agent could point CLAUDE_CODE_GIT_BASH_PATH or PATH at
+    // its own shell for the next start (F3).
+    "setx", "reg", "regedit", "regini",
 ];
 
 /// `true` on Windows when `word` names one of [`WINDOWS_UNPARSED_SHELLS`].

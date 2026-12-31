@@ -648,16 +648,14 @@ fn evaluate_bash(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
 
     // Windows: cmd, PowerShell and other launchers run command lines this policy can't parse
     // (`cmd //c "rd /s /q C:\"`), so any mention needs the user (#HorsieDev/214).
+    // Extra protection only (see `windows_shell_escape_hatch`): check the bash reading
+    // (`c\md` is `cmd`, `$'cmd'` is `cmd`) and the backslash-kept one.
     if cfg!(windows) {
-        let words = crate::native_path::backslash_kept_words(raw_cmd);
-        if let Some(shell) = words
-            .iter()
-            .flat_map(|w| w.split_whitespace())
-            .find(|t| crate::native_path::is_windows_unparsed_shell(t))
-        {
-            return RuleOutcome::AskUser(format!(
-                "'{shell}' runs commands Horsie's policy can't check; it needs your approval"
-            ));
+        for keep in [false, true] {
+            let words = crate::native_path::shell_words(raw_cmd, keep);
+            if let Some(reason) = crate::native_path::windows_shell_escape_hatch(&words) {
+                return RuleOutcome::AskUser(format!("{reason}; it needs your approval"));
+            }
         }
     }
 

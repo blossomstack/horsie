@@ -468,6 +468,38 @@ fn windows_unparsed_shell_in_stage(
         {
             return Some(word.text.clone());
         }
+        // A reference to a shell's binary anywhere (`cp /c/Windows/System32/cmd.exe x.exe`,
+        // `"$COMSPEC"`): copying or renaming it would get around the name check.
+        let references_binary = expansions.iter().any(|t| {
+            is_windows_unparsed_shell(t)
+                && (word_has_separator(t) || {
+                    let l = t.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+                    l.ends_with(".exe") || l.ends_with(".com")
+                })
+        });
+        // In command position: a batch file (runs via cmd.exe) or a builtin that renames
+        // programs (`alias`, `enable`, `hash -p`). Extra protection only, see
+        // `native_path::windows_shell_escape_hatch`.
+        let escape_hatch = (command_position || wrapper_seen)
+            && expansions.iter().any(|t| {
+                let rest: Vec<&str> = std::iter::once(t.as_str())
+                    .chain(
+                        stage
+                            .words
+                            .iter()
+                            .skip_while(|w| !std::ptr::eq(*w, word))
+                            .skip(1)
+                            .map(|w| w.text.as_str()),
+                    )
+                    .collect();
+                horsie_core::native_path::windows_shell_escape_hatch(&rest[..1]).is_some()
+                    || matches!(program_basename(t).as_ref(), "alias" | "enable" | "unalias")
+                    || (program_basename(t) == "hash"
+                        && rest[1..].iter().any(|w| w.starts_with("-p")))
+            });
+        if references_binary || escape_hatch {
+            return Some(word.text.clone());
+        }
         let base = program_basename(&word.text);
         next_is_script = shell_seen
             && word.text.starts_with('-')
@@ -2523,6 +2555,23 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                     *has_dynamic_exec = true;
                     text.push(ch);
                     *i += 1;
+                }
+                // Windows: decode ANSI-C quoting so `$'cmd'` is seen as `cmd` (#HorsieDev/214).
+                '$' if cfg!(windows) && *i + 1 < chars.len() && chars[*i + 1] == '\'' => {
+                    was_quoted = true;
+                    if !seen_eq {
+                        lhs_quoted = true;
+                    }
+                    match horsie_core::native_path::ansi_c_quoted(chars, *i + 1) {
+                        Some((decoded, next)) => {
+                            text.push_str(&decoded);
+                            *i = next;
+                        }
+                        None => {
+                            *has_dynamic_exec = true;
+                            *i = chars.len();
+                        }
+                    }
                 }
                 '$' if *i + 1 < chars.len() && chars[*i + 1] == '(' => {
                     has_unquoted_dollar = true;
@@ -5616,7 +5665,12 @@ fn extract_path_candidates_inner(
 
 fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
     let mut s = tok.to_string();
-    if !home.is_empty() {
+    if cfg!(windows) && !home.is_empty() {
+        // Boundary-aware, so `$HOMEDRIVE$HOMEPATH` isn't read as `$HOME` + `DRIVE`.
+        if let Some(replaced) = replace_shell_var(&s, "HOME", home) {
+            s = replaced;
+        }
+    } else if !home.is_empty() {
         s = s.replace("${HOME}", home).replace("$HOME", home);
     }
     if !data_dir.is_empty() {
@@ -5643,6 +5697,7 @@ fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
 /// Windows env vars holding paths that commands commonly build on.
 const WINDOWS_PATH_ENV_VARS: &[&str] = &[
     "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PROGRAMDATA", "ProgramData",
+    "COMSPEC", "ComSpec",
     "PUBLIC", "ALLUSERSPROFILE", "OneDrive", "HOMEDRIVE", "HOMEPATH", "SYSTEMDRIVE",
     "SystemDrive", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir",
 ];
