@@ -143,6 +143,7 @@ impl PiAgentRuntime {
         history: &mut Vec<Message>,
         stdin: &mut ChildStdin,
         command_seq: &mut u64,
+        pending_steer_prompts: &mut HashSet<String>,
     ) -> bool {
         if self.is_waiting_for_input(session_id) {
             return false;
@@ -156,13 +157,19 @@ impl PiAgentRuntime {
                 .await;
         }
         *command_seq += 1;
-        let steer_cmd = encode_rpc_steer_command(&format!("ti-steer-{}", *command_seq), &steered);
-        if let Err(err) = write_jsonl_line(stdin, &steer_cmd).await {
-            tracing::warn!(
-                session_id = %session_id,
-                error = %err,
-                "failed to write rpc steer command to pi stdin"
-            );
+        let cmd_id = format!("ti-steer-{}", *command_seq);
+        let steer_cmd = encode_rpc_steer_command(&cmd_id, &steered);
+        match write_jsonl_line(stdin, &steer_cmd).await {
+            Ok(()) => {
+                pending_steer_prompts.insert(cmd_id);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "failed to write rpc steer prompt command to pi stdin"
+                );
+            }
         }
         true
     }
@@ -886,6 +893,11 @@ impl AgentRuntime for PiAgentRuntime {
         let mut got_agent_end = false;
         let mut final_stop_reason = StopReason::EndTurn;
         let mut interrupted = false;
+        // Tracks in-flight steered `prompt` commands (`streamingBehavior: "steer"`) whose RPC
+        // `response` has not yet arrived, plus whether `agent_settled` from the previous run
+        // arrived while waiting for those responses.
+        let mut pending_steer_prompts: HashSet<String> = HashSet::new();
+        let mut settled_while_pending_steer = false;
 
         while early_exit.is_none() {
             // Do NOT clear `line_buf` before `select!`: `AsyncBufReadExt::read_until` is only
@@ -896,9 +908,15 @@ impl AgentRuntime for PiAgentRuntime {
                     interrupted = true;
                     break;
                 }
-                _ = steer_notify.notified(), if !self.is_waiting_for_input(&session_id) => {
-                    self.drain_and_steer(&session_id, history, &mut stdin, &mut command_seq)
-                        .await;
+                _ = steer_notify.notified() => {
+                    self.drain_and_steer(
+                        &session_id,
+                        history,
+                        &mut stdin,
+                        &mut command_seq,
+                        &mut pending_steer_prompts,
+                    )
+                    .await;
                     continue;
                 }
                 res = stdout_reader.read_until(b'\n', &mut line_buf) => {
@@ -975,26 +993,53 @@ impl AgentRuntime for PiAgentRuntime {
                             }
                         }
                     } else if command == "prompt" {
+                        let resp_id = event.get("id").and_then(Value::as_str);
+                        let is_steer_prompt = resp_id
+                            .map(|id| pending_steer_prompts.remove(id))
+                            .unwrap_or(false);
+                        let disposition = event
+                            .get("data")
+                            .and_then(|d| d.get("disposition"))
+                            .and_then(Value::as_str);
+
                         if !success {
                             let err_msg = event
                                 .get("error")
                                 .and_then(Value::as_str)
                                 .unwrap_or("Pi RPC prompt command failed.")
                                 .to_string();
-                            self.emit(AgentEvent::Error {
-                                session_id: session_id.clone(),
-                                message: err_msg,
-                            })
-                            .await;
-                            final_stop_reason = StopReason::Error;
-                            got_settled = true;
-                            break;
-                        } else if event
-                            .get("data")
-                            .and_then(|d| d.get("disposition"))
-                            .and_then(Value::as_str)
-                            == Some("handled")
-                        {
+                            if is_steer_prompt && !settled_while_pending_steer {
+                                tracing::warn!(
+                                    session_id = %session_id,
+                                    error = %err_msg,
+                                    "pi rpc steer prompt command returned error while run active"
+                                );
+                            } else {
+                                self.emit(AgentEvent::Error {
+                                    session_id: session_id.clone(),
+                                    message: err_msg,
+                                })
+                                .await;
+                                final_stop_reason = StopReason::Error;
+                                if !is_steer_prompt || pending_steer_prompts.is_empty() {
+                                    got_settled = true;
+                                    break;
+                                }
+                            }
+                        } else if is_steer_prompt {
+                            if disposition == Some("started") {
+                                // Steered prompt started a follow-up run after the previous run
+                                // settled; keep reading until this new run settles.
+                                settled_while_pending_steer = false;
+                            } else if settled_while_pending_steer
+                                && pending_steer_prompts.is_empty()
+                            {
+                                // Previous run already settled and no steered prompt started a new
+                                // run (e.g. handled by an extension command/input hook).
+                                got_settled = true;
+                                break;
+                            }
+                        } else if disposition == Some("handled") {
                             got_settled = true;
                             break;
                         }
@@ -1281,8 +1326,14 @@ impl AgentRuntime for PiAgentRuntime {
 
                     // Fallback steering drain in case a pending message was queued without a
                     // steer notification.
-                    self.drain_and_steer(&session_id, history, &mut stdin, &mut command_seq)
-                        .await;
+                    self.drain_and_steer(
+                        &session_id,
+                        history,
+                        &mut stdin,
+                        &mut command_seq,
+                        &mut pending_steer_prompts,
+                    )
+                    .await;
                 }
                 "extension_ui_request" => {
                     match self
@@ -1302,6 +1353,14 @@ impl AgentRuntime for PiAgentRuntime {
                                     "failed to write extension_ui_response to pi stdin"
                                 );
                             }
+                            self.drain_and_steer(
+                                &session_id,
+                                history,
+                                &mut stdin,
+                                &mut command_seq,
+                                &mut pending_steer_prompts,
+                            )
+                            .await;
                         }
                         Ok(None) => {}
                         Err(AgentError::Interrupted) => {
@@ -1322,6 +1381,14 @@ impl AgentRuntime for PiAgentRuntime {
                                 });
                                 let _ = write_jsonl_line(&mut stdin, &cancel_resp).await;
                             }
+                            self.drain_and_steer(
+                                &session_id,
+                                history,
+                                &mut stdin,
+                                &mut command_seq,
+                                &mut pending_steer_prompts,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -1342,6 +1409,18 @@ impl AgentRuntime for PiAgentRuntime {
                         .unwrap_or(false);
                     if aborted {
                         final_stop_reason = StopReason::Interrupted;
+                    }
+
+                    // If a mid-turn steered `prompt` is still awaiting its RPC `response`, do not
+                    // exit on the previous run's `agent_settled`: Pi may have already become idle
+                    // (or been emitting `agent_settled`) and will start a follow-up run once it
+                    // processes the steered `prompt`.
+                    if !pending_steer_prompts.is_empty()
+                        && !aborted
+                        && final_stop_reason != StopReason::Error
+                    {
+                        settled_while_pending_steer = true;
+                        continue;
                     }
 
                     // If steering messages arrived right as the run settled, send a follow-up prompt.
@@ -1651,20 +1730,29 @@ fn encode_rpc_prompt_command(id: &str, messages: &[Message]) -> Value {
     }
 }
 
+/// Encodes a mid-turn steer message as a Pi RPC `prompt` command with
+/// `streamingBehavior: "steer"`.
+///
+/// Using `type: "prompt"` with `streamingBehavior: "steer"` instead of bare `type: "steer"`
+/// avoids silent message loss when a mid-turn steer races with `agent_settled`: Pi queues it
+/// as a steer if still streaming, defers it during `_isEmittingAgentSettled`, and starts a new
+/// run (`disposition: "started"`) if already idle.
 fn encode_rpc_steer_command(id: &str, messages: &[Message]) -> Value {
     let (text, images) = extract_user_text_and_images(messages);
     if images.is_empty() {
         json!({
             "id": id,
-            "type": "steer",
+            "type": "prompt",
             "message": text,
+            "streamingBehavior": "steer",
         })
     } else {
         json!({
             "id": id,
-            "type": "steer",
+            "type": "prompt",
             "message": text,
             "images": images,
+            "streamingBehavior": "steer",
         })
     }
 }
@@ -2496,11 +2584,12 @@ done
 
         // Mock Pi script:
         // 1. On `prompt`, starts a tool call (`tool_execution_start`) and then BLOCKS reading
-        //    stdin until it receives a `{"type":"steer",...}` command.
-        // 2. Only AFTER receiving `steer` does it emit `tool_execution_end`, final assistant
-        //    message, `agent_end`, and `agent_settled`.
-        // If `PiAgentRuntime` waited for `tool_execution_end` before draining and writing `steer`,
-        // this test would deadlock and time out.
+        //    stdin until it receives a `{"type":"prompt",...,"streamingBehavior":"steer",...}`
+        //    command.
+        // 2. Only AFTER receiving the steered prompt does it emit `tool_execution_end`, final
+        //    assistant message, `agent_end`, and `agent_settled`.
+        // If `PiAgentRuntime` waited for `tool_execution_end` before draining and writing the
+        // steered prompt, this test would deadlock and time out.
         let script = format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -2515,12 +2604,12 @@ while IFS= read -r line; do
       printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
       printf '%s\n' '{{"type":"tool_execution_start","toolCallId":"call_slow","toolName":"bash","args":{{"command":"sleep 5"}}}}'
       printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"call_slow","name":"bash","arguments":{{"command":"sleep 5"}}}}],"stopReason":"toolUse"}}}}'
-      # Block until a mid-turn `steer` command arrives on stdin BEFORE emitting tool_execution_end.
+      # Block until a mid-turn steered `prompt` command arrives on stdin BEFORE emitting tool_execution_end.
       while IFS= read -r steer_line; do
         case "$steer_line" in
-          *'"type":"steer"'*)
+          *'"type":"prompt"'*'"streamingBehavior":"steer"'*|*'"streamingBehavior":"steer"'*'"type":"prompt"'*)
             printf '%s\n' "$steer_line" >> "{steer_log}"
-            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"steer","success":true,"data":{{"disposition":"queued"}}}}'
+            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"queued"}}}}'
             printf '%s\n' '{{"type":"tool_execution_end","toolCallId":"call_slow","toolName":"bash","result":{{"content":[{{"type":"text","text":"tool done"}}]}},"isError":false}}'
             printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
             printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Got your mid-turn steer!"}}],"stopReason":"stop"}}}}'
@@ -2610,10 +2699,11 @@ done
         steer_task.await.expect("steer task joined");
         assert_eq!(stop, StopReason::EndTurn);
 
-        // Verify exact Pi 1.12.0 RPC `steer` JSON schema (including image attachment).
+        // Verify exact Pi 1.12.0 RPC steered `prompt` JSON schema (including image attachment).
         let steer_raw = std::fs::read_to_string(&steer_log).expect("steer log written");
         let steer_json: Value = serde_json::from_str(steer_raw.trim()).expect("valid json");
-        assert_eq!(steer_json["type"], "steer");
+        assert_eq!(steer_json["type"], "prompt");
+        assert_eq!(steer_json["streamingBehavior"], "steer");
         assert_eq!(steer_json["message"], "Change course right now");
         assert_eq!(steer_json["images"][0]["type"], "image");
         assert_eq!(steer_json["images"][0]["mimeType"], "image/png");
@@ -2720,6 +2810,254 @@ done
             store.list_pending_messages(&session_id).unwrap().is_empty(),
             "startup pending message should be drained"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_steer_races_with_agent_settled_starts_followup_run() {
+        let dir = make_temp_dir("ti-pi-steer-settled-race");
+        let steer_log = dir.join("steer.jsonl");
+
+        // Mock Pi script reproducing the `steer` vs `agent_settled` race deterministically:
+        // 1. On initial `prompt`, emits the first assistant message and waits for the mid-turn
+        //    steered `prompt` (`streamingBehavior: "steer"`).
+        // 2. Upon receiving `ti-steer-2`, emits the PREVIOUS run's `agent_end` + `agent_settled`
+        //    FIRST (simulating Pi settling right as the steered prompt arrives), and THEN responds
+        //    to `ti-steer-2` with `disposition: "started"` followed by the follow-up run's
+        //    assistant response and its own `agent_settled`.
+        // Without tracking in-flight steered prompts, `PiAgentRuntime` would break out on the
+        // first `agent_settled`, dropping the steered message and never receiving the answer.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"id":"ti-get-state","type":"response","command":"get_state","success":true,"data":{{"sessionFile":"/tmp/pi-race.jsonl","sessionId":"pi-race-1"}}}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+      printf '%s\n' '{{"type":"agent_start"}}'
+      printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
+      printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"First turn done"}}],"stopReason":"stop"}}}}'
+      while IFS= read -r steer_line; do
+        case "$steer_line" in
+          *'"type":"prompt"'*'"streamingBehavior":"steer"'*|*'"streamingBehavior":"steer"'*'"type":"prompt"'*)
+            printf '%s\n' "$steer_line" >> "{steer_log}"
+            # Previous run settles right as the steered prompt arrives.
+            printf '%s\n' '{{"type":"agent_end","messages":[],"willRetry":false}}'
+            printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+            # Pi is now idle (or finished `_isEmittingAgentSettled`) so it starts a follow-up run.
+            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+            printf '%s\n' '{{"type":"agent_start"}}'
+            printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
+            printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Answered after race!"}}],"stopReason":"stop"}}}}'
+            printf '%s\n' '{{"type":"agent_end","messages":[],"willRetry":false}}'
+            printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+            break
+            ;;
+        esac
+      done
+      ;;
+  esac
+done
+"#,
+            steer_log = steer_log.display()
+        );
+        let mock_bin = write_mock_script(&dir, "mock-pi-race.sh", &script);
+        let (store, runtime, session_id) =
+            setup_runtime(&dir, mock_bin.to_string_lossy().to_string());
+
+        let store_for_drain = store.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |sid| {
+            store_for_drain.drain_pending_messages(sid).unwrap_or_default()
+        }));
+
+        let mut rx = runtime.event_sender().subscribe();
+        let store_c = store.clone();
+        let sid_c = session_id.clone();
+        let rt_c = runtime.clone();
+        let steer_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let AgentEvent::MessageAdded { message, .. } = ev
+                    && message.role == Role::Assistant
+                    && message.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text == "First turn done")
+                    })
+                {
+                    store_c
+                        .enqueue_pending_message(&sid_c, &Message::user_text("Late steer right at settle"))
+                        .expect("enqueue pending steer");
+                    rt_c.notify_steer(&sid_c);
+                    break;
+                }
+            }
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: session_id.clone(),
+            provider_id: RUNTIME_PI.to_string(),
+            model_id: "default".to_string(),
+            working_dir: dir.clone(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: Default::default(),
+            allowed_tools: None,
+        };
+
+        let mut history = Vec::new();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Initial request")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("turn timed out during steer vs agent_settled race")
+        .expect("turn should succeed");
+        steer_task.await.expect("steer task joined");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // Verify steered prompt used `type: "prompt"` with `streamingBehavior: "steer"`.
+        let steer_raw = std::fs::read_to_string(&steer_log).expect("steer log written");
+        let steer_json: Value = serde_json::from_str(steer_raw.trim()).expect("valid json");
+        assert_eq!(steer_json["type"], "prompt");
+        assert_eq!(steer_json["streamingBehavior"], "steer");
+        assert_eq!(steer_json["message"], "Late steer right at settle");
+
+        // Verify BOTH the steered user message and the follow-up assistant answer are in history.
+        assert!(history.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text == "Late steer right at settle")
+                })
+        }));
+        assert!(
+            history.iter().any(|m| {
+                m.role == Role::Assistant
+                    && m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text == "Answered after race!")
+                    })
+            }),
+            "steered message must trigger a follow-up run and not be silently dropped on agent_settled"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_steer_races_with_agent_settled_error_does_not_hang() {
+        let dir = make_temp_dir("ti-pi-steer-settled-err");
+
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"id":"ti-get-state","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/tmp/pi-race-err.jsonl","sessionId":"pi-race-err-1"}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+      printf '%s\n' '{"type":"agent_start"}'
+      printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"First turn done"}],"stopReason":"stop"}}'
+      while IFS= read -r steer_line; do
+        case "$steer_line" in
+          *'"type":"prompt"'*'"streamingBehavior":"steer"'*|*'"streamingBehavior":"steer"'*'"type":"prompt"'*)
+            # Previous run settles first, then Pi rejects the steered prompt.
+            printf '%s\n' '{"type":"agent_end","messages":[],"willRetry":false}'
+            printf '%s\n' '{"type":"agent_settled","aborted":false}'
+            printf '%s\n' '{"id":"ti-steer-2","type":"response","command":"prompt","success":false,"error":"Cannot submit a prompt while compaction is in progress."}'
+            # Stay open until Rust closes stdin (proving Rust exits on the error response, not EOF).
+            while IFS= read -r _; do :; done
+            break
+            ;;
+        esac
+      done
+      ;;
+  esac
+done
+"#;
+        let mock_bin = write_mock_script(&dir, "mock-pi-race-err.sh", script);
+        let (store, runtime, session_id) =
+            setup_runtime(&dir, mock_bin.to_string_lossy().to_string());
+
+        let store_for_drain = store.clone();
+        runtime.set_pending_messages_drainer(Arc::new(move |sid| {
+            store_for_drain.drain_pending_messages(sid).unwrap_or_default()
+        }));
+
+        let mut rx = runtime.event_sender().subscribe();
+        let store_c = store.clone();
+        let sid_c = session_id.clone();
+        let rt_c = runtime.clone();
+        let steer_task = tokio::spawn(async move {
+            let mut saw_error = false;
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::MessageAdded { message, .. }
+                        if message.role == Role::Assistant
+                            && message.content.iter().any(|b| {
+                                matches!(b, ContentBlock::Text { text } if text == "First turn done")
+                            }) =>
+                    {
+                        store_c
+                            .enqueue_pending_message(&sid_c, &Message::user_text("Steer during compaction"))
+                            .expect("enqueue pending steer");
+                        rt_c.notify_steer(&sid_c);
+                    }
+                    AgentEvent::Error { message, .. }
+                        if message.contains("compaction is in progress") =>
+                    {
+                        saw_error = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            saw_error
+        });
+
+        let cfg = AgentRunConfig {
+            session_id: session_id.clone(),
+            provider_id: RUNTIME_PI.to_string(),
+            model_id: "default".to_string(),
+            working_dir: dir.clone(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: Default::default(),
+            allowed_tools: None,
+        };
+
+        let mut history = Vec::new();
+        let stop = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("Initial request")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("turn must not hang when steered prompt errors after agent_settled")
+        .expect("turn should return StopReason::Error");
+        assert_eq!(stop, StopReason::Error);
+        assert!(steer_task.await.expect("steer task joined"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

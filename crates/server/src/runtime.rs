@@ -5702,9 +5702,9 @@ while IFS= read -r line; do
       printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"call_rt_1","name":"bash","arguments":{{"command":"sleep 5"}}}}],"stopReason":"toolUse"}}}}'
       while IFS= read -r steer_line; do
         case "$steer_line" in
-          *'"type":"steer"'*)
+          *'"type":"prompt"'*'"streamingBehavior":"steer"'*|*'"streamingBehavior":"steer"'*'"type":"prompt"'*)
             printf '%s\n' "$steer_line" >> "{steer_log}"
-            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"steer","success":true,"data":{{"disposition":"queued"}}}}'
+            printf '%s\n' '{{"id":"ti-steer-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"queued"}}}}'
             printf '%s\n' '{{"type":"tool_execution_end","toolCallId":"call_rt_1","toolName":"bash","result":{{"content":[{{"type":"text","text":"done"}}]}},"isError":false}}'
             printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[],"stopReason":"pending"}}}}'
             printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Steered!"}}],"stopReason":"stop"}}}}'
@@ -5819,7 +5819,8 @@ done
         let steer_raw = std::fs::read_to_string(&steer_log).expect("steer log written");
         let steer_json: serde_json::Value =
             serde_json::from_str(steer_raw.trim()).expect("valid steer json");
-        assert_eq!(steer_json["type"], "steer");
+        assert_eq!(steer_json["type"], "prompt");
+        assert_eq!(steer_json["streamingBehavior"], "steer");
         assert_eq!(steer_json["message"], "Instant steer via ServerState");
 
         let _ = handle.shutdown().await;
