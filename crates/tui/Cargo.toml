@@ -1,0 +1,39 @@
+[package]
+name = "horsie-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight Linux/terminal TUI and IPC launcher bridge for Horsie"
+
+[lib]
+name = "horsie_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "horsie-tui"
+path = "src/main.rs"
+
+[[bin]]
+name = "horsie-ctl"
+path = "src/bin/horsie-ctl.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { version = "4.6", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = { workspace = true }
+futures = { workspace = true }
+pulldown-cmark = "0.13"
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+horsie-api = { path = "../api" }
+horsie-client = { path = "../client" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = "0.8"
+tracing = { workspace = true }
+unicode-width = "0.2"
+uuid = { workspace = true }

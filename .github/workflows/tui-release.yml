@@ -1,0 +1,192 @@
+name: TUI Release
+
+on:
+  push:
+    tags:
+      - 'tui-v*'
+    branches:
+      - feat/tui-mvp
+      - main
+    paths:
+      - 'crates/tui/**'
+      - 'crates/client/**'
+      - 'crates/api/**'
+      - 'crates/core/**'
+      - 'api/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/tui-release.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update'
+        required: false
+        default: 'tui-latest'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tui-release-${{ startsWith(github.ref, 'refs/tags/tui-v') && github.ref_name || inputs.tag || 'tui-latest' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test horsie-tui
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: tui-test
+
+      - name: Run horsie-tui tests
+        run: cargo test --locked -p horsie-tui
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: darwin-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: tui-build-${{ matrix.name }}
+
+      - name: Build release binaries
+        run: cargo build --locked --release -p horsie-tui --target "${{ matrix.target }}"
+
+      - name: Package binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/release"
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          mkdir -p dist
+
+          bins=()
+          for bin in horsie-tui horsie-ctl; do
+            if [ -f "${BIN_DIR}/${bin}" ]; then
+              cp "${BIN_DIR}/${bin}" "${STAGE_DIR}/${bin}"
+              chmod 755 "${STAGE_DIR}/${bin}"
+              bins+=("${bin}")
+            fi
+          done
+
+          if [ "${#bins[@]}" -eq 0 ]; then
+            echo "No horsie-tui binaries found in ${BIN_DIR}" >&2
+            exit 1
+          fi
+
+          tar -czf "dist/horsie-tui-${{ matrix.name }}.tar.gz" -C "${STAGE_DIR}" "${bins[@]}"
+          echo "Packaged ${bins[*]} into dist/horsie-tui-${{ matrix.name }}.tar.gz"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horsie-tui-${{ matrix.name }}
+          path: dist/horsie-tui-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum horsie-tui-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/tui-v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            IS_VERSION_TAG="true"
+          else
+            TAG="${INPUT_TAG:-tui-latest}"
+            IS_VERSION_TAG="false"
+          fi
+
+          if [ "${IS_VERSION_TAG}" = "true" ]; then
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" dist/* --clobber
+            else
+              gh release create "${TAG}" dist/* \
+                --title "${TAG}" \
+                --generate-notes
+            fi
+          elif [ "${TAG}" = "tui-latest" ]; then
+            git tag -f "${TAG}" "${GITHUB_SHA}"
+            git push -f origin "refs/tags/${TAG}"
+
+            NOTES="Rolling pre-release built from commit \`${GITHUB_SHA}\`."
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" dist/* --clobber
+              gh release edit "${TAG}" \
+                --prerelease \
+                --target "${GITHUB_SHA}" \
+                --title "horsie-tui (${TAG})" \
+                --notes "${NOTES}"
+            else
+              gh release create "${TAG}" dist/* \
+                --prerelease \
+                --target "${GITHUB_SHA}" \
+                --title "horsie-tui (${TAG})" \
+                --notes "${NOTES}"
+            fi
+          else
+            echo "Refusing to force-push non-rolling tag '${TAG}' from ${GITHUB_REF}." >&2
+            exit 1
+          fi
