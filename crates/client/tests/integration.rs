@@ -94,14 +94,26 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .expect("update space");
     assert_eq!(renamed.name, "Renamed Space");
 
+    // The test server registers no computer-control tool (only the macOS desktop app does),
+    // so enabling it is refused; disabling and the allow-list still work.
+    let enable_cc = false;
+    {
+        client
+            .update_space_permissions(
+                &space.id,
+                &UpdateSpacePermissionsRequest::new(Some(true), None),
+            )
+            .await
+            .expect_err("enabling computer control without the tool is refused");
+    }
     let perms = client
         .update_space_permissions(
             &space.id,
-            &UpdateSpacePermissionsRequest::new(Some(true), Some(vec!["Finder".into()])),
+            &UpdateSpacePermissionsRequest::new(Some(enable_cc), Some(vec!["Finder".into()])),
         )
         .await
         .expect("update permissions");
-    assert!(perms.computer_control_enabled);
+    assert_eq!(perms.computer_control_enabled, enable_cc);
     assert_eq!(perms.computer_control_allowed_apps, vec!["Finder"]);
 
     let fetched_perms = client

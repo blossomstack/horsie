@@ -11,6 +11,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/desktop-smoke.sh"
+      - "scripts/x11-close-window.py"
       - ".github/workflows/desktop-cross.yml"
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/desktop-smoke.sh"
+      - "scripts/x11-close-window.py"
       - ".github/workflows/desktop-cross.yml"
   workflow_dispatch:
 
@@ -39,7 +41,8 @@ env:
   # GPUI's Linux backends. Pinned to ubuntu-24.04 so these package names stay valid.
   # x11/xcb + xkbcommon (default gpui-kit backend), wayland, fontconfig/freetype (font-kit),
   # vulkan loader + mesa lavapipe (wgpu renderer, software Vulkan under Xvfb), alsa, dbus
-  # (ashpd/notify portals), and xvfb for the headless smoke test.
+  # (ashpd/notify portals), and xvfb, a session bus and python3-xlib (WM-style window close)
+  # for the headless smoke test.
   LINUX_PACKAGES: >-
     pkg-config
     libxkbcommon-dev libxkbcommon-x11-dev
@@ -49,7 +52,7 @@ env:
     libfontconfig-dev libfreetype-dev
     libvulkan-dev libvulkan1 mesa-vulkan-drivers
     libasound2-dev libdbus-1-dev libssl-dev libzstd-dev
-    xvfb
+    xvfb dbus python3-xlib
 
 jobs:
   test:
@@ -127,7 +130,9 @@ jobs:
         run: cargo build --locked --release -p horsie-app --bin horsie
       - name: Smoke test (Linux, Xvfb)
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash scripts/desktop-smoke.sh ${{ matrix.bin }}
+        # A session bus, as on a desktop, so the tray (StatusNotifierItem) and notifications
+        # talk D-Bus; there is no tray host, so the tray reports "no tray host".
+        run: dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash scripts/desktop-smoke.sh ${{ matrix.bin }}
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
         shell: bash

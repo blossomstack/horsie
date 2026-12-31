@@ -463,36 +463,70 @@ mod macos {
     }
 }
 
+/// The app's identity for the OS: the Windows AppUserModelID (toasts work unpackaged once it
+/// is set) and, on Linux, the notification's app name. Same id as the macOS bundle.
 #[cfg(not(target_os = "macos"))]
-mod fallback {
-    use super::{FormattedNotification, NotificationClickTarget};
+const APP_IDENTIFIER: &str = "com.blossomstack.horsie";
+
+/// The `userInfo` of a notification, carried in GPUI's notification tag (the only field that
+/// comes back on a click) as `{"info": [[key, value], …]}`. The tag is deterministic. On
+/// Windows a repeat for the same space, session, request and event replaces the earlier toast
+/// (GPUI keeps every live toast by tag, so unique tags would pile up). On Linux GPUI doesn't
+/// send the tag to the notification server, so repeats don't replace there, and each shown
+/// notification holds a thread and a D-Bus connection until it closes (tracked on
+/// #HorsieDev/213).
+#[cfg(any(not(target_os = "macos"), test))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn encode_click_tag(user_info: &[(String, String)]) -> String {
+    serde_json::json!({ "info": user_info }).to_string()
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn decode_click_tag(tag: &str) -> NotificationClickTarget {
+    let pairs: Vec<(String, String)> = serde_json::from_str::<serde_json::Value>(tag)
+        .ok()
+        .and_then(|v| serde_json::from_value(v.get("info")?.clone()).ok())
+        .unwrap_or_default();
+    parse_click_target(&pairs)
+}
+
+/// Linux (XDG notifications over D-Bus, via `notify-rust`) and Windows (toasts) through GPUI's
+/// system notification API (#HorsieDev/213). Clicks come back on GPUI's main thread.
+#[cfg(not(target_os = "macos"))]
+mod desktop {
+    use super::{APP_IDENTIFIER, FormattedNotification, NotificationClickTarget};
     use futures::channel::mpsc as futures_mpsc;
+    use gpui::{App, SystemNotification};
 
-    pub fn is_bundled_app() -> bool {
-        false
-    }
-
-    pub fn is_app_active() -> bool {
-        false
-    }
-
-    pub fn init() -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
-        // Stub (#HorsieDev/211 phase 2): no native notifications off macOS yet; `deliver`
-        // reports "not delivered". Called once at startup.
-        tracing::info!(os = std::env::consts::OS, "native desktop notifications not supported yet");
-        let (_tx, rx) = futures_mpsc::unbounded();
+    pub fn init(cx: &App) -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
+        let (tx, rx) = futures_mpsc::unbounded();
+        cx.set_app_identity(APP_IDENTIFIER, "Horsie");
+        cx.on_system_notification_response(move |response, _cx| {
+            let _ = tx.unbounded_send(super::decode_click_tag(&response.tag));
+        });
+        tracing::info!(
+            os = std::env::consts::OS,
+            "desktop notifications: using the system notification service"
+        );
         rx
     }
 
-    pub fn request_authorization() {}
-
-    pub fn deliver(_formatted: &FormattedNotification) -> Result<bool, String> {
-        Ok(false)
+    /// Hands the notification to the OS. Delivery itself is asynchronous; a missing
+    /// notification daemon (Linux) is logged by GPUI, not reported here.
+    pub fn deliver(formatted: &FormattedNotification, cx: &App) -> Result<bool, String> {
+        cx.show_system_notification(SystemNotification {
+            tag: super::encode_click_tag(&formatted.user_info).into(),
+            title: formatted.title.clone().into(),
+            body: formatted.body.clone().into(),
+            actions: Vec::new(),
+        });
+        Ok(true)
     }
 }
 
 /// Returns `true` when native desktop notifications are supported in the current runtime
-/// (macOS inside a `.app` bundle with a bundle identifier).
+/// (macOS inside a `.app` bundle with a bundle identifier; always on Linux and Windows).
 pub fn is_native_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -500,11 +534,12 @@ pub fn is_native_supported() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fallback::is_bundled_app()
+        true
     }
 }
 
 /// Returns `true` when the desktop application is currently the active frontmost app.
+/// Off macOS the caller checks the window's own activation instead.
 pub fn is_app_active() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -512,42 +547,46 @@ pub fn is_app_active() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fallback::is_app_active()
+        false
     }
 }
 
 /// Initializes native desktop notification handling and returns a stream of click targets.
 /// Safe to call in unbundled CLI binaries and tests (no-op).
-pub fn init_desktop_notifications() -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
+pub fn init_desktop_notifications(
+    #[cfg_attr(target_os = "macos", allow(unused_variables))] cx: &gpui::App,
+) -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
     #[cfg(target_os = "macos")]
     {
         macos::init()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fallback::init()
+        desktop::init(cx)
     }
 }
 
 /// Politely requests OS notification authorization without blocking startup.
 /// Safe to call in unbundled CLI binaries and tests (no-op).
 pub fn request_notification_authorization() {
+    // Linux and Windows don't ask for permission.
     #[cfg(target_os = "macos")]
     macos::request_authorization();
-    #[cfg(not(target_os = "macos"))]
-    fallback::request_authorization();
 }
 
 /// Delivers a formatted notification to the OS notification center.
 /// Returns `Ok(true)` if handed to the OS, `Ok(false)` if gracefully skipped (unbundled/unsupported).
-pub fn deliver_native_notification(formatted: &FormattedNotification) -> Result<bool, String> {
+pub fn deliver_native_notification(
+    formatted: &FormattedNotification,
+    #[cfg_attr(target_os = "macos", allow(unused_variables))] cx: &gpui::App,
+) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         macos::deliver(formatted)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        fallback::deliver(formatted)
+        desktop::deliver(formatted, cx)
     }
 }
 
@@ -696,14 +735,35 @@ mod tests {
         assert!(!empty.has_navigation_target());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn unbundled_test_process_never_panics() {
         assert!(!is_native_supported());
-        let _rx = init_desktop_notifications();
+        let _rx = macos::init();
         request_notification_authorization();
         let payload = sample_payload("test", "Test", "Hello from cargo test");
         let formatted = format_notification(&payload);
-        let delivered = deliver_native_notification(&formatted).expect("should not error");
+        let delivered = macos::deliver(&formatted).expect("should not error");
         assert!(!delivered);
+    }
+
+    /// Off macOS the click target travels in GPUI's notification tag (#HorsieDev/213).
+    #[test]
+    fn click_tag_round_trips_the_click_target() {
+        let payload = sample_payload("session_failed", "Session failed: S1", "boom");
+        let formatted = format_notification(&payload);
+        let tag = encode_click_tag(&formatted.user_info);
+        let finished = format_notification(&sample_payload("session_finished", "S1", "done"));
+        assert_eq!(tag, encode_click_tag(&formatted.user_info), "repeats replace");
+        assert_ne!(tag, encode_click_tag(&finished.user_info), "other events don't");
+
+        let target = decode_click_tag(&tag);
+        assert_eq!(target, parse_click_target(&formatted.user_info));
+        assert_eq!(target.session_id.as_deref(), Some("sess-42"));
+        assert_eq!(target.space_id.as_deref(), Some("sp-1"));
+
+        assert!(!decode_click_tag("").has_navigation_target());
+        assert!(!decode_click_tag("{\"id\":1}").has_navigation_target());
+        assert!(!decode_click_tag("not json").has_navigation_target());
     }
 }

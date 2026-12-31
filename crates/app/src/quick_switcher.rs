@@ -1322,7 +1322,10 @@ impl Render for QuickSwitcherWindow {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Paste screenshots or images with ⌘V to attach them."),
+                                .child(crate::platform_ui::shortcut(
+                                    "Paste screenshots or images with ⌘V to attach them.",
+                                    "Paste screenshots or images with Ctrl+V to attach them.",
+                                )),
                         )
                         .when(!self.pasted_images.is_empty(), |el| {
                             el.child(

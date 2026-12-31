@@ -145,6 +145,7 @@ actions!(
         SwitchSpace8,
         SwitchSpace9,
         DismissIssueOverlay,
+        ShowAbout,
     ]
 );
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -1998,12 +1999,24 @@ impl TiApp {
             mark_allow_quit();
             cx.quit();
         });
+        #[cfg(target_os = "macos")]
+        let app_menu = Menu::new("Horsie").items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Horsie", QuitApp),
+        ]);
+        // Linux/Windows draw these menus in the window (the title bar's AppMenuBar); there is
+        // no system About panel there, so the menu gets its own entry (#HorsieDev/213).
+        #[cfg(not(target_os = "macos"))]
+        let app_menu = Menu::new("Horsie").items([
+            MenuItem::action("About Horsie", ShowAbout),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Horsie", QuitApp),
+        ]);
         cx.set_menus(vec![
-            Menu::new("Horsie").items([
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::action("Quit Horsie", QuitApp),
-            ]),
+            app_menu,
             Menu::new("File").items([
                 MenuItem::action("New Session", NewSession),
                 MenuItem::separator(),
@@ -3331,6 +3344,10 @@ impl TiApp {
                     TrayCommand::ShowWindow => {
                         show_main_windows();
                     }
+                    #[cfg(target_os = "linux")]
+                    TrayCommand::ShowWindowWithActivationToken(token) => {
+                        crate::system_tray::show_main_windows_with_activation_token(token);
+                    }
                     TrayCommand::OpenQuickSwitcher => {
                         app.open_floating_quick_switcher(cx);
                     }
@@ -3343,6 +3360,7 @@ impl TiApp {
                         show_main_windows();
                     }
                     TrayCommand::Quit => {
+                        tracing::info!("tray: quit");
                         app.flush_drafts_now();
                         horsie_core::remove_pid_file(&app.data_dir, std::process::id());
                         mark_allow_quit();
@@ -3356,8 +3374,8 @@ impl TiApp {
         // Native desktop notifications forwarded from the local server hook
         cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = desktop_notif_rx.next().await {
-                let _ = this.update_in(cx, |app, window, _cx| {
-                    app.handle_desktop_notification(ev, window);
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.handle_desktop_notification(ev, window, cx);
                 });
             }
         })
@@ -3376,14 +3394,29 @@ impl TiApp {
         // Graceful shutdown file watcher (`<data_dir>/ti.shutdown`).
         // All background scheduler / working-hours / inbox digest / idle autocompact loops
         // run strictly inside `ti-server` (`ServerState::spawn_background_loops`).
+        // Also `<data_dir>/horsie.show`, written by a second launch (single instance,
+        // #HorsieDev/213), and, with HORSIE_TEST_HOOKS=1, `horsie.tray-command` for the smoke
+        // test to drive tray commands.
         let shutdown_data_dir = data_dir.clone();
         let (shutdown_tx, mut shutdown_rx) = futures_mpsc::unbounded::<()>();
+        let (show_tx, mut show_rx) = futures_mpsc::unbounded::<()>();
+        let test_hooks = std::env::var("HORSIE_TEST_HOOKS").is_ok_and(|v| v == "1");
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let current_pid = std::process::id();
             loop {
                 ticker.tick().await;
+                if horsie_core::take_show_request(&shutdown_data_dir) {
+                    tracing::info!("show request from a second launch: showing the main window");
+                    let _ = show_tx.unbounded_send(());
+                }
+                if test_hooks
+                    && let Some(name) = horsie_core::take_tray_command_request(&shutdown_data_dir)
+                {
+                    tracing::info!(command = %name, "test hook: tray command");
+                    crate::system_tray::inject_tray_command(&name);
+                }
                 if horsie_core::has_graceful_shutdown_request(&shutdown_data_dir, current_pid)
                     && shutdown_tx.unbounded_send(()).is_err()
                 {
@@ -3391,6 +3424,12 @@ impl TiApp {
                 }
             }
         });
+        cx.spawn_in(window, async move |_this, _cx| {
+            while show_rx.next().await.is_some() {
+                show_main_windows();
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             while shutdown_rx.next().await.is_some() {
                 let _ = this.update_in(cx, |app, _window, cx| {
@@ -18248,7 +18287,7 @@ impl TiApp {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme.muted_foreground.opacity(0.75))
-                                    .child("⌘,"),
+                                    .child(crate::platform_ui::shortcut("⌘,", "Ctrl+,")),
                             ),
                     ),
             )
@@ -21365,10 +21404,13 @@ impl TiApp {
         let cc_prompt_open = self.computer_control_permission_prompt_open;
         let cc_missing_while_enabled =
             active_space_computer_control_enabled && !cc_perms.all_granted();
-        // Computer control runs in this process, so it exists only in Local mode.
-        let show_cc_section = self.server_config.mode == ServerMode::Local;
+        // Computer control runs in this process, so it exists only in Local mode, and only on
+        // macOS (`supported`; `/health` reports the same through the registered tool). A space
+        // that has it on anyway (e.g. a data dir from a Mac) keeps the section to turn it off.
+        let show_cc_section = self.server_config.mode == ServerMode::Local
+            && (cc_perms.supported || active_space_computer_control_enabled);
         let show_cc_permission_banner =
-            show_cc_section && (cc_prompt_open || cc_missing_while_enabled);
+            show_cc_section && cc_perms.supported && (cc_prompt_open || cc_missing_while_enabled);
         let cc_granted_color = gpui::Hsla::from(rgb(0x3fb950));
         let cc_missing_color = gpui::Hsla::from(rgb(0xf85149));
         let cc_warn_color = gpui::Hsla::from(rgb(0xd29922));
@@ -21701,7 +21743,9 @@ impl TiApp {
                             ),
                     ))
                     .when(
-                        show_cc_section && (active_space_computer_control_enabled || cc_prompt_open),
+                        show_cc_section
+                            && cc_perms.supported
+                            && (active_space_computer_control_enabled || cc_prompt_open),
                         |el| {
                             el.child(
                                 // Live macOS permission status strip
@@ -22465,7 +22509,10 @@ impl TiApp {
                 .flex_col()
                 .gap_2p5()
                 .child(settings_row(
-                    "Native macOS Notifications",
+                    crate::platform_ui::shortcut(
+                        "Native macOS Notifications",
+                        "Native Desktop Notifications",
+                    ),
                     Some(
                         "Deliver local notifications for failed sessions, pending approvals or \
                          questions, and finished delegated sessions using your server notification rules."
@@ -22509,7 +22556,12 @@ impl TiApp {
         )
     }
 
-    fn handle_desktop_notification(&self, ev: DesktopNotificationEvent, window: &Window) {
+    fn handle_desktop_notification(
+        &self,
+        ev: DesktopNotificationEvent,
+        window: &Window,
+        cx: &App,
+    ) {
         if ev.payload.event_type != "test"
             && !self
                 .desktop_notifications_enabled
@@ -22539,7 +22591,7 @@ impl TiApp {
         }
 
         let formatted = notifications::format_notification(&ev.payload);
-        if let Err(err) = notifications::deliver_native_notification(&formatted) {
+        if let Err(err) = notifications::deliver_native_notification(&formatted, cx) {
             tracing::warn!(error = %err, "failed to deliver native desktop notification");
         }
     }
@@ -22621,13 +22673,17 @@ impl TiApp {
             timestamp: chrono::Utc::now().to_rfc3339(),
         };
         let formatted = notifications::format_notification(&payload);
-        match notifications::deliver_native_notification(&formatted) {
+        match notifications::deliver_native_notification(&formatted, cx) {
             Ok(true) => {
                 self.desktop_notification_status = Some("Test notification sent.".to_string());
             }
             Ok(false) => {
                 self.desktop_notification_status = Some(
-                    "Native macOS notifications require running Horsie as a .app bundle.".to_string(),
+                    crate::platform_ui::shortcut(
+                        "Native macOS notifications require running Horsie as a .app bundle.",
+                        "Desktop notifications are not available on this system.",
+                    )
+                    .to_string(),
                 );
             }
             Err(err) => {
@@ -22980,7 +23036,7 @@ impl TiApp {
                 &theme,
             ))
             .child(settings_section_card(
-                "Quick Switcher & Menu Bar",
+                crate::platform_ui::shortcut("Quick Switcher & Menu Bar", "Quick Switcher & Tray"),
                 None,
                 None,
                 div()
@@ -22990,7 +23046,7 @@ impl TiApp {
                     .gap_2p5()
                     .child(settings_row(
                         "Global Quick Switcher Hotkey",
-                        None,
+                        crate::system_tray::global_hotkey_unsupported_reason().map(Into::into),
                         div()
                             .w(px(210.0))
                             .child(
@@ -23007,6 +23063,22 @@ impl TiApp {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child("Closing the window hides Horsie to the menu bar. Press ⌘Q to quit."),
+                        )
+                    })
+                    .when(!cfg!(target_os = "macos"), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if crate::system_tray::tray_available() {
+                                    if cfg!(target_os = "windows") {
+                                        "Closing the window hides Horsie to the system tray; bring it back from the tray icon or by launching Horsie again. Press Ctrl+Q to quit."
+                                    } else {
+                                        "Closing the window minimizes Horsie (or quits, if the desktop can't minimize); reopen it from the tray icon or by launching Horsie again. Press Ctrl+Q to quit."
+                                    }
+                                } else {
+                                    "No system tray is available, so closing the window quits Horsie."
+                                }),
                         )
                     })
                     .into_any_element(),
@@ -30244,7 +30316,10 @@ impl TiApp {
                                             .text_xs()
                                             .text_color(theme.muted_foreground.opacity(0.75))
                                             .child(
-                                                "Start typing below to begin — press Enter to send, Shift+Enter for newline, or ⌘V to paste an image.",
+                                                crate::platform_ui::shortcut(
+                                                    "Start typing below to begin — press Enter to send, Shift+Enter for newline, or ⌘V to paste an image.",
+                                                    "Start typing below to begin — press Enter to send, Shift+Enter for newline, or Ctrl+V to paste an image.",
+                                                ),
                                             ),
                                     ),
                             )
@@ -31193,6 +31268,7 @@ impl TiApp {
         let title = self.compute_window_title();
 
         let cc_enabled = self.server_config.mode == ServerMode::Local
+            && self.computer_control_permissions.supported
             && self
                 .active_space()
                 .map(|s| s.computer_control_enabled)
@@ -32215,7 +32291,7 @@ impl TiApp {
 
         let items = self.build_quick_switcher_items();
         let hotkey_hint = if self.global_hotkey == GlobalHotkeyPreset::Disabled {
-            "⌘K".to_string()
+            crate::platform_ui::shortcut("⌘K", "Ctrl+K").to_string()
         } else {
             self.global_hotkey.short_badge().to_string()
         };
@@ -32555,11 +32631,29 @@ impl Render for TiApp {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    window.remove_window();
+                    if allow_quit() || !crate::system_tray::tray_available() {
+                        window.remove_window();
+                    } else {
+                        hide_main_windows();
+                    }
                 }
             })
             .on_action(|_: &MinimizeWindow, window, _| {
                 window.minimize_window();
+            })
+            .on_action(|_: &ShowAbout, window, cx| {
+                let detail = format!(
+                    "Version {}\nhttps://github.com/blossomstack/horsie",
+                    env!("CARGO_PKG_VERSION")
+                );
+                // The answer doesn't matter; dropping the receiver leaves the prompt open.
+                let _ = window.prompt(
+                    gpui::PromptLevel::Info,
+                    "Horsie",
+                    Some(&detail),
+                    &["OK"],
+                    cx,
+                );
             })
             .on_action(|_: &ZoomWindow, window, _| {
                 window.zoom_window();

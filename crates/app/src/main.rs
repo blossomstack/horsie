@@ -10,6 +10,7 @@ mod notifications;
 mod onboarding;
 mod pages;
 mod paste_staging;
+mod platform_ui;
 mod quick_switcher;
 mod server_bridge;
 mod settings;
@@ -142,6 +143,52 @@ fn maybe_run_migrate_subcommand() -> Option<i32> {
     }
 }
 
+/// One app per data dir (#HorsieDev/213): the store, embedded server, schedulers and the
+/// shutdown handshake all assume a single owner. A second launch asks the running instance to
+/// show its window (`horsie.show`, polled with `horsie.shutdown`) and exits 0. That is how the
+/// window comes back after hide-to-tray when the tray icon is out of sight; on macOS the OS
+/// reactivates the app instead, and this only stops a second process started from a terminal.
+///
+/// When the owner is quitting (a pending `horsie.shutdown`, e.g. a deploy's quit → relaunch),
+/// waits up to a minute for it to exit instead. The lock is an OS lock, released at exit even
+/// after a crash, so it never goes stale. If the lock can't be taken at all (e.g. a filesystem
+/// without locks), the app starts unprotected, as before.
+fn acquire_instance_lock_or_exit(data_dir: &std::path::Path) -> Option<horsie_core::InstanceLock> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match horsie_core::InstanceLock::try_acquire(data_dir) {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) => {
+                let owner_quitting = horsie_core::shutdown_request_path(data_dir).exists();
+                if owner_quitting && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                if let Err(err) = horsie_core::request_show(data_dir) {
+                    tracing::warn!(error = %err, "failed to ask the running instance to show");
+                }
+                tracing::info!(
+                    data_dir = %data_dir.display(),
+                    "another Horsie instance owns this data dir; asked it to show its window; exiting"
+                );
+                println!(
+                    "Horsie is already running with data dir {}; showing its window.",
+                    data_dir.display()
+                );
+                std::process::exit(0);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    data_dir = %data_dir.display(),
+                    error = %err,
+                    "could not lock the data dir; starting without single-instance protection"
+                );
+                return None;
+            }
+        }
+    }
+}
+
 fn main() {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!("horsie {}", env!("CARGO_PKG_VERSION"));
@@ -184,6 +231,8 @@ fn main() {
         window_title = %window_title,
         "starting Horsie instance"
     );
+    // Held until the process exits; must come before anything touches the data dir.
+    let _instance_lock = acquire_instance_lock_or_exit(&data_dir);
 
     let store = SessionStore::open(&data_dir).expect("failed to initialize session store");
     let metrics: Arc<dyn MetricsStore> =
@@ -419,7 +468,7 @@ fn main() {
                 initial_global_hotkey,
                 &window_title,
             );
-            let notif_click_rx = notifications::init_desktop_notifications();
+            let notif_click_rx = notifications::init_desktop_notifications(cx);
             if initial_desktop_notifications {
                 notifications::request_notification_authorization();
             }
@@ -431,6 +480,8 @@ fn main() {
             ThemeMode::Dark
         };
         Theme::change(mode, None, cx);
+        #[cfg(target_os = "linux")]
+        platform_ui::apply_linux_ui_font(cx);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let data_dir = data_dir.clone();
@@ -471,6 +522,21 @@ fn main() {
                     system_tray::hide_main_windows();
                     false
                 });
+                // Linux/Windows: hide to the tray when one is showing, otherwise close (and
+                // quit) as before (#HorsieDev/213).
+                #[cfg(not(target_os = "macos"))]
+                {
+                    system_tray::register_main_window(window, cx);
+                    window.on_window_should_close(cx, |_window, _cx| {
+                        if system_tray::allow_quit() || !system_tray::tray_available() {
+                            return true;
+                        }
+                        // Windows hides the window; Linux minimizes it (see system_tray).
+                        tracing::info!("window close: hiding to the system tray");
+                        system_tray::hide_main_windows();
+                        false
+                    });
+                }
 
                 let tray_rx = tray_rx
                     .take()

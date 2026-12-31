@@ -23,6 +23,8 @@ horsie-core = { path = "../core" }
 horsie-extensions = { path = "../extensions" }
 horsie-providers = { path = "../providers" }
 horsie-server = { path = "../server" }
+# Decodes the tray icon off macOS (already in the tree through gpui's `image`).
+png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -30,6 +32,25 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+# Tray and global hotkey off macOS (#HorsieDev/213). Linux: `ksni` speaks StatusNotifierItem
+# over D-Bus on the existing tokio runtime, so it needs no GTK main loop next to gpui's.
+# Windows: `tray-icon` (Shell_NotifyIcon) on gpui's main-thread message loop.
+[target.'cfg(target_os = "linux")'.dependencies]
+global-hotkey = "0.11"
+ksni = { version = "0.4", features = ["ayatana"] }
+# Raising the window on Wayland with the tray's XDG activation token, on gpui's own
+# libwayland connection (all already in the tree through gpui).
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+global-hotkey = "0.11"
+raw-window-handle = "0.6"
+tray-icon = { version = "0.29", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -101,6 +101,65 @@ async fn health(handle: &ServerHandle) -> HealthResponse {
         .expect("parse health")
 }
 
+/// `PUT /spaces/:id/permissions` with `computer_control_enabled`; returns the status code.
+async fn put_computer_control(handle: &ServerHandle, space_id: &str, enabled: bool) -> u16 {
+    Client::new()
+        .put(format!(
+            "{}/api/v1/spaces/{space_id}/permissions",
+            handle.base_url()
+        ))
+        .bearer_auth(TOKEN)
+        .json(&horsie_api::spaces::UpdateSpacePermissionsRequest::new(
+            Some(enabled),
+            None,
+        ))
+        .send()
+        .await
+        .expect("send permissions")
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn computer_control_can_only_be_turned_on_where_the_tool_is_registered() {
+    let data = TempDir::new("ti-srv-cc-toggle");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        data.0.clone(),
+        Some(TOKEN.to_string()),
+    ))
+    .await
+    .expect("start server");
+    let space = handle.state.store.create_space("Toggle").expect("space");
+
+    assert_eq!(put_computer_control(&handle, &space.id, true).await, 400);
+    assert_eq!(put_computer_control(&handle, &space.id, false).await, 200);
+    // Already on (e.g. a data dir from a Mac): re-sending it is accepted, and it can be
+    // turned off.
+    handle
+        .state
+        .store
+        .set_space_computer_control(&space.id, true)
+        .expect("enable directly");
+    assert_eq!(put_computer_control(&handle, &space.id, true).await, 200);
+    assert_eq!(put_computer_control(&handle, &space.id, false).await, 200);
+    handle.shutdown().await.expect("shutdown");
+
+    let data = TempDir::new("ti-srv-cc-toggle-embedded");
+    let state = ServerState::initialize(data.0.clone(), |_store| {
+        vec![Arc::new(FakeComputerControl) as Arc<dyn Extension>]
+    })
+    .expect("initialize");
+    let handle = start_server_with_state(
+        ServerConfig::local_ephemeral(data.0.clone(), Some(TOKEN.to_string())),
+        state,
+    )
+    .await
+    .expect("start server");
+    let space = handle.state.store.create_space("Toggle").expect("space");
+    assert_eq!(put_computer_control(&handle, &space.id, true).await, 200);
+    handle.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn headless_server_offers_no_computer_control() {
     let data = TempDir::new("ti-srv-cc-headless");
