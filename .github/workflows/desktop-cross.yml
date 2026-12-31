@@ -125,11 +125,19 @@ jobs:
           key: desktop-release
       - name: Build horsie (release)
         run: cargo build --locked --release -p horsie-app --bin horsie
+      # Optional StatusNotifier host, so the tray's "ok" path runs too. Without it the tray
+      # reports "no tray host", which also passes.
+      - name: Install a tray host (Linux, optional)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends snixembed || echo "snixembed unavailable"
       - name: Smoke test (Linux, Xvfb)
         if: runner.os == 'Linux'
         # A session bus, as on a desktop, so the tray (StatusNotifierItem) and notifications
-        # talk D-Bus; there is no tray host, so the tray reports "no tray host".
-        run: dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash scripts/desktop-smoke.sh ${{ matrix.bin }}
+        # talk D-Bus.
+        run: >-
+          dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"
+          bash -c 'if command -v snixembed >/dev/null; then snixembed & sleep 2; fi;
+          exec bash scripts/desktop-smoke.sh "$0"' ${{ matrix.bin }}
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
         shell: bash
