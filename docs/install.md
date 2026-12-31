@@ -20,10 +20,10 @@ Visit [github.com/blossomstack/horsie/releases](https://github.com/blossomstack/
 | `horsie-server-<tag>-linux-x86_64.tar.gz` | Headless server (Linux x86_64) |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release archives |
 
-For example, with `TAG=v0.1.1` in the directory containing your downloads:
+For example, with `TAG=v0.1.2` in the directory containing your downloads:
 
 ```bash
-TAG=v0.1.1
+TAG=v0.1.2
 curl -LO "https://github.com/blossomstack/horsie/releases/download/${TAG}/Horsie-${TAG}-darwin-arm64.tar.gz"
 curl -LO "https://github.com/blossomstack/horsie/releases/download/${TAG}/SHA256SUMS.txt"
 ```

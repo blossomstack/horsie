@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "derive-new",
  "fluorite_codegen",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures",
  "horsie-api",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-extensions"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-providers"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "dirs 6.0.0",
@@ -3525,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "horsie-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
