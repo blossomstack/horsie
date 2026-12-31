@@ -19206,7 +19206,20 @@ impl TiApp {
                     };
                     (text, StatusBadgeTone::Success)
                 }
-                Some(_) => ("Not found".to_string(), StatusBadgeTone::Muted),
+                // Timeouts are transient (warning); a resolved binary that failed its version
+                // check is an error; otherwise the CLI is missing (warning).
+                Some(p)
+                    if p
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains("timed out")) =>
+                {
+                    ("Timed out".to_string(), StatusBadgeTone::Warning)
+                }
+                Some(p) if p.resolved_binary_path.is_some() => {
+                    ("Error".to_string(), StatusBadgeTone::Error)
+                }
+                Some(_) => ("Not found".to_string(), StatusBadgeTone::Warning),
             };
             settings_status_badge(label, tone, &theme).into_any_element()
         };

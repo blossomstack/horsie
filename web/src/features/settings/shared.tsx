@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { AlertCircle, Check, Loader2, Plus, RotateCcw, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, Check, Info, Loader2, Plus, RotateCcw, X } from "lucide-react";
 import type { AgentTarget, ProviderInfo, ThinkingLevel } from "../../api";
 import type { ExternalAgentsConfig } from "../../api/settings";
 
@@ -181,12 +181,26 @@ export function StatusBadge({
   );
 }
 
+export function BannerIcon({ tone }: { tone: "error" | "warning" | "success" | "info" }) {
+  const cls = "h-3.5 w-3.5 shrink-0";
+  switch (tone) {
+    case "error":
+      return <AlertCircle className={cls} data-icon="alert-circle" aria-hidden />;
+    case "warning":
+      return <AlertTriangle className={cls} data-icon="alert-triangle" aria-hidden />;
+    case "success":
+      return <Check className={cls} data-icon="check" aria-hidden />;
+    case "info":
+      return <Info className={cls} data-icon="info" aria-hidden />;
+  }
+}
+
 export function InlineBanner({
   tone,
   message,
   onDismiss,
 }: {
-  tone: "error" | "success" | "info";
+  tone: "error" | "warning" | "success" | "info";
   message: string;
   onDismiss?: () => void;
 }) {
@@ -197,7 +211,13 @@ export function InlineBanner({
           borderColor: "var(--status-danger-border)",
           color: "var(--status-danger-text)",
         }
-      : tone === "success"
+      : tone === "warning"
+        ? {
+            backgroundColor: "var(--status-warning-bg)",
+            borderColor: "var(--status-warning-border)",
+            color: "var(--status-warning-text)",
+          }
+        : tone === "success"
         ? {
             backgroundColor: "rgba(22, 163, 74, 0.1)",
             borderColor: "rgba(22, 163, 74, 0.3)",
@@ -215,11 +235,7 @@ export function InlineBanner({
       style={style}
     >
       <span className="flex items-center gap-2 min-w-0">
-        {tone === "error" ? (
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-        ) : (
-          <Check className="h-3.5 w-3.5 shrink-0" />
-        )}
+        <BannerIcon tone={tone} />
         <span className="break-words">{message}</span>
       </span>
       {onDismiss && (

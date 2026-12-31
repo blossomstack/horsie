@@ -315,7 +315,7 @@ export function SetupWizard() {
                   </FieldLabel>
                   {probe !== null && !probeInfo?.available && (
                     <InlineBanner
-                      tone="info"
+                      tone="warning"
                       message={`${runtimeMeta?.label} wasn't detected on the server's PATH. You can set its binary path later in Settings → External Agents.`}
                     />
                   )}
