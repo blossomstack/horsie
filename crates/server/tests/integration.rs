@@ -1279,13 +1279,13 @@ async fn app_started_enqueued_for_unpaused_space_bots_and_the_ti_bot() {
             .any(|(sid, bid)| sid == horsie_extensions::ROOT_SPACE_ID && *bid == ti_bot.id),
         "the Horsie root bot must receive app_started"
     );
-    let ti_inbox = handle
+    let root_inbox = handle
         .state
         .store
         .list_bot_inbox_messages(&ti_bot.id, true, 10)
         .expect("list root bot inbox");
     assert!(
-        ti_inbox
+        root_inbox
             .iter()
             .any(|m| m.event_type == "app_started"
                 && m.severity == horsie_core::InboxSeverity::Urgent)

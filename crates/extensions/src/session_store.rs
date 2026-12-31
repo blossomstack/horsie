@@ -5363,15 +5363,18 @@ impl SessionStore {
 
     /// Records that `session_id` has a turn running since `started_at`. The marker outlives the
     /// process, so a turn cut off by a crash or restart can be reported on the next start
-    /// ([`Self::take_in_flight_turns`]). Deleting the session removes it.
-    pub fn mark_turn_in_flight(&self, session_id: &str, started_at: DateTime<Utc>) -> Result<()> {
+    /// ([`Self::take_in_flight_turns`]). Deleting the session removes it. Returns `false` (and
+    /// records nothing) for a session without a row, e.g. the built-in root session.
+    pub fn mark_turn_in_flight(&self, session_id: &str, started_at: DateTime<Utc>) -> Result<bool> {
         let conn = self.lock_db();
-        conn.execute(
-            "INSERT OR REPLACE INTO session_turns_in_flight (session_id, started_at) VALUES (?1, ?2)",
-            params![session_id, started_at.to_rfc3339()],
-        )
-        .map_err(storage_err)?;
-        Ok(())
+        let n = conn
+            .execute(
+                "INSERT OR REPLACE INTO session_turns_in_flight (session_id, started_at)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id, started_at.to_rfc3339()],
+            )
+            .map_err(storage_err)?;
+        Ok(n > 0)
     }
 
     /// Clears the in-flight marker of `session_id`; returns whether one was set.
@@ -10188,17 +10191,17 @@ mod tests {
             .create_session_in_space(&space.id, Some("B".to_string()), "p", "m")
             .unwrap();
         let t0 = Utc::now() - chrono::Duration::seconds(30);
-        store.mark_turn_in_flight(&a.id, t0).unwrap();
-        store.mark_turn_in_flight(&b.id, Utc::now()).unwrap();
+        assert!(store.mark_turn_in_flight(&a.id, t0).unwrap());
+        assert!(store.mark_turn_in_flight(&b.id, Utc::now()).unwrap());
         // Re-marking replaces rather than duplicates.
-        store.mark_turn_in_flight(&a.id, t0).unwrap();
+        assert!(store.mark_turn_in_flight(&a.id, t0).unwrap());
         assert!(store.clear_turn_in_flight(&b.id).unwrap());
         assert!(!store.clear_turn_in_flight(&b.id).unwrap());
         // A turn for a session without a row (e.g. the built-in root session) is not tracked.
         assert!(
-            store
+            !store
                 .mark_turn_in_flight("no-such-session", Utc::now())
-                .is_err()
+                .unwrap()
         );
         drop(store);
 
