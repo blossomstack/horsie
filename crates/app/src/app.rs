@@ -70,6 +70,7 @@ use crate::settings_ui::{
 use crate::state_guards::{
     AttachmentDestination, BotEditorSurface, BotSettingsFormOwner, InFlightSends, RequestSeq,
     bot_form_matches, remove_sent_by_id, restore_prompt_if_vacant, route_picked_attachments,
+    SEND_REQUEST_TIMEOUT, with_send_timeout,
 };
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
@@ -1118,7 +1119,9 @@ enum UiCommand {
     /// switched servers again since `generation`.
     RehydrateAfterServerSwitch { generation: u64 },
     /// The shared Bot Settings form was loaded for a different bot/surface; reload it.
-    ReloadBotSettingsForm,
+    /// Reloads the shared Bot Settings form; `notice` is shown after the reload so it
+    /// isn't wiped by the reload itself.
+    ReloadBotSettingsForm { notice: Option<String> },
     /// The active session or bot was deleted; select a valid one instead of showing its
     /// stale timeline.
     RecoverFromRemovedActiveSession,
@@ -6012,14 +6015,16 @@ impl TiApp {
                     .map(|c| self.runtime.block_on(c.get_bot(&active_id)));
                 match lookup {
                     Some(Ok(bot)) => self.active_bot = Some(from_api_bot(bot)),
-                    Some(Err(_)) => {
+                    Some(Err(err)) if err.is_not_found() => {
                         // The bot whose view is open was deleted; leave its dangling view.
                         self.active_bot = None;
                         let _ = self
                             .ui_cmd_tx
                             .unbounded_send(UiCommand::RecoverFromRemovedActiveSession);
                     }
-                    None => {}
+                    // Transient (network/5xx/timeout) errors are not deletion: keep the
+                    // view, draft, and attachments; the next refresh will confirm.
+                    Some(Err(_)) | None => {}
                 }
             }
         }
@@ -6059,18 +6064,21 @@ impl TiApp {
         {
             return;
         }
-        let still_exists = self
-            .server_client
-            .as_ref()
-            .and_then(|c| self.runtime.block_on(c.get_session(&active.id)).ok())
-            .map(from_api_session)
-            .is_some_and(|s| s.archived_at.is_none());
-        if still_exists {
+        // Only an explicit not-found (or archived) counts as removed. A transient error must
+        // not drop the draft and attachments or navigate away.
+        let Some(client) = self.server_client.as_ref() else {
+            return;
+        };
+        let removed = match self.runtime.block_on(client.get_session(&active.id)) {
+            Ok(s) => from_api_session(s).archived_at.is_some(),
+            Err(err) => err.is_not_found(),
+        };
+        if !removed {
             return;
         }
         self.session_runs.remove(&active.id);
         self.session_drafts.remove(&active.id);
-        self.in_flight_sends.finish(&active.id);
+        self.in_flight_sends.clear_session(&active.id);
         self.active_session = None;
         self.messages.clear();
         self.close_subagent_inspector();
@@ -8763,11 +8771,13 @@ impl TiApp {
     /// and the form is reloaded, so one bot's values are never written into another bot.
     fn bot_settings_save_target(&mut self) -> Option<BotMeta> {
         if !self.bot_settings_form_is_current() {
-            self.bot_settings_feedback = Some(
+            let notice =
                 "Bot settings were out of date and have been reloaded. Please re-apply your changes."
-                    .to_string(),
-            );
-            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm);
+                    .to_string();
+            self.bot_settings_feedback = Some(notice.clone());
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm {
+                notice: Some(notice),
+            });
             return None;
         }
         let bot = self.settings_target_bot()?;
@@ -15370,7 +15380,9 @@ impl TiApp {
                     Some(api_blocks),
                     Some(msg.id.clone()),
                 );
-                match client.send_message(&sid_req, &req).await {
+                match with_send_timeout(SEND_REQUEST_TIMEOUT, client.send_message(&sid_req, &req))
+                    .await
+                {
                     Ok(resp) => {
                         if let Some(ref res_tx) = send_result_tx {
                             let _ = res_tx.unbounded_send(true);
@@ -15395,7 +15407,7 @@ impl TiApp {
                             msg_id: msg.id,
                             optimistic_queued,
                             was_running_before_send: was_running,
-                            error: err.to_string(),
+                            error: err,
                         });
                     }
                 }
@@ -15461,9 +15473,9 @@ impl TiApp {
         }
         // The composer keeps its text and attachments until the server accepts the send, so
         // a second Enter while the request is pending must not post the same message twice.
-        if !self.in_flight_sends.try_begin(&session.id) {
+        let Some(send_ticket) = self.in_flight_sends.try_begin(&session.id) else {
             return;
-        }
+        };
 
         let mut content = Vec::new();
         if !text.is_empty() {
@@ -15507,7 +15519,7 @@ impl TiApp {
                 if !app.server_generation.is_current(generation) {
                     return;
                 }
-                app.in_flight_sends.finish(&sid);
+                app.in_flight_sends.finish(&sid, send_ticket);
                 if succeeded {
                     app.clear_sent_attachments(&sid, &sent_attachment_ids);
                     app.clear_session_draft_if_matches(&sid, &raw_text, window, cx);
@@ -15584,6 +15596,8 @@ impl TiApp {
     }
 
     fn interrupt_session_by_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        // Stop is the user's way out of a stuck send; never leave Send disabled after it.
+        self.in_flight_sends.clear_session(session_id);
         if let Some(run) = self.session_runs.get_mut(session_id) {
             if let Some(token) = run.cancel_token.take() {
                 token.cancel();
@@ -16672,6 +16686,9 @@ impl TiApp {
         if server_changed {
             self.reset_server_scoped_state();
         }
+        // Any reconnect (same server too) is the user's recovery from a hung connection, so
+        // release every pending send guard; a late completion can't clear a newer send's guard.
+        self.in_flight_sends.clear();
         let sse_generation = self.sse_generation.next();
         if let Some(client) = next_client {
             self.server_connection_state = ConnectionState::Reconnecting {
@@ -16854,8 +16871,11 @@ impl TiApp {
             UiCommand::RehydrateAfterServerSwitch { generation } => {
                 self.rehydrate_after_server_switch(generation, window, cx);
             }
-            UiCommand::ReloadBotSettingsForm => {
+            UiCommand::ReloadBotSettingsForm { notice } => {
                 self.reload_bot_settings_form(window, cx);
+                if notice.is_some() {
+                    self.bot_settings_feedback = notice;
+                }
                 cx.notify();
             }
             UiCommand::RecoverFromRemovedActiveSession => {
@@ -16921,6 +16941,7 @@ impl TiApp {
             cancel.cancel();
         }
         self.server_client = Some(client.clone());
+        self.in_flight_sends.clear();
         let sse_generation = self.sse_generation.next();
         self.spawn_sse_loop(client, sse_generation, cx);
         Ok(new_handle)
@@ -17414,7 +17435,7 @@ impl TiApp {
             self.refresh_stats_summary();
         } else if self.settings_tab == SettingsTab::Bots {
             // No window here to load the form; do it on the next UI tick.
-            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm);
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm { notice: None });
         }
         cx.notify();
     }
@@ -17430,7 +17451,7 @@ impl TiApp {
         if self.bot_settings_open && !self.bot_settings_form_is_current() {
             // `Settings → Bots` reused the shared form for another bot; reload it for the
             // inline panel before anything can be saved from there.
-            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm);
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm { notice: None });
         }
         cx.notify();
     }

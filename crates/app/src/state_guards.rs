@@ -80,28 +80,68 @@ pub fn bot_form_matches(
 
 /// Per-session "send in flight" guard, so pressing Enter twice can't post a message twice
 /// while the first HTTP request is still pending.
+///
+/// Each send gets a ticket. The guard can also be force-cleared (reconnect, interrupt), so a
+/// late completion only clears the guard if it still holds the same ticket; it never
+/// releases a newer send's guard.
 #[derive(Debug, Default, Clone)]
 pub struct InFlightSends {
-    sessions: HashSet<String>,
+    sessions: HashMap<String, u64>,
+    next_ticket: u64,
 }
 
 impl InFlightSends {
-    /// Marks `session_id` as sending. Returns `false` if a send is already in flight.
-    pub fn try_begin(&mut self, session_id: &str) -> bool {
-        self.sessions.insert(session_id.to_string())
+    /// Marks `session_id` as sending and returns its ticket, or `None` if a send is already
+    /// in flight for that session.
+    pub fn try_begin(&mut self, session_id: &str) -> Option<u64> {
+        if self.sessions.contains_key(session_id) {
+            return None;
+        }
+        self.next_ticket += 1;
+        self.sessions.insert(session_id.to_string(), self.next_ticket);
+        Some(self.next_ticket)
     }
 
-    /// Clears the in-flight mark for `session_id` (success, failure, or dropped request).
-    pub fn finish(&mut self, session_id: &str) {
+    /// Clears the mark for `session_id` if it still belongs to `ticket` (success, failure,
+    /// timeout, or dropped request).
+    pub fn finish(&mut self, session_id: &str, ticket: u64) {
+        if self.sessions.get(session_id) == Some(&ticket) {
+            self.sessions.remove(session_id);
+        }
+    }
+
+    /// Unconditionally clears the mark for one session (interrupt, session removed).
+    pub fn clear_session(&mut self, session_id: &str) {
         self.sessions.remove(session_id);
     }
 
     pub fn is_in_flight(&self, session_id: &str) -> bool {
-        self.sessions.contains(session_id)
+        self.sessions.contains_key(session_id)
     }
 
+    /// Clears every mark (any reconnect, including to the same server).
     pub fn clear(&mut self) {
         self.sessions.clear();
+    }
+}
+
+/// Upper bound on a single send-message HTTP request. Without it, a half-open connection
+/// (after laptop sleep or a Wi-Fi change) would hang forever and keep Send disabled.
+pub const SEND_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs `fut` with a deadline. A timeout becomes an `Err` with a user-facing message, so
+/// the caller takes its normal failure path (restore composer, re-enable Send).
+pub async fn with_send_timeout<T, E: std::fmt::Display>(
+    timeout: std::time::Duration,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "Send timed out after {}s; check your connection and try again.",
+            timeout.as_secs()
+        )),
     }
 }
 
@@ -233,14 +273,63 @@ mod tests {
     #[test]
     fn in_flight_sends_block_duplicates_until_finished() {
         let mut g = InFlightSends::default();
-        assert!(g.try_begin("s1"));
-        assert!(!g.try_begin("s1"), "second Enter while sending is ignored");
-        assert!(g.try_begin("s2"), "other sessions are independent");
-        g.finish("s1");
+        let t1 = g.try_begin("s1").expect("first send starts");
+        assert!(g.try_begin("s1").is_none(), "second Enter while sending is ignored");
+        assert!(g.try_begin("s2").is_some(), "other sessions are independent");
+        g.finish("s1", t1);
         assert!(!g.is_in_flight("s1"));
-        assert!(g.try_begin("s1"));
+        assert!(g.try_begin("s1").is_some());
         g.clear();
         assert!(!g.is_in_flight("s1") && !g.is_in_flight("s2"));
+    }
+
+    #[test]
+    fn in_flight_sends_cleared_by_reconnect_and_interrupt() {
+        let mut g = InFlightSends::default();
+        // Reconnect (same server included) clears every hung send.
+        let hung = g.try_begin("s1").unwrap();
+        g.try_begin("s2").unwrap();
+        g.clear();
+        assert!(!g.is_in_flight("s1") && !g.is_in_flight("s2"));
+
+        // Interrupt clears only that session.
+        g.try_begin("s1").unwrap();
+        g.try_begin("s2").unwrap();
+        g.clear_session("s1");
+        assert!(!g.is_in_flight("s1"));
+        assert!(g.is_in_flight("s2"));
+
+        // A new send starts; the old hung request finishing late must not release it.
+        let fresh = g.try_begin("s1").unwrap();
+        g.finish("s1", hung);
+        assert!(g.is_in_flight("s1"), "stale completion keeps the newer guard");
+        g.finish("s1", fresh);
+        assert!(!g.is_in_flight("s1"));
+    }
+
+    #[test]
+    fn hung_send_times_out_and_releases_guard() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut g = InFlightSends::default();
+        let ticket = g.try_begin("s1").unwrap();
+        let res: Result<(), String> = rt.block_on(with_send_timeout(
+            std::time::Duration::from_millis(20),
+            std::future::pending::<Result<(), std::io::Error>>(),
+        ));
+        let err = res.expect_err("hung request must fail");
+        assert!(err.contains("timed out"), "{err}");
+        // The send callback's failure path releases the guard.
+        g.finish("s1", ticket);
+        assert!(!g.is_in_flight("s1"));
+
+        let ok: Result<u8, String> = rt.block_on(with_send_timeout(
+            std::time::Duration::from_secs(1),
+            async { Ok::<u8, std::io::Error>(7) },
+        ));
+        assert_eq!(ok, Ok(7));
     }
 
     #[test]

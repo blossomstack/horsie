@@ -56,6 +56,11 @@ impl ClientError {
         Self::from_status_and_body(status, &body)
     }
 
+    /// `true` only for an explicit 404; transport errors and 5xx are not "deleted".
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Api { status: 404, .. })
+    }
+
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Api { status: 401 | 403, .. })
     }
