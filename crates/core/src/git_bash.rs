@@ -92,7 +92,22 @@ pub fn git_bash() -> Option<&'static GitBash> {
     if !cfg!(windows) || SIMULATE_MISSING.with(std::cell::Cell::get) {
         return None;
     }
+    if let Some(g) = OVERRIDE.with(std::cell::Cell::get) {
+        return Some(g);
+    }
     discovery().chosen.as_ref()
+}
+
+thread_local! {
+    static OVERRIDE: std::cell::Cell<Option<&'static GitBash>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test support: makes [`git_bash`] return `g` on the calling thread only (e.g. a fake
+/// user-named install outside Program Files). Leaks `g`; `None` restores discovery.
+#[doc(hidden)]
+pub fn override_git_bash_on_this_thread(g: Option<GitBash>) {
+    let leaked: Option<&'static GitBash> = g.map(|g| &*Box::leak(Box::new(g)));
+    OVERRIDE.with(|o| o.set(leaked));
 }
 
 /// File in the data dir where the user names a Git Bash outside Program Files, one absolute
@@ -216,6 +231,25 @@ pub fn shell_warning() -> Option<String> {
 /// other programs running as the user, which Horsie can't stop (see `docs/windows-security.md`).
 pub fn protected_git_root() -> Option<&'static Path> {
     git_bash().map(|g| g.root.as_path())
+}
+
+/// `true` when the Git root in use is under Program Files: only administrators can change it,
+/// so the OS already stops a non-elevated Horsie. Path *mentions* in shell commands are then
+/// not blocked (they'd flag ordinary text like `/usr/bin/env`, which Git Bash maps into the
+/// root, M3); real Write/Edit targets still are. A user-named root outside Program Files gets
+/// the full block, its ancestors included (M1).
+pub fn git_root_is_admin_only() -> bool {
+    git_bash().is_some_and(|g| {
+        system_roots(&|k| std::env::var_os(k))
+            .iter()
+            .any(|s| is_inside(&g.root, s))
+    })
+}
+
+/// `<data_dir>\git-bash-path`: naming a Git Bash there makes Horsie trust it, so no tool may
+/// write it, in any mode (Full Auto included).
+pub fn git_bash_config_path() -> PathBuf {
+    crate::paths::data_dir().join(GIT_BASH_CONFIG_FILE)
 }
 
 /// `false` when a candidate Git root lies inside the Horsie data dir, which holds every space

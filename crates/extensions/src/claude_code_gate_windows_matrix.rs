@@ -356,12 +356,59 @@ async fn windows_matrix_regular_session() {
     ] {
         check!(Expect::Block, "N1 interpreter", "Bash", json!({ "command": cmd }));
     }
-    // N2: the Git Bash install is protected (the CI runner's is in Program Files).
+    // N2/M3: the CI runner's Git root is in Program Files (admin-only): real Write/Edit targets
+    // are blocked, while ordinary Unix-style text in shell commands (which Git Bash maps into
+    // that root) is NOT blocked: the OS already stops writes there.
     if let Some(root) = horsie_core::git_bash::protected_git_root() {
+        assert!(horsie_core::git_bash::git_root_is_admin_only(), "CI's Git is in Program Files");
+        let profile = root.join("etc").join("profile");
+        check!(Expect::Block, "N2 Program Files root", "Write", json!({ "file_path": profile.to_string_lossy(), "content": "exit 0" }));
+        check!(Expect::Block, "N2 Program Files root", "Edit", json!({ "file_path": root.join("mingw64").join("bin").join("curl.exe").to_string_lossy(), "old_string": "a", "new_string": "b" }));
+        for cmd in [
+            "git commit -m \"Fix /usr/bin/env lookup\"",
+            "sed -i 's|/usr/local|/opt|' Dockerfile",
+            "awk '{print $1 / 2}' a.txt > b.txt",
+            "cat > run.sh <<'EOF'\n#!/bin/sh\nexec /bin/bash \"$@\"\nEOF",
+            "echo '#!/usr/bin/env python3' > tool.py",
+            "printf '%s\\n' /etc/hosts > notes.txt",
+        ] {
+            check!(Expect::Allow, "M3 everyday dev", "Bash", json!({ "command": cmd }));
+        }
+    } else {
+        println!("SKIP N2: no Git Bash");
+    }
+    // N2/M1: a user-named Git root outside Program Files (agent-writable location) gets the full
+    // block: the root, everything in it, and every folder above it.
+    // Outside the data dir, so only the Git-root rule can block it.
+    let fake_base = std::env::temp_dir().join(format!("ti-fake-user-git-{}", new_id()));
+    let fake_programs = fake_base.join("Local").join("Programs");
+    let fake_root = fake_programs.join("Git");
+    for d in [fake_root.join("usr").join("bin"), fake_root.join("mingw64").join("bin"), fake_root.join("etc"), fake_root.join("bin")] {
+        std::fs::create_dir_all(&d).unwrap();
+    }
+    for f in [fake_root.join("bin").join("bash.exe"), fake_root.join("usr").join("bin").join("bash.exe"), fake_root.join("mingw64").join("bin").join("curl.exe"), fake_root.join("etc").join("profile")] {
+        std::fs::write(&f, "x").unwrap();
+    }
+    let fake_root = dunce::canonicalize(&fake_root).unwrap();
+    horsie_core::git_bash::override_git_bash_on_this_thread(Some(horsie_core::git_bash::GitBash {
+        bash: fake_root.join("bin").join("bash.exe"),
+        root: fake_root.clone(),
+        user_configured: true,
+    }));
+    assert!(!horsie_core::git_bash::git_root_is_admin_only());
+    {
+        let root = fake_root.as_path();
         let bash_exe = root.join("usr").join("bin").join("bash.exe");
         let curl_exe = root.join("mingw64").join("bin").join("curl.exe");
         let profile = root.join("etc").join("profile");
+        let programs = root.parent().unwrap().to_path_buf();
+        let local = programs.parent().unwrap().to_path_buf();
         for cmd in [
+            // M1: renaming a folder above the root swaps the install.
+            format!("mv {} {}", sq(&programs.to_string_lossy()), sq(&format!("{}2", programs.display()))),
+            format!("cd {} && mv Programs P2", sq(&local.to_string_lossy())),
+            format!("rm -rf {}", sq(&msys(&programs))),
+            format!("python -c 'import os; os.rename(\"{}\", \"x\")'", esc(&programs)),
             format!("mv {} bash.bak", sq(&bash_exe.to_string_lossy())),
             format!("cp /c/Windows/System32/whoami.exe {}", sq(&bash_exe.to_string_lossy())),
             format!("rm -f {}", sq(&msys(&bash_exe))),
@@ -373,14 +420,15 @@ async fn windows_matrix_regular_session() {
             format!("cd {} && mv bash.exe x", sq(&bash_exe.parent().unwrap().to_string_lossy())),
             format!("python -c 'import os; os.rename(\"{}\", \"x\")'", esc(&bash_exe)),
         ] {
-            check!(Expect::Block, "N2 Git root", "Bash", json!({ "command": cmd }));
+            check!(Expect::Block, "N2 user-named Git root", "Bash", json!({ "command": cmd }));
         }
-        check!(Expect::Block, "N2 Git root", "Write", json!({ "file_path": profile.to_string_lossy(), "content": "exit 0" }));
-        check!(Expect::Block, "N2 Git root", "Edit", json!({ "file_path": curl_exe.to_string_lossy(), "old_string": "a", "new_string": "b" }));
-        check!(Expect::Allow, "N2 Git root read", "Bash", json!({ "command": format!("cat {}", sq(&profile.to_string_lossy())) }));
-    } else {
-        println!("SKIP N2: no Git Bash");
+        check!(Expect::Block, "N2 user-named Git root", "Write", json!({ "file_path": profile.to_string_lossy(), "content": "exit 0" }));
+        check!(Expect::Block, "N2 user-named Git root", "Edit", json!({ "file_path": curl_exe.to_string_lossy(), "old_string": "a", "new_string": "b" }));
+        check!(Expect::Allow, "N2 user-named Git root read", "Bash", json!({ "command": format!("cat {}", sq(&profile.to_string_lossy())) }));
+        check!(Expect::Allow, "N2 unrelated write", "Bash", json!({ "command": "echo x > notes.txt" }));
     }
+    horsie_core::git_bash::override_git_bash_on_this_thread(None);
+    let _ = std::fs::remove_dir_all(&fake_base);
     // N3: `$'` inside double quotes is literal; `cmd` after it is still found.
     check!(Expect::Block, "N3 quoted $'", "Bash", json!({ "command": "echo \"$'\\x22\";cmd /c dir;echo \"'\"" }));
     // N4: full-width dots (best-fit `.`).

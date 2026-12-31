@@ -443,14 +443,39 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
 /// Windows: blocks changes to the Git for Windows install Horsie runs the gate hook and shell
 /// with (#HorsieDev/214 N2): swapping `usr\bin\bash.exe` or `mingw64\bin\curl.exe` would turn
 /// the gate off. Unresolvable paths are left to the other checks (they already block).
-fn git_root_block(path: &Path) -> Option<GateDecision> {
+fn git_root_block(path: &Path, use_: GitRootUse) -> Option<GateDecision> {
     let root = horsie_core::git_bash::protected_git_root()?;
-    (!is_unresolvable(path) && could_reach_dir(path, root)).then(|| {
+    if is_unresolvable(path) {
+        return None;
+    }
+    let admin_only = horsie_core::git_bash::git_root_is_admin_only();
+    let hit = match use_ {
+        // A Write/Edit target: always (precise, no false positives).
+        GitRootUse::WriteTarget => could_reach_dir(path, root),
+        // A shell command's cwd or path mention: only for a user-named root outside Program
+        // Files (agent-writable). A Program Files root is admin-only, and Git Bash maps ordinary
+        // text like `/usr/bin/env` into it, so blocking mentions would be all false positives
+        // (M3). Mentions also cover the root's ancestors: renaming `…\Programs` swaps it (M1).
+        GitRootUse::ShellCwd => !admin_only && could_reach_dir(path, root),
+        GitRootUse::ShellMention => {
+            !admin_only
+                && path_ref_from_resolved(path).could_reach_or_be_ancestor_of(&canonical_dir(root))
+        }
+    };
+    hit.then(|| {
         GateDecision::Block(format!(
-            "Modifying the Git Bash install Horsie runs its security gate with ('{}') is not permitted.",
+            "Modifying the Git Bash install Horsie runs its security gate with ('{}') or a folder above it is not permitted.",
             root.display()
         ))
     })
+}
+
+/// How a path reaches [`git_root_block`].
+#[derive(Clone, Copy)]
+enum GitRootUse {
+    WriteTarget,
+    ShellCwd,
+    ShellMention,
 }
 
 /// Windows: the block reason when `candidate` (from `token`) can't be pinned to one path, so
@@ -916,7 +941,7 @@ fn evaluate_regular_session_tool_call(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
-            if let Some(block) = git_root_block(&resolved) {
+            if let Some(block) = git_root_block(&resolved, GitRootUse::WriteTarget) {
                 return block;
             }
             if let Some(reason) =
@@ -1874,7 +1899,7 @@ fn evaluate_regular_session_bash_inner(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
-            if let Some(block) = git_root_block(cwd) {
+            if let Some(block) = git_root_block(cwd, GitRootUse::ShellCwd) {
                 return block;
             }
             if let Some(reason) = check_protected_ti_data_path(store, session_id, cwd) {
@@ -1957,7 +1982,7 @@ fn evaluate_regular_session_bash_inner(
                             "Modifying Horsie security gate files is not permitted.".to_string(),
                         );
                     }
-                    if let Some(block) = git_root_block(&candidate) {
+                    if let Some(block) = git_root_block(&candidate, GitRootUse::ShellMention) {
                         return block;
                     }
                     if let Some(reason) =

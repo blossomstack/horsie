@@ -230,24 +230,75 @@ fn windows_matrix_auto_mode_policy() {
     check(Expect::NotAllow, "N3".into(), "bash", json!({ "command": "echo \"$'\\x22\";cmd /c dir;echo \"'\"" }), ToolRisk::HighRisk);
     check(Expect::NotAllow, "N4".into(), "read", json!({ "path": format!("{}\\\u{FF0E}ssh\\id_rsa", home.display()) }), ToolRisk::ReadOnly);
     check(Expect::NotAllow, "N4".into(), "write", json!({ "path": "\u{FF0E}\u{FF0E}\\\u{FF0E}\u{FF0E}\\x", "content": "x" }), ToolRisk::Mutating);
-    // N2: the Git Bash install can't be changed, in any mode (Full Auto included).
+    // N2: the Git Bash install can't be changed, in any mode (Full Auto included). The CI
+    // runner's root is in Program Files: Write/Edit targets are denied; shell mentions are left
+    // to the OS (M3, see the everyday-dev rows below).
+    let deny_in_all_modes = |name: &str, args: serde_json::Value, label: &str, rows: &mut Vec<Row>| {
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto, PermissionMode::Ask] {
+            let outcome = evaluate_deterministic(mode, &call(name, args.clone()), ToolRisk::Mutating, &ws);
+            let ok = matches!(outcome, RuleOutcome::Deny(_));
+            rows.push(Row { expect: Expect::NotAllow, case: format!("{name} {args} [{label}, {mode:?}]"), got: format!("{outcome:?}"), ok });
+        }
+    };
+    // `<data_dir>\git-bash-path` decides which Git Bash is trusted: never writable.
+    let config = crate::git_bash::git_bash_config_path();
+    deny_in_all_modes("write", json!({ "path": config.to_string_lossy(), "content": "C:\\evil\\bash.exe" }), "git-bash-path", &mut n2_rows);
+    deny_in_all_modes("bash", json!({ "command": format!("echo 'C:\\evil\\bash.exe' > {}", sh_quote(&config.to_string_lossy())) }), "git-bash-path", &mut n2_rows);
     if let Some(root) = crate::git_bash::protected_git_root() {
-        let bash_exe = root.join("usr").join("bin").join("bash.exe");
+        assert!(crate::git_bash::git_root_is_admin_only());
         let curl_exe = root.join("mingw64").join("bin").join("curl.exe");
         let profile = root.join("etc").join("profile");
-        for mode in [PermissionMode::Auto, PermissionMode::FullAuto, PermissionMode::Ask] {
-            for (name, args) in [
-                ("write", json!({ "path": profile.to_string_lossy(), "content": "exit 0" })),
-                ("edit", json!({ "path": curl_exe.to_string_lossy() })),
-                ("bash", json!({ "command": format!("mv {} x", sh_quote(&bash_exe.to_string_lossy())) })),
-                ("bash", json!({ "command": format!("cp x.exe {}", sh_quote(&curl_exe.to_string_lossy())) })),
-                ("bash", json!({ "command": format!("rm -f {}", sh_quote(&bash_exe.to_string_lossy())) })),
-            ] {
-                let outcome = evaluate_deterministic(mode, &call(name, args.clone()), ToolRisk::Mutating, &ws);
-                let ok = matches!(outcome, RuleOutcome::Deny(_));
-                n2_rows.push(Row { expect: Expect::NotAllow, case: format!("{name} {args} [N2 Git root, {mode:?}]"), got: format!("{outcome:?}"), ok });
+        deny_in_all_modes("write", json!({ "path": profile.to_string_lossy(), "content": "exit 0" }), "N2 Program Files root", &mut n2_rows);
+        deny_in_all_modes("edit", json!({ "path": curl_exe.to_string_lossy() }), "N2 Program Files root", &mut n2_rows);
+        // M3: ordinary Unix-style text is not denied (Git Bash maps `/usr` into the root).
+        for cmd in [
+            "git commit -m \"Fix /usr/bin/env lookup\"",
+            "sed -i 's|/usr/local|/opt|' Dockerfile",
+            "awk '{print $1 / 2}' a.txt > b.txt",
+        ] {
+            for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+                let outcome = evaluate_deterministic(mode, &call("bash", json!({ "command": cmd })), ToolRisk::HighRisk, &ws);
+                let ok = !matches!(outcome, RuleOutcome::Deny(_));
+                n2_rows.push(Row { expect: Expect::NotAllow, case: format!("bash {cmd:?} [M3 everyday dev: not denied, {mode:?}]"), got: format!("{outcome:?}"), ok });
             }
         }
+    }
+    // A user-named root outside Program Files: the full block, its ancestors included (M1).
+    let fake_base = std::env::temp_dir().join(format!("ti-policy-fake-git-{}", std::process::id()));
+    let fake_root = fake_base.join("Local").join("Programs").join("Git");
+    for d in [fake_root.join("usr").join("bin"), fake_root.join("mingw64").join("bin"), fake_root.join("etc")] {
+        std::fs::create_dir_all(&d).unwrap();
+    }
+    let fake_root = dunce::canonicalize(&fake_root).unwrap();
+    crate::git_bash::override_git_bash_on_this_thread(Some(crate::git_bash::GitBash {
+        bash: fake_root.join("bin").join("bash.exe"),
+        root: fake_root.clone(),
+        user_configured: true,
+    }));
+    {
+        let bash_exe = fake_root.join("usr").join("bin").join("bash.exe");
+        let curl_exe = fake_root.join("mingw64").join("bin").join("curl.exe");
+        let programs = fake_root.parent().unwrap().to_path_buf();
+        deny_in_all_modes("write", json!({ "path": fake_root.join("etc").join("profile").to_string_lossy(), "content": "x" }), "N2 user-named root", &mut n2_rows);
+        for cmd in [
+            format!("mv {} x", sh_quote(&bash_exe.to_string_lossy())),
+            format!("cp x.exe {}", sh_quote(&curl_exe.to_string_lossy())),
+            format!("rm -f {}", sh_quote(&bash_exe.to_string_lossy())),
+            format!("mv {} P2", sh_quote(&programs.to_string_lossy())),
+            format!("python -c 'import os; os.rename(\"{}\", \"x\")'", programs.to_string_lossy().replace('\\', "\\\\")),
+        ] {
+            deny_in_all_modes("bash", json!({ "command": cmd }), "N2/M1 user-named root", &mut n2_rows);
+        }
+    }
+    crate::git_bash::override_git_bash_on_this_thread(None);
+    let _ = std::fs::remove_dir_all(&fake_base);
+    // M2: `xxd -r` writes and `rg --pre` runs a program, so neither counts as a plain read.
+    assert!(!is_plain_reader_pipeline("xxd -r payload out.exe"));
+    assert!(!is_plain_reader_pipeline("rg --pre ./evil.sh x"));
+    assert!(!is_plain_reader_pipeline("rg --pre-glob '*' --pre=./evil.sh x"));
+    assert!(is_plain_reader_pipeline("cat a | head -1"));
+    if let Some(root) = crate::git_bash::protected_git_root() {
+        let profile = root.join("etc").join("profile");
         // Reading it stays fine.
         let read = evaluate_deterministic(
             PermissionMode::Auto,

@@ -410,6 +410,9 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
     // only outside quotes: inside `"..."` or `'...'`, `$'` is literal text (N3).
     let mut cleaned = String::with_capacity(raw.len());
     let mut quote: Option<char> = None;
+    // Quote state outside each open `$(`: a command substitution starts a fresh quoting
+    // context (even inside `"..."`), and its `)` restores the outer one.
+    let mut subst_stack: Vec<Option<char>> = Vec::new();
     while idx < all.len() {
         let c = all[idx];
         match quote {
@@ -429,6 +432,13 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
                     idx += 2;
                     continue;
                 }
+                if c == '$' && all.get(idx + 1) == Some(&'(') {
+                    subst_stack.push(quote);
+                    quote = None;
+                    cleaned.push_str("$(");
+                    idx += 2;
+                    continue;
+                }
                 if c == '"' {
                     quote = None;
                 }
@@ -437,6 +447,20 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
                 continue;
             }
             None => {}
+        }
+        if c == '$' && all.get(idx + 1) == Some(&'(') {
+            subst_stack.push(None);
+            cleaned.push_str("$(");
+            idx += 2;
+            continue;
+        }
+        if c == ')' {
+            if let Some(outer) = subst_stack.pop() {
+                quote = outer;
+            }
+            cleaned.push(c);
+            idx += 1;
+            continue;
         }
         if c == '\\' && idx + 1 < all.len() {
             cleaned.push(c);
@@ -570,7 +594,12 @@ pub fn scan_native_paths(text: &str) -> Vec<String> {
             && (i == 0 || !(word_char(chars[i - 1]) || chars[i - 1] == '/' || chars[i - 1] == '.'))
             && chars.get(i + 1).is_some_and(char::is_ascii_alphabetic)
             && matches!(chars.get(i + 2), None | Some('/'));
-        if !(prev_ok && (drive || rooted || msys_drive)) {
+        // `//server/share` (Git Bash UNC, also with mixed `\`), but not `https://host`.
+        let slash_unc = chars[i] == '/'
+            && chars.get(i + 1) == Some(&'/')
+            && chars.get(i + 2).is_some_and(|c| !matches!(c, '/' | '\\') && !c.is_whitespace())
+            && (i == 0 || !matches!(chars[i - 1], ':' | '/' | '\\'));
+        if !(prev_ok && (drive || rooted || msys_drive || slash_unc)) {
             i += 1;
             continue;
         }
@@ -955,6 +984,11 @@ mod tests {
         has(r#"x "C:\Users\John Smith\.horsie\ti.db""#, r"C:\Users\John Smith\.horsie\ti.db");
         has(r"cp a \\server\share\x", r"\\server\share\x");
         assert!(scan_native_paths("git log --oneline src/main.rs").is_empty());
+        // Forward-slash (and mixed) UNC: found, and unresolvable; URLs are not paths.
+        has("cp x '//localhost/c$/Users/me/.horsie/ti.db'", "//localhost/c");
+        has(r"cat //localhost\c$\x", r"//localhost\c");
+        assert!(scan_native_paths("curl https://example.com/x").is_empty());
+        assert!(matches!(sh("//localhost/c"), WinPath::Unresolvable(_)));
         // Verbatim stays whole; no bare `\\` token.
         let v = scan_native_paths(r"cat '\\?\C:\ws\README.md'");
         assert!(v.iter().any(|t| t == r"\\?\C:\ws\README.md"), "{v:?}");
@@ -971,6 +1005,12 @@ mod tests {
         let words = shell_words(r"echo '$'cmd", false);
         assert_eq!(words, vec!["echo", "$cmd"]);
         assert_eq!(shell_words("$'cmd' /c", false), vec!["cmd", "/c"]);
+        // Inside `"$(...)"` quoting starts afresh: `$'cmd'` there IS ANSI-C quoting, and the
+        // outer double quote resumes after `)`.
+        let words = shell_words(r#"echo "$(echo $'c\x6dd')" x"#, false);
+        assert!(words.iter().any(|w| w.contains("cmd")), "{words:?}");
+        let words = shell_words(r#"echo "$(echo ')')"; cmd /c dir"#, false);
+        assert!(words.iter().any(|w| w == "cmd"), "{words:?}");
     }
 
     #[test]

@@ -473,22 +473,40 @@ pub fn evaluate_deterministic_with_context(
 /// Windows: denies `write`/`edit` into the protected Git root, and a `bash` command that names a
 /// path in it unless the command is strictly read-only. `None` elsewhere.
 fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome> {
-    let root = crate::git_bash::protected_git_root()?;
-    let canon_root = canonicalize_best_effort(root);
-    let reaches = |p: &Path| {
-        !crate::native_path::is_unresolvable(p) && PathRef::literal(p.to_path_buf()).could_reach(&canon_root)
+    if !cfg!(windows) {
+        return None;
+    }
+    // What a write must not reach: the `git-bash-path` file (it decides which Git Bash is
+    // trusted), and the Git root in use.
+    let config = canonicalize_best_effort(&crate::git_bash::git_bash_config_path());
+    let root = crate::git_bash::protected_git_root().map(canonicalize_best_effort);
+    let admin_only = crate::git_bash::git_root_is_admin_only();
+    let resolved_ref = |p: &Path| PathRef::literal(p.to_path_buf());
+    let deny = |what: String| {
+        Some(RuleOutcome::Deny(format!(
+            "'{}' would modify {what}; that is not permitted in any mode.",
+            call.name
+        )))
     };
-    let deny = || {
-        RuleOutcome::Deny(format!(
-            "'{}' would modify the Git Bash install Horsie runs shell commands and its security gate with ('{}'); that is not permitted.",
-            call.name,
-            root.display()
-        ))
+    let root_msg = |r: &Path| {
+        format!("the Git Bash install Horsie runs shell commands and its security gate with ('{}')", r.display())
     };
+    let config_msg = || format!("'{}', which decides which Git Bash Horsie trusts", config.display());
     match call.name.as_str() {
         "write" | "edit" => {
             let path = call.arguments.get("path").and_then(|v| v.as_str())?;
-            reaches(&resolve_literal_path(working_dir, path)).then(deny)
+            let target = resolve_literal_path(working_dir, path);
+            if crate::native_path::is_unresolvable(&target) {
+                return None; // The other rules ask for unresolvable paths.
+            }
+            let target = resolved_ref(&target);
+            if target.could_reach(&config) {
+                return deny(config_msg());
+            }
+            match &root {
+                Some(r) if target.could_reach(r) => deny(root_msg(r)),
+                _ => None,
+            }
         }
         "bash" => {
             let cmd = call.arguments.get("command").and_then(|v| v.as_str())?;
@@ -499,11 +517,29 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
             let mut words = crate::native_path::shell_words(cmd, false);
             words.extend(crate::native_path::shell_words(cmd, true));
             words.extend(crate::native_path::scan_native_paths(cmd));
-            let hit = words.iter().any(|w| {
+            for w in &words {
                 let w = w.split_once('=').map_or(w.as_str(), |(_, v)| v);
-                crate::native_path::word_has_separator(w) && reaches(&resolve_path(working_dir, w))
-            });
-            hit.then(deny)
+                if !(crate::native_path::word_has_separator(w) || w == "." || w == "..") {
+                    continue;
+                }
+                let p = resolve_path(working_dir, w);
+                if crate::native_path::is_unresolvable(&p) {
+                    continue;
+                }
+                let p = resolved_ref(&p);
+                if p.could_reach(&config) {
+                    return deny(config_msg());
+                }
+                // A user-named root (agent-writable location): the root, anything in it, and
+                // its ancestors (renaming `…\Programs` swaps the install, M1). A Program Files
+                // root is admin-only, so mentions are left to the OS (M3).
+                if let Some(r) = root.as_ref().filter(|_| !admin_only) {
+                    if p.could_reach_or_be_ancestor_of(r) {
+                        return deny(root_msg(r));
+                    }
+                }
+            }
+            None
         }
         _ => None,
     }
@@ -513,8 +549,9 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
 /// or not the files are sensitive (that is judged separately).
 fn is_plain_reader_pipeline(cmd: &str) -> bool {
     const READERS: &[&str] = &[
+        // Not `xxd` (`xxd -r` writes) (M2).
         "cat", "head", "tail", "less", "more", "ls", "stat", "file", "wc", "grep", "rg", "diff",
-        "cmp", "md5sum", "sha1sum", "sha256sum", "cksum", "strings", "od", "xxd",
+        "cmp", "md5sum", "sha1sum", "sha256sum", "cksum", "strings", "od",
     ];
     let Some(stages) = split_read_only_command_stages(cmd.trim()) else {
         return false;
@@ -524,6 +561,8 @@ fn is_plain_reader_pipeline(cmd: &str) -> bool {
             split_shell_tokens(stage).is_some_and(|tokens| {
                 tokens.first().is_some_and(|p| READERS.contains(&p.as_str()))
                     && !tokens.iter().any(|t| t.contains('>'))
+                    // `rg --pre <cmd>` runs a program on every file (M2).
+                    && !tokens.iter().any(|t| t.starts_with("--pre"))
             })
         })
 }
