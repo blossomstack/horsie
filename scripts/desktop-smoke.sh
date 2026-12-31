@@ -145,6 +145,7 @@ case "$(uname -s)" in
       echo "window hidden to the tray"
       # Getting it back: launching Horsie again shows the hidden window.
       second_instance_shows_first
+      wait_for_log "window shown" 15
       # Quit through the tray menu's Quit command.
       echo "quit" > "$data_dir/horsie.tray-command"
       wait_for_log "tray: quit" 15
@@ -175,6 +176,9 @@ dump_log
 # A clean exit can still hide a broken run: no panics, and no ERROR from Horsie's own targets
 # (`horsie`, `horsie_server`, ...; third-party ERRORs such as gpui's xinput notice are ignored).
 if grep -q "panicked at" "$log"; then fail "a thread panicked"; fi
+# GPUI logs these (with an empty target) when a platform call re-enters it during an update,
+# e.g. a Win32 ShowWindow made inside update_window; frames and input are dropped.
+if grep -q "RefCell already borrowed" "$log"; then fail "re-entrant App borrow"; fi
 if grep -Eq " ERROR .*\bhorsie(_[a-z]+)?(::[A-Za-z0-9_]+)*:" "$log"; then
   fail "Horsie logged an ERROR"
 fi

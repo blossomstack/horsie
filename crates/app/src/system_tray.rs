@@ -663,15 +663,29 @@ mod desktop {
         let _ = preset;
     }
 
-    /// Windows hides the window (it stays reachable from the tray).
-    #[cfg(not(target_os = "linux"))]
+    /// Windows hides the window (it stays reachable from the tray). `ShowWindow` and
+    /// `SetForegroundWindow` deliver window messages synchronously, which re-enter GPUI's window
+    /// procedure, so they run outside `update_window` (inside it the App is already borrowed).
+    #[cfg(target_os = "windows")]
     pub fn hide_main_windows() {
-        defer_with_main_window(|window| {
-            #[cfg(target_os = "windows")]
-            super::windows_tray::hide_window(window);
-            #[cfg(not(target_os = "windows"))]
-            window.minimize_window();
-        });
+        let Some((cx, handle)) = MAIN_WINDOW.with(|slot| slot.borrow().clone()) else {
+            return;
+        };
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let hwnd = cx
+                .update_window(handle, |_, window, _| super::windows_tray::hwnd(window))
+                .ok()
+                .flatten();
+            if let Some(hwnd) = hwnd {
+                super::windows_tray::hide_hwnd(hwnd);
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn hide_main_windows() {
+        defer_with_main_window(|window| window.minimize_window());
     }
 
     /// Linux minimizes the window, as GPUI has no unmap there. Compositors that don't minimize
@@ -712,12 +726,28 @@ mod desktop {
         .detach();
     }
 
+    #[cfg(not(target_os = "windows"))]
     pub fn show_main_windows() {
-        defer_with_main_window(|window| {
-            #[cfg(target_os = "windows")]
-            super::windows_tray::show_window(window);
-            window.activate_window();
-        });
+        defer_with_main_window(|window| window.activate_window());
+    }
+
+    /// See [`hide_main_windows`]: the Win32 calls run outside the App borrow.
+    #[cfg(target_os = "windows")]
+    pub fn show_main_windows() {
+        let Some((cx, handle)) = MAIN_WINDOW.with(|slot| slot.borrow().clone()) else {
+            return;
+        };
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let hwnd = cx
+                .update_window(handle, |_, window, _| super::windows_tray::hwnd(window))
+                .ok()
+                .flatten();
+            if let Some(hwnd) = hwnd {
+                super::windows_tray::show_hwnd(hwnd);
+            }
+            let _ = cx.update_window(handle, |_, window, _| window.activate_window());
+        })
+        .detach();
     }
 
     /// Wayland only raises and focuses a window for a valid XDG activation token (GPUI's own
@@ -1341,7 +1371,7 @@ mod windows_tray {
         });
     }
 
-    fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    pub fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         // Not `window.window_handle()`: GPUI's inherent method of that name wins.
         match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -1350,28 +1380,27 @@ mod windows_tray {
         }
     }
 
-    pub fn hide_window(window: &Window) {
+    /// Call outside any GPUI update: it delivers window messages synchronously.
+    pub fn hide_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
-        if let Some(hwnd) = hwnd(window) {
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
-        }
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
 
-    pub fn show_window(window: &Window) {
+    /// Call outside any GPUI update: it delivers window messages synchronously.
+    pub fn show_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
         };
-        if let Some(hwnd) = hwnd(window) {
-            unsafe {
-                let cmd = if IsIconic(hwnd) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                };
-                ShowWindow(hwnd, cmd);
-                SetForegroundWindow(hwnd);
-            }
+        unsafe {
+            let cmd = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(hwnd, cmd);
+            SetForegroundWindow(hwnd);
         }
+        tracing::info!("window shown");
     }
 }
 
