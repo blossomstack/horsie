@@ -4,6 +4,7 @@ import type {
   ExternalAgentsConfig,
   FullSettings,
   ProviderConfig,
+  RuntimeProbeInfo,
   StatsSummary,
   UpdateSettingsRequest,
 } from "../../api/settings";
@@ -79,6 +80,53 @@ export function normalizeExternalAgents(config?: ExternalAgentsConfig): External
 export function probeIdMatches(meta: ExternalRuntimeMeta, runtimeId: string): boolean {
   const norm = (v: string) => v.toLowerCase().replace(/[-_\s]/g, "");
   return norm(runtimeId) === norm(meta.probeId) || norm(runtimeId) === norm(meta.key);
+}
+
+export type RuntimeProbeStatusKind =
+  | "loading"
+  | "unknown"
+  | "detected"
+  | "detectedWithWarning"
+  | "notFound"
+  | "timedOut"
+  | "error";
+
+export interface RuntimeProbeStatus {
+  kind: RuntimeProbeStatusKind;
+  label: string;
+  badgeTone: "success" | "warning" | "danger" | "neutral";
+  /** Tone for the `probe.error` banner; `null` when there is no message to show. */
+  bannerTone: "warning" | "error" | null;
+}
+
+/**
+ * Maps a runtime probe result to its badge/banner presentation. Covers every shape the
+ * server returns: available (optionally with a non-fatal error, e.g. Pi model listing
+ * failed), binary not found (no resolved path), version check failed (resolved path),
+ * and probe timeout. `probe` is undefined while loading or when the probe request failed.
+ */
+export function runtimeProbeStatus(
+  probe: RuntimeProbeInfo | undefined,
+  probing: boolean,
+): RuntimeProbeStatus {
+  if (!probe) {
+    return probing
+      ? { kind: "loading", label: "Detecting…", badgeTone: "neutral", bannerTone: null }
+      : { kind: "unknown", label: "Unknown", badgeTone: "neutral", bannerTone: null };
+  }
+  if (probe.available) {
+    return probe.error
+      ? { kind: "detectedWithWarning", label: "Detected", badgeTone: "success", bannerTone: "warning" }
+      : { kind: "detected", label: "Detected", badgeTone: "success", bannerTone: null };
+  }
+  if (probe.resolvedBinaryPath) {
+    return { kind: "error", label: "Error", badgeTone: "danger", bannerTone: "error" };
+  }
+  // The core probe wrapper reports timeouts without a resolved path ("Runtime probe timed out after Ns.").
+  if (probe.error && /timed out/i.test(probe.error)) {
+    return { kind: "timedOut", label: "Timed out", badgeTone: "warning", bannerTone: "warning" };
+  }
+  return { kind: "notFound", label: "Not found", badgeTone: "warning", bannerTone: probe.error ? "warning" : null };
 }
 
 /** Merges discovered models into the curated list without duplicates, preserving order. */

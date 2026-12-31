@@ -27,6 +27,7 @@ import {
   mergeModels,
   normalizeExternalAgents,
   probeIdMatches,
+  runtimeProbeStatus,
   type ExternalRuntimeMeta,
 } from "./settingsLogic";
 import {
@@ -154,6 +155,7 @@ function RuntimeCard({
   const discovered = probe?.discoveredModels ?? [];
   const suggestions = mergeModels(config.models, discovered);
   const missingDiscovered = discovered.filter((m) => !config.models.includes(m));
+  const status = runtimeProbeStatus(probe, probing);
 
   return (
     <SettingsCard
@@ -163,15 +165,7 @@ function RuntimeCard({
           ? `${probe.resolvedBinaryPath}${probe.version ? ` · ${probe.version}` : ""}`
           : `Binary: ${config.binaryPath || meta.defaultBinary}`
       }
-      badge={
-        probing ? (
-          <StatusBadge tone="neutral">Detecting…</StatusBadge>
-        ) : probe?.available ? (
-          <StatusBadge tone="success">Detected</StatusBadge>
-        ) : (
-          <StatusBadge tone="warning">Not found</StatusBadge>
-        )
-      }
+      badge={<StatusBadge tone={status.badgeTone}>{status.label}</StatusBadge>}
       actions={
         <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
           Enabled
@@ -184,7 +178,7 @@ function RuntimeCard({
       }
     >
       <div className="flex flex-col gap-3">
-        {probe?.error && <InlineBanner tone="info" message={probe.error} />}
+        {probe?.error && status.bannerTone && <InlineBanner tone={status.bannerTone} message={probe.error} />}
         <div className="grid gap-3 sm:grid-cols-2">
           <FieldLabel label="Binary Path" htmlFor={`${idp}-bin`}>
             <input

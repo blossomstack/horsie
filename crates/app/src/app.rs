@@ -19206,7 +19206,15 @@ impl TiApp {
                     };
                     (text, StatusBadgeTone::Success)
                 }
-                Some(_) => ("Not found".to_string(), StatusBadgeTone::Muted),
+                // Resolved binary that failed its version check is an error; otherwise the
+                // CLI is missing (or the probe timed out), which is a warning.
+                Some(p) if p.resolved_binary_path.is_some() => {
+                    ("Error".to_string(), StatusBadgeTone::Error)
+                }
+                Some(p) if p.error.as_deref().is_some_and(|e| e.contains("timed out")) => {
+                    ("Timed out".to_string(), StatusBadgeTone::Warning)
+                }
+                Some(_) => ("Not found".to_string(), StatusBadgeTone::Warning),
             };
             settings_status_badge(label, tone, &theme).into_any_element()
         };
