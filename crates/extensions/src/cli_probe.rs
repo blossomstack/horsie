@@ -100,8 +100,9 @@ fn nvm_dir(home_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Every `<nvm>/versions/node/<version>/bin`, newest version first, so a CLI installed with
-/// `npm i -g` under any nvm-managed Node is found.
+/// Every `<nvm>/versions/node/<version>/bin`, so a CLI installed with `npm i -g` under any
+/// nvm-managed Node is found: nvm's default version first (`alias/default`, as a login shell
+/// would have it), then the rest newest first.
 #[cfg(target_os = "linux")]
 fn nvm_version_bins(nvm_dir: Option<&Path>) -> Vec<PathBuf> {
     let Some(nvm_dir) = nvm_dir else {
@@ -119,7 +120,68 @@ fn nvm_version_bins(nvm_dir: Option<&Path>) -> Vec<PathBuf> {
         })
         .collect();
     bins.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some(alias) = nvm_default_alias(nvm_dir)
+        && let Some(ix) = bins
+            .iter()
+            .position(|(version, _)| nvm_alias_matches(&alias, version))
+    {
+        let default = bins.remove(ix);
+        bins.insert(0, default);
+    }
     bins.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// What `<nvm>/alias/default` names, following alias files (`lts/*` → `lts/iron` → `v20`) a
+/// few hops, as `nvm alias` writes them.
+#[cfg(target_os = "linux")]
+fn nvm_default_alias(nvm_dir: &Path) -> Option<String> {
+    let alias_dir = nvm_dir.join("alias");
+    let mut name = std::fs::read_to_string(alias_dir.join("default")).ok()?;
+    for _ in 0..5 {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return None;
+        }
+        match std::fs::read_to_string(alias_dir.join(trimmed)) {
+            Ok(next) => name = next,
+            Err(_) => return Some(trimmed.to_string()),
+        }
+    }
+    None
+}
+
+/// Whether an nvm version spec (`v22.3.0`, `22`, `v22.3`, `node`, `stable`) names `version`.
+/// `node`/`stable` match any version, so the newest (first) one is picked.
+#[cfg(target_os = "linux")]
+fn nvm_alias_matches(alias: &str, version: &[u64]) -> bool {
+    if matches!(alias, "node" | "stable") {
+        return true;
+    }
+    let Some(want) = parse_version_dir(alias) else {
+        return false;
+    };
+    want.len() <= version.len() && version[..want.len()] == want[..]
+}
+
+/// [`enriched_cli_path`] for running `binary`. On Linux the directory the CLI was found in
+/// goes first, so an npm launcher (`#!/usr/bin/env node`) under an nvm version runs with that
+/// version's `node`, not whichever `node` comes first on `PATH`.
+pub fn enriched_cli_path_for(binary: &Path) -> Option<OsString> {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = binary.parent().filter(|d| d.is_absolute() && d.is_dir()) {
+        let enriched = enriched_cli_path();
+        let mut dirs = vec![dir.to_path_buf()];
+        dirs.extend(
+            enriched
+                .as_deref()
+                .map(|raw| std::env::split_paths(raw).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+        return merge_path_dirs(None, &dirs).or(enriched);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = binary;
+    enriched_cli_path()
 }
 
 /// Returns Node.js runtime `bin` directories from common version managers, so CLIs shipped
@@ -320,13 +382,15 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Executes a CLI command with a hard timeout and returns its UTF-8 stdout on success.
 ///
-/// The child runs with [`enriched_cli_path`] so script launchers can locate their interpreter.
+/// The child runs with [`enriched_cli_path_for`] so script launchers can locate their
+/// interpreter.
 pub async fn run_cli_capture(
     binary: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> std::result::Result<String, String> {
-    run_cli_capture_with_path(binary, args, timeout, enriched_cli_path().as_deref()).await
+    run_cli_capture_with_path(binary, args, timeout, enriched_cli_path_for(binary).as_deref())
+        .await
 }
 
 async fn run_cli_capture_with_path(
@@ -705,6 +769,53 @@ mod tests {
         // A missing nvm dir contributes nothing.
         assert!(nvm_version_bins(Some(&home.join("no-nvm"))).is_empty());
         assert!(nvm_version_bins(None).is_empty());
+    }
+
+    /// nvm's default (`alias/default`, possibly through `lts/*`) comes before newer installs,
+    /// and the CLI's own bin dir leads the child PATH.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_nvm_default_alias_leads_and_cli_dir_goes_first_on_child_path() {
+        let tmp = TempDir::new("nvm-default");
+        let nvm = tmp.path().join(".nvm");
+        let v18 = nvm.join("versions/node/v18.20.0/bin");
+        let v20 = nvm.join("versions/node/v20.11.1/bin");
+        let v22 = nvm.join("versions/node/v22.3.0/bin");
+        for dir in [&v18, &v20, &v22] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let alias = nvm.join("alias");
+        std::fs::create_dir_all(alias.join("lts")).expect("mkdir");
+
+        // No alias: newest first.
+        assert_eq!(nvm_version_bins(Some(&nvm)), vec![v22.clone(), v20.clone(), v18.clone()]);
+        // Exact and prefix versions.
+        std::fs::write(alias.join("default"), "v18.20.0\n").expect("write");
+        assert_eq!(nvm_version_bins(Some(&nvm))[0], v18);
+        std::fs::write(alias.join("default"), "20").expect("write");
+        assert_eq!(nvm_version_bins(Some(&nvm)), vec![v20.clone(), v22.clone(), v18.clone()]);
+        // Through alias files, as `nvm alias default lts/*` writes them.
+        std::fs::write(alias.join("default"), "lts/*").expect("write");
+        std::fs::write(alias.join("lts/*"), "lts/iron").expect("write");
+        std::fs::write(alias.join("lts/iron"), "v20.11.1").expect("write");
+        assert_eq!(nvm_version_bins(Some(&nvm))[0], v20);
+        // `node` = newest; an uninstalled version falls back to newest first.
+        std::fs::write(alias.join("default"), "node").expect("write");
+        assert_eq!(nvm_version_bins(Some(&nvm))[0], v22);
+        std::fs::write(alias.join("default"), "16").expect("write");
+        assert_eq!(nvm_version_bins(Some(&nvm))[0], v22);
+
+        assert!(nvm_alias_matches("22", &[22, 3, 0]));
+        assert!(nvm_alias_matches("v22.3", &[22, 3, 0]));
+        assert!(!nvm_alias_matches("2", &[22, 3, 0]));
+        assert!(!nvm_alias_matches("lts/iron", &[20, 11, 1]));
+
+        let cli = v18.join("claude");
+        write_fake_exec(&cli, true);
+        let path = enriched_cli_path_for(&cli).expect("path");
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs[0], v18, "the CLI's own dir comes first");
+        assert_eq!(dirs.iter().filter(|d| **d == v18).count(), 1);
     }
 
     #[cfg(unix)]
