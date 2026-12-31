@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, FolderOpen, Monitor, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import type { AgentTarget, ProviderInfo, Space, ThinkingLevel } from "../../api";
 import {
@@ -24,26 +24,18 @@ import {
   THINKING_LEVELS,
   ToggleSwitch,
 } from "./shared";
+import { useComputerControlSupported } from "./computerControlSupport";
 
-/** Whether the server supports Computer Control. Unknown/loading/failed counts as unsupported. */
-function useComputerControlSupported(): boolean {
-  const { api } = useAppStore();
-  const [supported, setSupported] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .getHealth()
-      .then((h) => {
-        if (!cancelled) setSupported(h.capabilities?.computerControl === true);
-      })
-      .catch(() => {
-        if (!cancelled) setSupported(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api]);
-  return supported;
+/** The space fields the form edits, as a comparable string. */
+function formFieldsKey(s: Space): string {
+  return JSON.stringify([
+    s.name,
+    s.tags ?? [],
+    s.defaultTarget ?? null,
+    s.defaultThinkingLevel ?? "",
+    s.computerControlEnabled,
+    s.computerControlAllowedApps ?? [],
+  ]);
 }
 
 interface SpacesTabProps {
@@ -100,8 +92,10 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
   // The space the form was last synced from. The app store refreshes `spaces` (new objects) on
   // every turn/session/bot event, so only overwrite the form when the selected space id changes
   // or when the form still matches what it was last synced from (i.e. no unsaved edits).
+  // A layout effect, so the first paint of a newly selected space already shows its values
+  // (a passive effect briefly rendered the previous/blank form, e.g. the CC switch as off).
   const syncedSpaceRef = useRef<Space | undefined>(undefined);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!selectedSpace) return;
     const prev = syncedSpaceRef.current;
     const sameSpace = prev?.id === selectedSpace.id;
@@ -115,6 +109,9 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
       JSON.stringify(ccAllowedApps) === JSON.stringify(prev.computerControlAllowedApps ?? []);
     syncedSpaceRef.current = selectedSpace;
     if (sameSpace && !formMatchesPrev) return; // keep unsaved edits
+    // A refresh that didn't touch the form's fields: skip the setters (new array/object refs
+    // would force a synchronous re-render before paint on every store event).
+    if (sameSpace && prev && formFieldsKey(prev) ===formFieldsKey(selectedSpace)) return;
     setFormSpaceId(selectedSpace.id);
     setName(selectedSpace.name);
     setTags(selectedSpace.tags ?? []);
