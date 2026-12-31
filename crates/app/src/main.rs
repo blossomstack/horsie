@@ -713,6 +713,10 @@ mod tests {
             gpui_kit::assets::IconName::Image,
             gpui_kit::assets::IconName::ListTodo,
             gpui_kit::assets::IconName::MessageSquare,
+            gpui_kit::assets::IconName::PanelLeftClose,
+            gpui_kit::assets::IconName::PanelLeftOpen,
+            gpui_kit::assets::IconName::PanelRightClose,
+            gpui_kit::assets::IconName::PanelRightOpen,
             gpui_kit::assets::IconName::Pencil,
         ];
         for icon in extra_icons {
