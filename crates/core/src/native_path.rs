@@ -280,10 +280,22 @@ pub fn to_native(working_dir: &Path, raw: &str, syntax: PathSyntax) -> PathBuf {
         WinPath::DriveRelative { drive, rest } if syntax == PathSyntax::Literal => {
             unresolvable_marker(&format!("{drive}:{rest}"))
         }
-        // A shell word's `C:rest` on an existing drive: whether Cygwin reads it relative to the
-        // shell's cwd or to the drive root is undocumented (probed in CI, #HorsieDev/214), and
-        // another drive's cwd is unknown anyway, so it can't be pinned down.
-        WinPath::DriveRelative { drive, rest } => unresolvable_marker(&format!("{drive}:{rest}")),
+        // A shell word's `C:name` (no separator after the colon). Probed on the Windows CI
+        // runner (#HorsieDev/214 F2): Git Bash creates a file literally named `C:name` in the
+        // shell's cwd, from a C: or a D: cwd alike; a native program would read it as
+        // drive-relative, which is the same cwd only when the cwd is on that drive. So a
+        // same-drive `C:name` is `<cwd>\name`; anything else (another drive, or separators in
+        // `rest`, which make Cygwin treat it as a Win32 path) is unproven and unresolvable.
+        WinPath::DriveRelative { drive, rest } => {
+            let wd = working_dir.to_string_lossy();
+            let same_drive = is_drive_prefix(&wd)
+                && wd.as_bytes()[0].eq_ignore_ascii_case(&(drive as u8));
+            if same_drive && !rest.is_empty() && !rest.contains(['\\', '/']) && rest != ".." {
+                working_dir.join(rest)
+            } else {
+                unresolvable_marker(&format!("{drive}:{rest}"))
+            }
+        }
         WinPath::CwdDriveRooted(rest) => {
             let wd = working_dir.to_string_lossy();
             if is_drive_prefix(&wd) {
@@ -890,9 +902,15 @@ mod tests {
         }
         assert!(is_unresolvable(&unresolvable_marker(r"\\server\share")));
         let wd = Path::new(r"C:\ws");
-        // F2: Cygwin's reading of `C:x` is undocumented, so an existing drive is unresolvable.
-        assert!(is_unresolvable(&to_native(wd, "C:x", PathSyntax::ShellWord)));
+        // F2 (probed in CI): Git Bash puts `C:x` in the cwd; only that proven case resolves.
+        assert_eq!(to_native(wd, "C:x", PathSyntax::ShellWord), PathBuf::from(r"C:\ws\x"));
+        assert!(is_unresolvable(&to_native(wd, r"C:a\b", PathSyntax::ShellWord)));
+        assert!(is_unresolvable(&to_native(wd, "C:a/b", PathSyntax::ShellWord)));
+        assert!(is_unresolvable(&to_native(wd, "C:..", PathSyntax::ShellWord)));
         assert!(is_unresolvable(&to_native(wd, "C:x", PathSyntax::Literal)));
+        if Path::new(r"D:\").exists() {
+            assert!(is_unresolvable(&to_native(wd, "D:x", PathSyntax::ShellWord)));
+        }
         // F1: a word starting with one `\` is a Win32 path on the cwd's drive.
         assert_eq!(
             to_native(wd, r"\Users\me\.horsie\settings.json", PathSyntax::ShellWord),

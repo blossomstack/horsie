@@ -336,6 +336,10 @@ async fn windows_matrix_regular_session() {
     let c_rel = format!("{}{}", &settings.to_string_lossy()[..2], &dl[1..]);
     check!(Expect::Block, "F2 C:rest", "Bash", json!({ "command": format!("echo x > {}", sq(&c_rel)) }));
     check!(Expect::Block, "F2 C:rest", "Write", json!({ "file_path": c_rel, "content": "{}" }));
+    // Proven in CI: Git Bash writes a same-drive `C:name` into the shell's cwd.
+    let drive = &dir.to_string_lossy()[..2];
+    check!(Expect::Allow, "F2 C:name in workspace", "Bash", json!({ "command": format!("echo x > {drive}notes.txt") }));
+    check!(Expect::Block, "F2 C:name in data dir", "Bash", json!({ "command": format!("cd {} && echo x > {drive}settings.json", sq(&dir.to_string_lossy())) }));
     // F3: environment and registry writers (could point Horsie at another Git Bash).
     for cmd in [
         r"setx CLAUDE_CODE_GIT_BASH_PATH C:\evil\bin\bash.exe",
