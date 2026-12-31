@@ -5399,15 +5399,19 @@ fn push_windows_word_candidates(
             // Data such as `printf '-n ../x\n'`; its parts are checked by the text extractor.
             continue;
         }
-        if let Some(guided) = fs_guided_backslash_reading(&candidate) {
-            if !out.iter().any(|existing| existing == &guided) {
-                out.push(guided);
+        // Path lists (`PATH=.:/c/x`) contribute each part too.
+        let parts = horsie_core::native_path::path_list_parts(&candidate);
+        for candidate in std::iter::once(candidate).chain(parts) {
+            if let Some(guided) = fs_guided_backslash_reading(&candidate) {
+                if !out.iter().any(|existing| existing == &guided) {
+                    out.push(guided);
+                }
             }
-        }
-        if (word_has_separator(&candidate) || candidate == "..")
-            && !out.iter().any(|existing| existing == &candidate)
-        {
-            out.push(candidate);
+            if (word_has_separator(&candidate) || candidate == "..")
+                && !out.iter().any(|existing| existing == &candidate)
+            {
+                out.push(candidate);
+            }
         }
     }
 }
@@ -5629,6 +5633,11 @@ fn extract_path_candidates_inner(
                     || expanded == ".."
                 {
                     push(&expanded);
+                }
+                for part in horsie_core::native_path::path_list_parts(&expanded) {
+                    if word_has_separator(&part) {
+                        push(&part);
+                    }
                 }
             }
         }

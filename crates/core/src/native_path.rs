@@ -450,6 +450,33 @@ pub fn fs_guided_backslash_reading(word: &str) -> Option<String> {
     (cur != word).then_some(cur)
 }
 
+/// Windows: the parts of a `:`-separated path list (`.:/c/x:/d/y`, as in Git Bash's `PATH`),
+/// keeping drive colons (`C:\x`, `C:/x`) inside their part. A word without a list separator
+/// yields nothing.
+pub fn path_list_parts(word: &str) -> Vec<String> {
+    let b = word.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (i, &c) in b.iter().enumerate() {
+        if c != b':' {
+            continue;
+        }
+        let is_drive_colon = i == start + 1
+            && b[start].is_ascii_alphabetic()
+            && matches!(b.get(i + 1), None | Some(b'\\' | b'/'));
+        if !is_drive_colon {
+            parts.push(word[start..i].to_string());
+            start = i + 1;
+        }
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    parts.push(word[start..].to_string());
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
 /// Windows: the path-looking words of shell text `raw_cmd` read with their backslashes kept
 /// ([`backslash_kept_words`]), plus the [`fs_guided_backslash_reading`] of each, as extra path
 /// candidates. Empty elsewhere.
@@ -465,6 +492,13 @@ pub fn windows_backslash_readings(raw_cmd: &str) -> Vec<String> {
             _ if word.starts_with("-C") && word.len() > 2 => word[2..].to_string(),
             _ => word,
         };
+        // Path lists (`PATH=.:/c/x`): each part on its own.
+        for part in path_list_parts(&value) {
+            if word_has_separator(&part) {
+                out.extend(fs_guided_backslash_reading(&part));
+                out.push(part);
+            }
+        }
         if word_has_separator(&value) {
             out.extend(fs_guided_backslash_reading(&value));
             out.push(value);
@@ -737,6 +771,25 @@ mod tests {
     }
 
     #[test]
+    fn path_lists_split_but_keep_drives() {
+        assert_eq!(path_list_parts(".:/c/x/.horsie"), vec![".", "/c/x/.horsie"]);
+        assert_eq!(path_list_parts(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
+        assert!(path_list_parts(r"C:\x").is_empty());
+        assert!(path_list_parts("plain").is_empty());
+        assert_eq!(path_list_parts("s:foo:bar:"), vec!["s", "foo", "bar"]);
+    }
+
+    #[test]
+    fn ansi_c_quoting_decodes() {
+        let chars: Vec<char> = r"'c\x6dd' rest".chars().collect();
+        assert_eq!(ansi_c_quoted(&chars, 0), Some(("cmd".to_string(), 8)));
+        let chars: Vec<char> = r"'\143md\'x'".chars().collect();
+        assert_eq!(ansi_c_quoted(&chars, 0).map(|r| r.0), Some("cmd'x".to_string()));
+        assert_eq!(ansi_c_quoted(&"'open".chars().collect::<Vec<_>>(), 0), None);
+        assert_eq!(shell_words("$'cmd' /c dir", false), vec!["cmd", "/c", "dir"]);
+    }
+
+    #[test]
     fn case_key_folds_like_ntfs_upcase() {
         assert_eq!(windows_case_key("B\u{131}N"), "bin");
         assert_eq!(windows_case_key("\u{17F}ettings.json"), "settings.json");
@@ -820,6 +873,16 @@ mod tests {
         assert_eq!(program_basename(r"C:\Windows\System32\CMD.EXE"), "cmd");
         assert_eq!(program_basename("/usr/bin/ln"), "ln");
         assert!(is_windows_unparsed_shell("PowerShell.exe") && is_windows_unparsed_shell("pwsh"));
+        // F6: Win32 name aliases and the bash reading of `c\md`.
+        assert_eq!(program_basename("cmd.exe."), "cmd");
+        assert_eq!(program_basename("CMD.EXE::$DATA"), "cmd");
+        assert_eq!(program_basename(r"C:cmd.exe"), "cmd");
+        for cmd in [r"c\md //c dir", "$'cmd' /c dir", "./x.bat", "run.CMD.", "alias ls=cmd", "hash -p /c/x ls", "setx A b", "reg add HKCU\\Environment"] {
+            assert!(windows_shell_escape_hatch(&shell_words(cmd, false)).is_some(), "{cmd}");
+        }
+        for cmd in ["ls -la", "git status", "cargo test", "hash", "echo batch"] {
+            assert!(windows_shell_escape_hatch(&shell_words(cmd, false)).is_none(), "{cmd}");
+        }
         assert!(is_unresolvable(&unresolvable_marker(r"\\server\share")));
         let wd = Path::new(r"C:\ws");
         // F2: Cygwin's reading of `C:x` is undocumented, so an existing drive is unresolvable.
