@@ -665,7 +665,7 @@ export function IssueDetailDrawer({
                 </div>
 
                 {editingDesc ? (
-                  <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)]">
+                  <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] focus-within:border-[var(--accent)]">
                     <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2.5 py-1.5">
                       <div className="inline-flex gap-1">
                         <button

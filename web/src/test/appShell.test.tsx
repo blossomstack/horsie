@@ -235,4 +235,35 @@ describe("AppShell & AuthGate", () => {
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     expect(screen.getByRole("dialog", { name: /quick switcher/i })).toBeInTheDocument();
   });
+
+  it("shows an error with Retry when the built-in Horsie bot can't be loaded", async () => {
+    // The mock lists no root bot and 404s the root space view.
+    render(<Harness authenticated={true} />);
+    expect(await screen.findByText(/Couldn't load Horsie/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("on macOS leaves Ctrl+B / Ctrl+K to a focused text field", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    render(<Harness authenticated={true} />);
+    await screen.findByText("HorsieDev");
+    const field = document.createElement("textarea");
+    document.body.appendChild(field);
+    try {
+      for (const key of ["b", "k"]) {
+        const ev = new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true });
+        field.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+      expect(screen.queryByRole("button", { name: /expand sidebar/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: /quick switcher/i })).not.toBeInTheDocument();
+
+      // Cmd+K is not an editing key, so it still opens the switcher from a field.
+      fireEvent.keyDown(field, { key: "k", metaKey: true });
+      expect(screen.getByRole("dialog", { name: /quick switcher/i })).toBeInTheDocument();
+    } finally {
+      field.remove();
+      platform.mockRestore();
+    }
+  });
 });

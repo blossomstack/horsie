@@ -82,6 +82,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     botsBySpace,
     activeSpaceView,
     refreshSpaceView,
+    refreshAll,
     archiveSession,
     deleteSession,
     subscribeToEvents,
@@ -104,6 +105,31 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     }
     return undefined;
   }, [mode, spaceId, activeSpaceView, rootSpace, botsBySpace]);
+
+  // horsie-server creates the built-in Horsie bot at startup, but older servers (and other
+  // embedders) only create it on the first space view. If it's missing, ask for the root
+  // space view once and refresh; on failure show the error with a retry, not a spinner forever.
+  const [rootBotAttempt, setRootBotAttempt] = useState(0);
+  const [rootBotError, setRootBotError] = useState<string | null>(null);
+  const rootSpaceId = rootSpace?.id;
+  const needsRootBot = mode === "horsie" && rootSpaceId !== undefined && !activeBot;
+  useEffect(() => {
+    if (!needsRootBot || !rootSpaceId) return;
+    let cancelled = false;
+    setRootBotError(null);
+    api
+      .getSpaceView(rootSpaceId)
+      .then(async (view) => {
+        if (!view.rootBot) throw new Error("The server didn't return the built-in Horsie bot.");
+        await refreshAll();
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setRootBotError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, needsRootBot, rootSpaceId, refreshAll, rootBotAttempt]);
 
   const resolvedSpaceId =
     spaceId ?? activeBot?.spaceId ?? rootSpace?.id;
@@ -792,6 +818,23 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   // Empty fallback while bot/session metadata is still resolving
   if (!resolvedSessionId) {
+    if (mode === "horsie" && rootBotError) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+          <AlertTriangle className="h-5 w-5 text-[var(--status-danger-text)]" />
+          <p className="max-w-sm text-[13px] text-[var(--text-secondary)]">
+            Couldn't load Horsie: {rootBotError}
+          </p>
+          <button
+            type="button"
+            onClick={() => setRootBotAttempt((n) => n + 1)}
+            className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 text-center">
         <Loader2 className="h-5 w-5 animate-spin text-[var(--text-muted)]" />

@@ -325,9 +325,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SKIP_BUILD" -eq 1 ]; then
         echo "Build step:     SKIPPED (--skip-build or --binary)"
     elif [ "$PROFILE" = "release" ]; then
-        echo "Build step:     cargo build --release -p horsie-app"
+        echo "Build step:     scripts/build-web.sh && cargo build --release -p horsie-app"
     else
-        echo "Build step:     cargo build -p horsie-app"
+        echo "Build step:     scripts/build-web.sh --if-available && cargo build -p horsie-app"
     fi
     echo "Binary path:    $BINARY"
     echo "Data dir:       $DATA_DIR"
@@ -348,6 +348,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "Helper log:     $HELPER_LOG"
     echo "Launch command: $LAUNCH_CMD_DISPLAY"
     exit 0
+fi
+
+# Step 0: Web UI (release binaries embed web/dist). Runs before the slow cargo gates so a
+# missing Node or a broken web build fails in seconds, not after the test run.
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    if [ "$PROFILE" = "release" ]; then
+        "$REPO_ROOT/scripts/build-web.sh"
+    else
+        "$REPO_ROOT/scripts/build-web.sh" --if-available
+    fi
 fi
 
 # Step 1: Pre-flight test gate

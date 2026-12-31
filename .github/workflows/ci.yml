@@ -18,6 +18,27 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Web UI first: `horsie-server` serves `web/dist` (rust-embed), so the Rust tests and the
+      # E2E smoke test run against the real bundle, as in a release build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Web typecheck
+        working-directory: web
+        run: npm run typecheck
+      - name: Web unit tests
+        working-directory: web
+        run: npm test
+      - name: Build web/dist
+        working-directory: web
+        run: npm run build
+
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
@@ -26,3 +47,23 @@ jobs:
         run: cargo check --locked --workspace --all-targets
       - name: Test
         run: cargo test --locked --workspace
+
+      # Headless browser smoke test against an isolated, demo-seeded horsie-server.
+      - name: Build horsie-server
+        run: cargo build --locked -p horsie-server --bin horsie-server
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install chromium
+      - name: Web E2E smoke test
+        working-directory: web
+        env:
+          HORSIE_SERVER_BIN: target/debug/horsie-server
+        run: npm run e2e
+      - name: Upload E2E screenshots and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-e2e
+          path: web/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
