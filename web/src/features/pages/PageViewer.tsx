@@ -484,6 +484,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
               <button
                 type="button"
                 disabled={reopening}
+                data-close-overflow
                 onClick={() => void handleReopen()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
               >
@@ -500,6 +501,7 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
               <button
                 type="button"
                 onClick={() => setArchiveConfirmOpen(true)}
+                data-close-overflow
                 title="Archive page"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger-border)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-text)]"
               >

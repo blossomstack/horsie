@@ -1,7 +1,13 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { describe, expect, it } from "vitest";
-import { useViewHeaderSlots, ViewHeader, ViewHeaderContext, ViewTitle } from "../components";
+import {
+  revealInViewHeader,
+  useViewHeaderSlots,
+  ViewHeader,
+  ViewHeaderContext,
+  ViewTitle,
+} from "../components";
 
 /** A minimal stand-in for the AppShell title bar. */
 function Shell({ children }: { children: ReactNode }) {
@@ -81,6 +87,29 @@ describe("ViewHeader", () => {
     fireEvent.click(more);
     expect(more).toHaveAttribute("aria-expanded", "true");
     fireEvent.keyDown(window, { key: "Escape" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("reveals a collapsed control for keyboard shortcuts and closes after one-shot actions", () => {
+    render(
+      <Shell>
+        <ViewHeader
+          overflowActions={
+            <>
+              <input aria-label="Search" />
+              <button type="button" data-close-overflow>
+                Refresh
+              </button>
+            </>
+          }
+        />
+      </Shell>,
+    );
+    const more = screen.getByRole("button", { name: "More actions" });
+    act(() => revealInViewHeader(screen.getByRole("textbox", { name: "Search" })));
+    expect(more).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(more).toHaveAttribute("aria-expanded", "false");
   });
 

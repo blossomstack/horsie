@@ -6,7 +6,7 @@ import { useAppStore, useRouter, type SettingsTabId } from "../../state";
 import { AdvancedTab } from "./AdvancedTab";
 import { BotsTab } from "./BotsTab";
 import { ExternalAgentsTab } from "./ExternalAgentsTab";
-import { GeneralTab } from "./GeneralTab";
+import { BrowserSessionCard, GeneralTab } from "./GeneralTab";
 import { ProvidersTab } from "./ProvidersTab";
 import { resolveSettingsTab, SETTINGS_TAB_META } from "./settingsLogic";
 import { confirmDiscard, SettingsDirtyProvider, useAnySettingsDirty } from "./dirtyState";
@@ -152,6 +152,7 @@ function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsT
             {error && (
               <InlineBanner tone="error" message={error} onDismiss={() => void load()} />
             )}
+            {error && !settings && activeTab === "general" && <BrowserSessionCard />}
             {!settings && !error && (
               <div className="flex items-center gap-2 text-[0.8125rem] text-[var(--text-muted)]">
                 <Loader2 className="h-4 w-4 animate-spin" /> Loading settings…

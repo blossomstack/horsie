@@ -375,6 +375,7 @@ export function InboxView() {
             <button
               type="button"
               onClick={() => void fetchInbox({ silent: true })}
+              data-close-overflow
               disabled={loading || refreshing}
               title="Refresh inbox"
               aria-label="Refresh inbox"

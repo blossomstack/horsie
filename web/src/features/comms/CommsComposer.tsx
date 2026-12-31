@@ -24,6 +24,7 @@ import {
   type CommsFeedItem,
 } from "../../api/comms";
 import { BotAvatar } from "../../components/BotAvatar";
+import { uiScale } from "../../utils/rem";
 import {
   buildAmbiguityTargetChips,
   buildMentionCandidates,
@@ -141,7 +142,7 @@ export function CommsComposer({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 160 * uiScale())}px`;
   }, [draft]);
 
   const updateMentionForCursor = useCallback(

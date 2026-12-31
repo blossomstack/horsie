@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
 import type { ContentBlock, Message } from "../../api";
+import { uiScale } from "../../utils/rem";
 import { formatBytes, getComposerAction } from "./state";
 import type { LightboxImage, PendingAttachment } from "./types";
 
@@ -76,12 +77,13 @@ export function Composer({
 
   const action = getComposerAction(draft, attachments.length, isRunning, isSending);
 
-  // Auto-resize textarea smoothly up to 200px
+  // Auto-resize textarea smoothly up to 200px (at the default text size)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    const nextHeight = Math.min(200, Math.max(40, el.scrollHeight));
+    const scale = uiScale();
+    const nextHeight = Math.min(200 * scale, Math.max(40 * scale, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
   }, [draft, sessionId]);
 

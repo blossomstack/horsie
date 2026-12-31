@@ -5,6 +5,34 @@ import type { ExternalAgentsConfig } from "../../api/settings";
 
 export const THINKING_LEVELS: ThinkingLevel[] = ["Off", "Low", "Medium", "High"];
 
+/**
+ * Arrow/Home/End keys for a `role="radiogroup"` of `role="radio"` buttons (ARIA radio pattern):
+ * moves the selection and focus. Pair with `tabIndex={checked ? 0 : -1}` on each radio.
+ */
+export function radioGroupKeyDown<T>(
+  e: React.KeyboardEvent<HTMLElement>,
+  values: readonly T[],
+  current: T,
+  select: (value: T) => void,
+) {
+  const last = values.length - 1;
+  const at = Math.max(0, values.indexOf(current));
+  const next =
+    e.key === "ArrowRight" || e.key === "ArrowDown"
+      ? at === last ? 0 : at + 1
+      : e.key === "ArrowLeft" || e.key === "ArrowUp"
+        ? at === 0 ? last : at - 1
+        : e.key === "Home"
+          ? 0
+          : e.key === "End"
+            ? last
+            : null;
+  if (next === null) return;
+  e.preventDefault();
+  select(values[next]);
+  e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[next]?.focus();
+}
+
 export function SettingsPageHeader({
   title,
   description,

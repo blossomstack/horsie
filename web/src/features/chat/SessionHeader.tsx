@@ -496,98 +496,101 @@ export function SessionHeader({
             )}
           </button>
 
-          {/* Session actions overflow menu */}
-          {session && (
-            <div className="relative" ref={menuPopoverRef}>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen((v) => !v);
-                  setModelOpen(false);
-                  setPermOpen(false);
-                }}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                aria-label="Session actions"
-                aria-expanded={menuOpen}
-              >
-                <MoreHorizontal className="h-4 w-4" />
-              </button>
+          {/* Session actions overflow menu. Without a session it only carries the permission
+              modes, which it needs to do only when the title bar hides their selector. */}
+          <div className={`relative ${session ? "" : "@2xl:hidden"}`} ref={menuPopoverRef}>
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen((v) => !v);
+                setModelOpen(false);
+                setPermOpen(false);
+              }}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              aria-label="Session actions"
+              aria-expanded={menuOpen}
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </button>
 
-              {menuOpen && (
-                <div className="absolute right-0 top-9 z-40 w-48 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-1 shadow-[var(--shadow-lg)]">
-                  <button
-                    type="button"
-                    disabled={Boolean(busyAction)}
-                    onClick={() => void runMenuAction("fork", onFork)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                  >
-                    <GitFork className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                    <span>Fork session</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={Boolean(busyAction)}
-                    onClick={() => void runMenuAction("compact", onCompact)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                  >
-                    <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                    <span>Compact history</span>
-                  </button>
-                  {/* The permission selector is hidden in a narrow title bar; offer it here instead. */}
-                  <div className="@2xl:hidden" role="group" aria-label="Permission mode (menu)">
-                    <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    <div className="px-2.5 pt-1 pb-0.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      Permission mode
-                    </div>
-                    {PERMISSION_MODES.map((pm) => (
-                      <button
-                        key={pm.id}
-                        type="button"
-                        onClick={() => {
-                          void onChangePermissionMode(pm.id);
-                          setMenuOpen(false);
-                        }}
-                        aria-pressed={permissionMode === pm.id}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                      >
-                        <span className="flex items-center gap-2">
-                          <Shield className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                          {pm.label}
-                        </span>
-                        {permissionMode === pm.id && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
-                      </button>
-                    ))}
+            {menuOpen && (
+              <div className="absolute right-0 top-9 z-40 w-48 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-1 shadow-[var(--shadow-lg)]">
+                {session && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void runMenuAction("fork", onFork)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <GitFork className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      <span>Fork session</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void runMenuAction("compact", onCompact)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      <span>Compact history</span>
+                    </button>
+                  </>
+                )}
+                {/* The permission selector is hidden in a narrow title bar; offer it here instead. */}
+                <div className="@2xl:hidden" role="group" aria-label="Permission mode (menu)">
+                  {session && <div className="my-1 border-t border-[var(--border-subtle)]" />}
+                  <div className="px-2.5 pt-1 pb-0.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Permission mode
                   </div>
-                  {isCodingSession && (
-                    <>
-                      <div className="my-1 border-t border-[var(--border-subtle)]" />
-                      <button
-                        type="button"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => void runMenuAction("archive", onArchive)}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                      >
-                        <Archive className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                        <span>Archive session</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          setConfirmDeleteOpen(true);
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--status-danger-text)] transition-colors hover:bg-[var(--status-danger-bg)] disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>Delete session…</span>
-                      </button>
-                    </>
-                  )}
+                  {PERMISSION_MODES.map((pm) => (
+                    <button
+                      key={pm.id}
+                      type="button"
+                      onClick={() => {
+                        void onChangePermissionMode(pm.id);
+                        setMenuOpen(false);
+                      }}
+                      aria-pressed={permissionMode === pm.id}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Shield className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        {pm.label}
+                      </span>
+                      {permissionMode === pm.id && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
+                    </button>
+                  ))}
                 </div>
-              )}
-            </div>
-          )}
+                {isCodingSession && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void runMenuAction("archive", onArchive)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <Archive className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      <span>Archive session</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setConfirmDeleteOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--status-danger-text)] transition-colors hover:bg-[var(--status-danger-bg)] disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete session…</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </>
         }
       />

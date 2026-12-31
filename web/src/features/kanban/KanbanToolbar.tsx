@@ -1,7 +1,7 @@
 import { Check, Filter, Plus, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { IssueLabel, LabelMatchMode } from "../../api/issues";
-import { ViewHeader, ViewTitle } from "../../components/ViewHeader";
+import { revealInViewHeader, ViewHeader, ViewTitle } from "../../components/ViewHeader";
 import { LabelPill } from "./LabelPill";
 
 interface KanbanToolbarProps {
@@ -78,8 +78,12 @@ export function KanbanToolbar({
       ) {
         return;
       }
+      const input = searchInputRef.current;
+      if (!input) return;
       e.preventDefault();
-      searchInputRef.current?.focus();
+      // In a narrow title bar the search field sits in the collapsed "More" menu.
+      revealInViewHeader(input);
+      input.focus();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

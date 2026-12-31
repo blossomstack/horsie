@@ -56,6 +56,7 @@ import {
 import type { FullSettings } from "../../api/settings";
 import { BotAvatar } from "../../components/BotAvatar";
 import { useAppStore } from "../../state";
+import { pxToRem } from "../../utils/rem";
 import {
   BTN_DANGER,
   BTN_PRIMARY,
@@ -752,7 +753,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
               onClick={() =>
                 setCollapsedDirs((prev) => ({ ...prev, [node.path]: !prev[node.path] }))
               }
-              style={{ paddingLeft: `${8 + depth * 12}px` }}
+              style={{ paddingLeft: pxToRem(8 + depth * 12) }}
               className="flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[0.75rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               {collapsed ? (
@@ -775,7 +776,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
             if (node.path === selectedPath || !confirmDiscard(dirty)) return;
             setSelectedPath(node.path);
           }}
-          style={{ paddingLeft: `${8 + depth * 12}px` }}
+          style={{ paddingLeft: pxToRem(8 + depth * 12) }}
           className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[0.75rem] transition-colors cursor-pointer ${
             active
               ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"

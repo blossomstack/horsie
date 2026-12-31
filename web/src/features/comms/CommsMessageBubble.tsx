@@ -62,7 +62,7 @@ function SenderAvatar({
         width={30}
         height={30}
         onError={() => setImgFailed(true)}
-        className="h-[30px] w-[30px] shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
+        className="h-[1.875rem] w-[1.875rem] shrink-0 rounded-full object-cover ring-1 ring-[var(--border-subtle)]"
       />
     );
   }
@@ -70,7 +70,7 @@ function SenderAvatar({
   return (
     <span
       aria-hidden="true"
-      className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.9375rem] ring-1 ring-[var(--border-subtle)] select-none"
+      className="inline-flex h-[1.875rem] w-[1.875rem] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.9375rem] ring-1 ring-[var(--border-subtle)] select-none"
     >
       {senderDisplayIcon(item)}
     </span>

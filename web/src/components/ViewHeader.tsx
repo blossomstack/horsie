@@ -4,16 +4,20 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 
 /**
  * The app shell renders a single title bar per view (nav buttons, breadcrumb, title, actions).
  * Views fill it through <ViewHeader>, which portals into the shell bar's slots, so every view —
  * including its loading and error states — gets exactly one bar.
+ *
+ * Portaled content stays in the view's React tree: React events from the bar bubble to the
+ * view's handlers even though the DOM nodes live in the shell header.
  */
 export interface ViewHeaderSlots {
   titleSlot: HTMLElement | null;
@@ -33,12 +37,11 @@ export function useViewHeaderSlots() {
     setTitleClaims((n) => n + 1);
     return () => setTitleClaims((n) => n - 1);
   });
-  return {
-    slots: { titleSlot, actionsSlot, claimTitle },
-    setTitleSlot,
-    setActionsSlot,
-    titleOverridden: titleClaims > 0,
-  };
+  const slots = useMemo(
+    () => ({ titleSlot, actionsSlot, claimTitle }),
+    [titleSlot, actionsSlot, claimTitle],
+  );
+  return { slots, setTitleSlot, setActionsSlot, titleOverridden: titleClaims > 0 };
 }
 
 /** Standard title text for the shell bar (one `h1` per view). */
@@ -58,7 +61,10 @@ interface ViewHeaderProps {
   title?: ReactNode;
   /** Always-visible actions, right-aligned. Keep them compact on phones. */
   actions?: ReactNode;
-  /** Secondary actions: inline when the title bar is at least 48rem wide, else behind "More". */
+  /**
+   * Secondary actions: inline when the title bar is at least 48rem wide, else behind "More".
+   * Mark buttons that should close the menu after running with `data-close-overflow`.
+   */
   overflowActions?: ReactNode;
 }
 
@@ -80,10 +86,11 @@ export function ViewHeader({ title, actions, overflowActions }: ViewHeaderProps)
       </div>
     ) : null;
 
-  // Rendered on its own (unit tests, or outside the shell): fall back to an inline bar.
+  // Rendered on its own (unit tests, or outside the shell): fall back to an inline bar. It is
+  // a size container too, so the views' `@…:` variants resolve the same way.
   if (!slots) {
     return (
-      <div className="flex items-center justify-between gap-2">
+      <div className="@container relative flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">{title}</div>
         {actionNodes}
       </div>
@@ -98,6 +105,17 @@ export function ViewHeader({ title, actions, overflowActions }: ViewHeaderProps)
   );
 }
 
+const REVEAL_EVENT = "horsie:reveal-overflow";
+
+/**
+ * Makes `el` visible if it sits in a collapsed overflow menu (opens the menu), e.g. before
+ * focusing a search field from a keyboard shortcut. No-op when it is already visible.
+ */
+export function revealInViewHeader(el: HTMLElement) {
+  if (el.offsetParent !== null) return;
+  el.dispatchEvent(new CustomEvent(REVEAL_EVENT, { bubbles: true }));
+}
+
 /**
  * Renders `children` once: inline when the title bar (a size container) is at least 48rem wide;
  * narrower (phones, or desktop with both rails open), collapsed into a popover opened by a
@@ -109,23 +127,42 @@ function OverflowActions({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // Synchronous so the caller can focus the revealed element right away.
+    const onReveal = () => flushSync(() => setOpen(true));
+    el.addEventListener(REVEAL_EVENT, onReveal);
+    return () => el.removeEventListener(REVEAL_EVENT, onReveal);
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
+    const close = () => setOpen(false);
     const onPointerDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      if (ref.current && !ref.current.contains(e.target as Node)) close();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") close();
     };
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    // Crossing the breakpoint must not leave a stale open menu behind.
+    window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
     };
   }, [open]);
 
   return (
-    <div ref={ref} className="@3xl:contents">
+    <div
+      ref={ref}
+      className="@3xl:contents"
+      onClick={(e) => {
+        if ((e.target as HTMLElement).closest("[data-close-overflow]")) setOpen(false);
+      }}
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}

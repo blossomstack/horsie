@@ -1,5 +1,6 @@
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { radioGroupKeyDown } from "../features/settings/shared";
 import {
   applyFontSize,
   FONT_SIZE_OPTIONS,
@@ -12,13 +13,20 @@ import {
 function TextSizeControl() {
   const [size, setSize] = useFontSize();
   return (
-    <div role="radiogroup" aria-label="Text size">
+    <div
+      role="radiogroup"
+      aria-label="Text size"
+      onKeyDown={(e) =>
+        radioGroupKeyDown(e, FONT_SIZE_OPTIONS.map((o) => o.value), size, setSize)
+      }
+    >
       {FONT_SIZE_OPTIONS.map((o) => (
         <button
           key={o.value}
           type="button"
           role="radio"
           aria-checked={size === o.value}
+          tabIndex={size === o.value ? 0 : -1}
           onClick={() => setSize(o.value)}
         >
           {o.label}
@@ -74,6 +82,20 @@ describe("UI text size", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Default" }));
     expect(document.documentElement.dataset.fontSize).toBeUndefined();
     expect(window.localStorage.getItem(FONT_SIZE_STORAGE_KEY)).toBeNull();
+  });
+
+  it("arrow keys move the selection (ARIA radio group)", () => {
+    render(<TextSizeControl />);
+    const current = screen.getByRole("radio", { name: "Default" });
+    current.focus();
+    fireEvent.keyDown(current, { key: "ArrowRight" });
+    expect(screen.getByRole("radio", { name: "Large" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("radio", { name: "Large" })).toHaveFocus();
+    expect(document.documentElement.dataset.fontSize).toBe("large");
+    fireEvent.keyDown(screen.getByRole("radio", { name: "Large" }), { key: "Home" });
+    expect(screen.getByRole("radio", { name: "Small" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByRole("radio", { name: "Small" }), { key: "ArrowLeft" });
+    expect(screen.getByRole("radio", { name: "Extra large" })).toHaveAttribute("aria-checked", "true");
   });
 
   it("follows a change made in another tab", () => {

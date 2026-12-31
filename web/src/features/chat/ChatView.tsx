@@ -74,6 +74,14 @@ export interface ChatViewProps {
   sessionId?: string;
 }
 
+/**
+ * React events from the session header, portaled into the shell's title bar, bubble to the chat
+ * container too; only drags over the chat area itself should count.
+ */
+function isOutsideChatArea(e: React.DragEvent): boolean {
+  return !e.currentTarget.contains(e.target as Node);
+}
+
 export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewProps) {
   const {
     api,
@@ -461,6 +469,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   // Drag & drop handlers
   const handleDragOver = useCallback((e: React.DragEvent) => {
+    if (isOutsideChatArea(e)) return;
     if (e.dataTransfer?.types.includes("Files")) {
       e.preventDefault();
       setIsDragOver(true);
@@ -474,6 +483,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
+      if (isOutsideChatArea(e)) return;
       e.preventDefault();
       setIsDragOver(false);
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {

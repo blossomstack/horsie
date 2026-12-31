@@ -140,6 +140,13 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
           await page.keyboard.press("Escape");
           await expect(page.getByTestId("view-header-overflow")).toBeHidden();
         }
+        if (vp.name === "phone" && view.name === "issues") {
+          // `/` still reaches the search field when it is collapsed into the menu.
+          await page.locator("body").click({ position: { x: 5, y: vp.height - 5 } });
+          await page.keyboard.press("/");
+          await expect(page.getByRole("textbox", { name: "Search issues" })).toBeFocused();
+          await page.keyboard.press("Escape");
+        }
       });
     }
     await test.step(`${vp.name} settings`, async () => {

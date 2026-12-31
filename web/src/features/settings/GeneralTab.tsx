@@ -18,6 +18,7 @@ import {
   BTN_SECONDARY,
   FieldLabel,
   InlineBanner,
+  radioGroupKeyDown,
   SaveBar,
   SELECT_CLASS,
   SettingsCard,
@@ -53,7 +54,7 @@ export function GeneralTab({
   onSettingsSaved,
   onOpenSetupWizard,
 }: GeneralTabProps) {
-  const { api, authRequired, signOut } = useAppStore();
+  const { api } = useAppStore();
   const { preference, setPreference } = useTheme();
   const [fontSize, setFontSize] = useFontSize();
 
@@ -148,6 +149,9 @@ export function GeneralTab({
         <div
           role="radiogroup"
           aria-label="Theme preference"
+          onKeyDown={(e) =>
+            radioGroupKeyDown(e, THEME_OPTIONS.map((o) => o.value), preference, setPreference)
+          }
           className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-global)] p-1"
         >
           {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
@@ -158,6 +162,7 @@ export function GeneralTab({
                 type="button"
                 role="radio"
                 aria-checked={active}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setPreference(value)}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
                   active
@@ -182,6 +187,9 @@ export function GeneralTab({
           <div
             role="radiogroup"
             aria-labelledby="ui-text-size-label"
+            onKeyDown={(e) =>
+              radioGroupKeyDown(e, FONT_SIZE_OPTIONS.map((o) => o.value), fontSize, setFontSize)
+            }
             className="inline-flex flex-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-global)] p-1"
           >
             {FONT_SIZE_OPTIONS.map(({ value, label, rootPx }) => {
@@ -192,6 +200,7 @@ export function GeneralTab({
                   type="button"
                   role="radio"
                   aria-checked={active}
+                  tabIndex={active ? 0 : -1}
                   onClick={() => setFontSize(value)}
                   className={`inline-flex items-baseline gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors cursor-pointer ${
                     active
@@ -289,21 +298,25 @@ export function GeneralTab({
 
       <SaveBar dirty={dirty} saving={saving} onSave={() => void handleSave()} onRevert={handleRevert} />
 
-      {authRequired && (
-        <SettingsCard
-          title="Browser Session"
-          description="Clear the HttpOnly session cookie and return to the sign-in screen."
-        >
-          <button
-            type="button"
-            onClick={() => void signOut()}
-            className={BTN_SECONDARY}
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            Sign Out
-          </button>
-        </SettingsCard>
-      )}
+      <BrowserSessionCard />
     </div>
+  );
+}
+
+// Sign Out (when auth is on): its only place in the UI, so SettingsView also shows it when the
+// settings themselves fail to load.
+export function BrowserSessionCard() {
+  const { authRequired, signOut } = useAppStore();
+  if (!authRequired) return null;
+  return (
+    <SettingsCard
+      title="Browser Session"
+      description="Clear the HttpOnly session cookie and return to the sign-in screen."
+    >
+      <button type="button" onClick={() => void signOut()} className={BTN_SECONDARY}>
+        <LogOut className="h-3.5 w-3.5" />
+        Sign Out
+      </button>
+    </SettingsCard>
   );
 }
