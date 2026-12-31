@@ -594,7 +594,7 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
       {actionError && (
         <div
           role="alert"
-          className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2 text-[12.5px] text-[var(--status-danger-text)]"
+          className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2 text-[0.78125rem] text-[var(--status-danger-text)]"
         >
           <span className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" />
@@ -613,17 +613,17 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
 
       {/* Main 4-column board */}
       {loading ? (
-        <div className="flex flex-1 items-center justify-center gap-2 text-[13px] text-[var(--text-muted)]">
+        <div className="flex flex-1 items-center justify-center gap-2 text-[0.8125rem] text-[var(--text-muted)]">
           <Loader2 className="h-4 w-4 animate-spin" />
           <span>Loading board…</span>
         </div>
       ) : loadError ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
-          <p className="text-[13.5px] text-[var(--status-danger-text)]">{loadError}</p>
+          <p className="text-[0.84375rem] text-[var(--status-danger-text)]">{loadError}</p>
           <button
             type="button"
             onClick={() => void fetchBoard(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>Retry</span>

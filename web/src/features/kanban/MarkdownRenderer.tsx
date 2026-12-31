@@ -132,11 +132,11 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
           className="my-2 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)]"
         >
           {lang && (
-            <div className="border-b border-[var(--border-subtle)] px-3 py-1 font-mono text-[10.5px] text-[var(--text-muted)]">
+            <div className="border-b border-[var(--border-subtle)] px-3 py-1 font-mono text-[0.65625rem] text-[var(--text-muted)]">
               {lang}
             </div>
           )}
-          <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)]">
+          <pre className="overflow-x-auto p-3 font-mono text-[0.75rem] leading-relaxed text-[var(--text-primary)]">
             <code>{codeLines.join("\n")}</code>
           </pre>
         </div>,
@@ -160,10 +160,10 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
       const text = headingMatch[2];
       const headingClass =
         level === 1
-          ? "mt-3 mb-1.5 text-[16px] font-semibold tracking-tight text-[var(--text-primary)]"
+          ? "mt-3 mb-1.5 text-[1rem] font-semibold tracking-tight text-[var(--text-primary)]"
           : level === 2
-            ? "mt-3 mb-1 text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]"
-            : "mt-2.5 mb-1 text-[13.5px] font-semibold text-[var(--text-primary)]";
+            ? "mt-3 mb-1 text-[0.90625rem] font-semibold tracking-tight text-[var(--text-primary)]"
+            : "mt-2.5 mb-1 text-[0.84375rem] font-semibold text-[var(--text-primary)]";
       blocks.push(
         <div key={`h-${i}`} className={headingClass}>
           {renderInline(text, `h-${i}`)}
@@ -216,7 +216,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
             item.checked !== undefined ? (
               <li key={idx} className="flex list-none -ml-4 items-start gap-2">
                 <span
-                  className={`mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[9px] ${
+                  className={`mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[0.5625rem] ${
                     item.checked
                       ? "border-[var(--accent)] bg-[var(--accent)] text-white"
                       : "border-[var(--border-strong)] bg-[var(--bg-input)]"
@@ -289,7 +289,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
   }
 
   return (
-    <div className={`text-[13.5px] leading-relaxed break-words ${className}`}>
+    <div className={`text-[0.84375rem] leading-relaxed break-words ${className}`}>
       {blocks}
     </div>
   );

@@ -70,7 +70,7 @@ function SenderAvatar({
   return (
     <span
       aria-hidden="true"
-      className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[15px] ring-1 ring-[var(--border-subtle)] select-none"
+      className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.9375rem] ring-1 ring-[var(--border-subtle)] select-none"
     >
       {senderDisplayIcon(item)}
     </span>
@@ -111,9 +111,9 @@ function AttachmentList({
                 src={att.url}
                 alt={att.filename}
                 loading="lazy"
-                className="max-h-48 max-w-[260px] object-cover"
+                className="max-h-48 max-w-[16.25rem] object-cover"
               />
-              <span className="absolute inset-x-0 bottom-0 truncate bg-black/60 px-2 py-0.5 text-left text-[11px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+              <span className="absolute inset-x-0 bottom-0 truncate bg-black/60 px-2 py-0.5 text-left text-[0.6875rem] text-white opacity-0 transition-opacity group-hover:opacity-100">
                 {att.filename}
               </span>
             </button>
@@ -128,11 +128,11 @@ function AttachmentList({
               key={att.id}
               href={att.url}
               download={att.filename}
-              className="inline-flex max-w-[280px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              className="inline-flex max-w-[17.5rem] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[0.75rem] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
             >
               <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
               <span className="truncate font-medium">{att.filename}</span>
-              <span className="shrink-0 text-[11px] text-[var(--text-muted)] tabular-nums">
+              <span className="shrink-0 text-[0.6875rem] text-[var(--text-muted)] tabular-nums">
                 {formatAttachmentSize(att.sizeBytes)}
               </span>
               <Download className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
@@ -158,7 +158,7 @@ export function CommsMessageBubble({
     return (
       <div className="my-2 flex items-center gap-3 px-2" role="status">
         <div className="h-px flex-1 bg-[var(--border-subtle)]" />
-        <span className="inline-flex max-w-[80%] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-0.5 text-[11.5px] text-[var(--text-muted)]">
+        <span className="inline-flex max-w-[80%] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-0.5 text-[0.71875rem] text-[var(--text-muted)]">
           <span className="truncate">{label}</span>
           {item.createdAt && (
             <span className="shrink-0 opacity-75">· {formatRelativeTimestamp(item.createdAt)}</span>
@@ -209,11 +209,11 @@ export function CommsMessageBubble({
       <div role="group" aria-label={ariaLabel} className="flex justify-end px-1">
         <div className="flex max-w-[82%] flex-col items-end gap-1 sm:max-w-[74%]">
           {(recipientControl || autoRouted || item.createdAt) && (
-            <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+            <div className="flex flex-wrap items-center justify-end gap-1.5 text-[0.71875rem] text-[var(--text-muted)]">
               {recipientControl}
               {autoRouted && (
                 <span
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[0.65625rem] font-medium text-[var(--text-secondary)]"
                   title="Automatically routed by Horsie"
                 >
                   <Sparkles className="h-2.5 w-2.5 text-[var(--accent-text)]" />
@@ -226,7 +226,7 @@ export function CommsMessageBubble({
             </div>
           )}
 
-          <div className="w-full rounded-2xl rounded-tr-sm border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
+          <div className="w-full rounded-2xl rounded-tr-sm border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-3.5 py-2.5 text-[0.84375rem] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
             {displayBody && (
               <p className="m-0 whitespace-pre-wrap break-words">{displayBody}</p>
             )}
@@ -235,7 +235,7 @@ export function CommsMessageBubble({
               <button
                 type="button"
                 onClick={() => onToggleExpand(item.id)}
-                className="mt-1.5 inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent-text)] hover:underline"
+                className="mt-1.5 inline-flex items-center gap-1 text-[0.75rem] font-medium text-[var(--accent-text)] hover:underline"
               >
                 {expanded ? (
                   <>
@@ -272,7 +272,7 @@ export function CommsMessageBubble({
       )}
 
       <div className="min-w-0 max-w-[82%] flex-1 sm:max-w-[76%]">
-        <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+        <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[0.71875rem] text-[var(--text-muted)]">
           {canJumpSender ? (
             <button
               type="button"
@@ -290,13 +290,13 @@ export function CommsMessageBubble({
           {recipientControl}
 
           {item.kind && (
-            <span className="rounded-full bg-[var(--bg-active)] px-1.5 py-0.5 text-[10.5px] font-medium capitalize text-[var(--text-secondary)]">
+            <span className="rounded-full bg-[var(--bg-active)] px-1.5 py-0.5 text-[0.65625rem] font-medium capitalize text-[var(--text-secondary)]">
               {item.kind}
             </span>
           )}
 
           {autoRouted && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[0.65625rem] font-medium text-[var(--text-secondary)]">
               <Sparkles className="h-2.5 w-2.5 text-[var(--accent-text)]" />
               Auto-routed
             </span>
@@ -307,7 +307,7 @@ export function CommsMessageBubble({
               type="button"
               onClick={() => onSelectThread(item.threadId!)}
               title={`Filter by thread ${item.threadId}`}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[0.65625rem] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
               <GitBranch className="h-2.5 w-2.5" />
               <span className="font-mono">{item.threadId.slice(0, 8)}</span>
@@ -319,9 +319,9 @@ export function CommsMessageBubble({
           )}
         </div>
 
-        <div className="rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
+        <div className="rounded-2xl rounded-tl-sm border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3.5 py-2.5 text-[0.84375rem] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
           {item.subject && (
-            <div className="mb-1 text-[12.5px] font-semibold text-[var(--text-primary)]">
+            <div className="mb-1 text-[0.78125rem] font-semibold text-[var(--text-primary)]">
               {item.subject}
             </div>
           )}
@@ -333,7 +333,7 @@ export function CommsMessageBubble({
             <button
               type="button"
               onClick={() => onToggleExpand(item.id)}
-              className="mt-1.5 inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent-text)] hover:underline"
+              className="mt-1.5 inline-flex items-center gap-1 text-[0.75rem] font-medium text-[var(--accent-text)] hover:underline"
             >
               {expanded ? (
                 <>

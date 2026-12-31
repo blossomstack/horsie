@@ -141,7 +141,7 @@ export function Composer({
           {pendingMessages.map((pm) => (
             <div
               key={pm.id}
-              className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)]"
+              className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2.5 py-1.5 text-[0.75rem] text-[var(--text-secondary)]"
             >
               <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
               <span className="shrink-0 font-medium text-[var(--text-primary)]">Queued</span>
@@ -164,7 +164,7 @@ export function Composer({
       {sendError && (
         <div
           role="alert"
-          className="mb-2 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12px] text-[var(--status-danger-text)]"
+          className="mb-2 flex items-center gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.75rem] text-[var(--status-danger-text)]"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span className="flex-1">{sendError}</span>
@@ -187,7 +187,7 @@ export function Composer({
             {attachments.map((att) => (
               <div
                 key={att.localId}
-                className="group relative flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] pr-1.5 text-[12px]"
+                className="group relative flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] pr-1.5 text-[0.75rem]"
               >
                 {att.isImage && att.previewUrl ? (
                   <button
@@ -213,11 +213,11 @@ export function Composer({
                     <FileIcon className="h-4 w-4" />
                   </div>
                 )}
-                <div className="max-w-[140px] py-1">
-                  <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                <div className="max-w-[8.75rem] py-1">
+                  <div className="truncate text-[0.75rem] font-medium text-[var(--text-primary)]">
                     {att.filename}
                   </div>
-                  <div className="text-[10.5px] text-[var(--text-muted)]">
+                  <div className="text-[0.65625rem] text-[var(--text-muted)]">
                     {formatBytes(att.sizeBytes)}
                   </div>
                 </div>
@@ -270,7 +270,7 @@ export function Composer({
             rows={1}
             placeholder={computedPlaceholder}
             aria-label="Message composer"
-            className="max-h-[200px] min-h-[40px] flex-1 resize-none border-0 bg-transparent py-2 text-[13.5px] leading-[1.45] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            className="max-h-[12.5rem] min-h-[40px] flex-1 resize-none border-0 bg-transparent py-2 text-[0.84375rem] leading-[1.45] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
 
           {/* Unified Send <-> Stop button */}
@@ -317,7 +317,7 @@ export function Composer({
       </div>
 
       {/* Subtle status / keyboard hint */}
-      <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
+      <div className="mt-1.5 flex items-center justify-between px-1 text-[0.6875rem] text-[var(--text-muted)]">
         <span>
           {isRunning
             ? "Running — type to steer or press Stop"

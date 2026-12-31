@@ -152,7 +152,7 @@ export function GeneralTab({
                 role="radio"
                 aria-checked={active}
                 onClick={() => setPreference(value)}
-                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
                   active
                     ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -221,10 +221,10 @@ export function GeneralTab({
       >
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
-            <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              Full autonomy mode (<code className="text-[12px]">root_bot_autonomy</code>)
+            <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
+              Full autonomy mode (<code className="text-[0.75rem]">root_bot_autonomy</code>)
             </div>
-            <p className="text-[12px] text-[var(--text-secondary)]">
+            <p className="text-[0.75rem] text-[var(--text-secondary)]">
               {rootBotAutonomy === "full"
                 ? "Full autonomy: Horsie can create spaces, configure bots, and manage fleet settings without asking for confirmation first."
                 : "Confirm first (recommended): Horsie will ask for your confirmation before making sensitive fleet or space-level changes."}

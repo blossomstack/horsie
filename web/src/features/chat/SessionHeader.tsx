@@ -192,12 +192,12 @@ export function SessionHeader({
                   }
                 }}
                 aria-label="Session title"
-                className="w-56 rounded-md border border-[var(--accent)] bg-[var(--bg-input)] px-2 py-0.5 text-[13.5px] font-semibold text-[var(--text-primary)]"
+                className="w-56 rounded-md border border-[var(--accent)] bg-[var(--bg-input)] px-2 py-0.5 text-[0.84375rem] font-semibold text-[var(--text-primary)]"
               />
             </div>
           ) : (
             <div className="flex min-w-0 items-center gap-1.5">
-              <h1 className="truncate text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <h1 className="truncate text-[0.875rem] font-semibold tracking-tight text-[var(--text-primary)]">
                 {title}
               </h1>
               {canEditTitle && (
@@ -212,7 +212,7 @@ export function SessionHeader({
                 </button>
               )}
               {isRunning && (
-                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--status-running)]/12 px-2 py-0.5 text-[11px] font-medium text-[var(--status-running)]">
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--status-running)]/12 px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--status-running)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-running)] animate-pulse-dot" />
                   <span>Running</span>
                 </span>
@@ -226,7 +226,7 @@ export function SessionHeader({
           {/* Context usage pill */}
           {usage && usage.contextUsed > 0 && (
             <div
-              className="hidden items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-1 text-[11px] tabular-nums text-[var(--text-muted)] lg:inline-flex"
+              className="hidden items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-1 text-[0.6875rem] tabular-nums text-[var(--text-muted)] lg:inline-flex"
               title={`Context used: ${usage.contextUsed.toLocaleString()} tokens${
                 usage.contextWindow ? ` / ${usage.contextWindow.toLocaleString()}` : ""
               }`}
@@ -258,7 +258,7 @@ export function SessionHeader({
                 setPermOpen(false);
                 setMenuOpen(false);
               }}
-              className="inline-flex h-7 max-w-[190px] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 max-w-[11.875rem] items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[0.75rem] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               aria-label="Select model and thinking level"
               aria-expanded={modelOpen}
             >
@@ -271,7 +271,7 @@ export function SessionHeader({
               <div className="absolute right-0 top-9 z-40 w-72 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] shadow-[var(--shadow-lg)]">
                 {/* Thinking level */}
                 <div className="border-b border-[var(--border-subtle)] p-2.5">
-                  <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <div className="mb-1.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     Thinking Level
                   </div>
                   <div className="grid grid-cols-4 gap-1">
@@ -282,7 +282,7 @@ export function SessionHeader({
                           key={lvl}
                           type="button"
                           onClick={() => void onChangeThinking(lvl)}
-                          className={`rounded-md py-1 text-[11.5px] font-medium transition-colors ${
+                          className={`rounded-md py-1 text-[0.71875rem] font-medium transition-colors ${
                             active
                               ? "bg-[var(--accent)] text-white"
                               : "bg-[var(--bg-rail-space)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -298,7 +298,7 @@ export function SessionHeader({
                 {/* External runtimes + Native providers */}
                 <div className="max-h-72 overflow-y-auto p-2">
                   {/* External CLI runtimes */}
-                  <div className="mb-1 px-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <div className="mb-1 px-1.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     Agent Runtimes
                   </div>
                   {(
@@ -323,7 +323,7 @@ export function SessionHeader({
                             });
                             setModelOpen(false);
                           }}
-                          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] transition-colors ${
+                          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[0.75rem] transition-colors ${
                             isSelectedRuntime && !currentTarget.value.model
                               ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                               : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -331,7 +331,7 @@ export function SessionHeader({
                         >
                           <span>{rt.label}</span>
                           {probe && !probe.available && (
-                            <span className="text-[10.5px] text-[var(--text-muted)]">
+                            <span className="text-[0.65625rem] text-[var(--text-muted)]">
                               not found
                             </span>
                           )}
@@ -354,7 +354,7 @@ export function SessionHeader({
                                     });
                                     setModelOpen(false);
                                   }}
-                                  className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11.5px] transition-colors ${
+                                  className={`flex w-full items-center justify-between rounded px-2 py-1 text-left text-[0.71875rem] transition-colors ${
                                     selected
                                       ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -374,12 +374,12 @@ export function SessionHeader({
                   {/* Native providers */}
                   {providers.length > 0 && (
                     <>
-                      <div className="mb-1 mt-2.5 px-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      <div className="mb-1 mt-2.5 px-1.5 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                         Native Providers
                       </div>
                       {providers.map((prov) => (
                         <div key={prov.id} className="mb-1.5">
-                          <div className="px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                          <div className="px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--text-muted)]">
                             {prov.name}
                           </div>
                           {prov.models.map((m) => {
@@ -398,7 +398,7 @@ export function SessionHeader({
                                   });
                                   setModelOpen(false);
                                 }}
-                                className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] transition-colors ${
+                                className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[0.75rem] transition-colors ${
                                   selected
                                     ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                                     : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -427,7 +427,7 @@ export function SessionHeader({
                 setModelOpen(false);
                 setMenuOpen(false);
               }}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-[0.75rem] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               aria-label="Permission mode"
               aria-expanded={permOpen}
             >
@@ -456,8 +456,8 @@ export function SessionHeader({
                       }`}
                     >
                       <div>
-                        <div className="text-[12.5px] font-medium">{pm.label}</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">{pm.hint}</div>
+                        <div className="text-[0.78125rem] font-medium">{pm.label}</div>
+                        <div className="text-[0.6875rem] text-[var(--text-muted)]">{pm.hint}</div>
                       </div>
                       {active && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
                     </button>
@@ -471,7 +471,7 @@ export function SessionHeader({
           <button
             type="button"
             onClick={onToggleInspector}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] transition-colors ${
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[0.75rem] transition-colors ${
               inspectorOpen
                 ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]"
                 : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -513,7 +513,7 @@ export function SessionHeader({
                     type="button"
                     disabled={Boolean(busyAction)}
                     onClick={() => void runMenuAction("fork", onFork)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   >
                     <GitFork className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                     <span>Fork session</span>
@@ -522,7 +522,7 @@ export function SessionHeader({
                     type="button"
                     disabled={Boolean(busyAction)}
                     onClick={() => void runMenuAction("compact", onCompact)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   >
                     <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                     <span>Compact history</span>
@@ -534,7 +534,7 @@ export function SessionHeader({
                         type="button"
                         disabled={Boolean(busyAction)}
                         onClick={() => void runMenuAction("archive", onArchive)}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                       >
                         <Archive className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                         <span>Archive session</span>
@@ -546,7 +546,7 @@ export function SessionHeader({
                           setMenuOpen(false);
                           setConfirmDeleteOpen(true);
                         }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--status-danger-text)] transition-colors hover:bg-[var(--status-danger-bg)] disabled:opacity-50"
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[0.78125rem] text-[var(--status-danger-text)] transition-colors hover:bg-[var(--status-danger-bg)] disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         <span>Delete session…</span>
@@ -574,7 +574,7 @@ export function SessionHeader({
             className="w-full max-w-sm rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-5 shadow-[var(--shadow-lg)]"
           >
             <div className="flex items-start justify-between gap-2">
-              <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+              <h2 className="text-[0.9375rem] font-semibold text-[var(--text-primary)]">
                 Delete session?
               </h2>
               <button
@@ -586,7 +586,7 @@ export function SessionHeader({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="mt-2 text-[13px] text-[var(--text-secondary)]">
+            <p className="mt-2 text-[0.8125rem] text-[var(--text-secondary)]">
               This will permanently delete <strong className="text-[var(--text-primary)]">{title}</strong>{" "}
               and its message history. This cannot be undone.
             </p>
@@ -594,7 +594,7 @@ export function SessionHeader({
               <button
                 type="button"
                 onClick={() => setConfirmDeleteOpen(false)}
-                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
                 Cancel
               </button>
@@ -602,7 +602,7 @@ export function SessionHeader({
                 type="button"
                 disabled={busyAction === "delete"}
                 onClick={() => void runMenuAction("delete", onDelete)}
-                className="rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[12.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
               >
                 {busyAction === "delete" ? "Deleting…" : "Delete"}
               </button>

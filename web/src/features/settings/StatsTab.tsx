@@ -22,11 +22,11 @@ const RANGES: Array<{ value: StatsRange; label: string }> = [
 function StatTile({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
     <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
-      <div className="text-[11.5px] font-medium text-[var(--text-muted)]">{label}</div>
-      <div className="mt-1 text-[20px] font-semibold tabular-nums tracking-tight text-[var(--text-primary)]">
+      <div className="text-[0.71875rem] font-medium text-[var(--text-muted)]">{label}</div>
+      <div className="mt-1 text-[1.25rem] font-semibold tabular-nums tracking-tight text-[var(--text-primary)]">
         {value}
       </div>
-      {sub && <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">{sub}</div>}
+      {sub && <div className="mt-0.5 text-[0.71875rem] text-[var(--text-secondary)]">{sub}</div>}
     </div>
   );
 }
@@ -42,13 +42,13 @@ function BarList({
   ariaLabel: string;
 }) {
   if (bars.length === 0) {
-    return <div className="text-[12.5px] text-[var(--text-muted)]">No usage in this range.</div>;
+    return <div className="text-[0.78125rem] text-[var(--text-muted)]">No usage in this range.</div>;
   }
   return (
     <ul aria-label={ariaLabel} className="flex flex-col gap-2">
       {bars.map((b) => (
         <li key={b.key} className="group flex items-center gap-3" title={`${b.label}: ${format(b.value)}`}>
-          <span className="w-[38%] min-w-0 truncate text-[12.5px] text-[var(--text-secondary)]">
+          <span className="w-[38%] min-w-0 truncate text-[0.78125rem] text-[var(--text-secondary)]">
             {b.label}
           </span>
           <span className="relative h-3 flex-1">
@@ -57,7 +57,7 @@ function BarList({
               style={{ width: `${Math.max(b.ratio * 100, b.value > 0 ? 1.5 : 0)}%` }}
             />
           </span>
-          <span className="w-[72px] shrink-0 text-right text-[12px] tabular-nums text-[var(--text-primary)]">
+          <span className="w-[72px] shrink-0 text-right text-[0.75rem] tabular-nums text-[var(--text-primary)]">
             {format(b.value)}
           </span>
         </li>
@@ -122,7 +122,7 @@ export function StatsTab() {
               role="radio"
               aria-checked={range === r.value}
               onClick={() => setRange(r.value)}
-              className={`rounded-md px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`rounded-md px-3 py-1 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
                 range === r.value
                   ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -134,7 +134,7 @@ export function StatsTab() {
         </div>
         <select
           aria-label="Space filter"
-          className={`${SELECT_CLASS} w-auto min-w-[180px]`}
+          className={`${SELECT_CLASS} w-auto min-w-[11.25rem]`}
           value={spaceId}
           onChange={(e) => setSpaceId(e.target.value)}
         >
@@ -204,8 +204,8 @@ export function StatsTab() {
 
           <SettingsCard title="By Model">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12.5px]">
-                <thead className="text-[11.5px] text-[var(--text-muted)]">
+              <table className="w-full text-left text-[0.78125rem]">
+                <thead className="text-[0.71875rem] text-[var(--text-muted)]">
                   <tr>
                     <th className={TH}>Model</th>
                     <th className={TH}>Turns</th>
@@ -220,7 +220,7 @@ export function StatsTab() {
                     <tr key={`${m.providerId}/${m.modelId}`} className="border-t border-[var(--border-subtle)]">
                       <td className="py-1.5 pr-3">
                         <div className="text-[var(--text-primary)]">{m.modelId}</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">{m.providerId}</div>
+                        <div className="text-[0.6875rem] text-[var(--text-muted)]">{m.providerId}</div>
                       </td>
                       <td className={TD}>{m.turns.toLocaleString()}</td>
                       <td className={TD}>{formatTokens(m.inputTokens)}</td>
@@ -238,8 +238,8 @@ export function StatsTab() {
 
           <SettingsCard title="By Space">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-[12.5px]">
-                <thead className="text-[11.5px] text-[var(--text-muted)]">
+              <table className="w-full text-left text-[0.78125rem]">
+                <thead className="text-[0.71875rem] text-[var(--text-muted)]">
                   <tr>
                     <th className={TH}>Space</th>
                     <th className={TH}>Turns</th>

@@ -151,7 +151,7 @@ export function ProvidersTab({ onProvidersChanged }: { onProvidersChanged?: () =
       />
       {error && <InlineBanner tone="error" message={error} onDismiss={() => setError(null)} />}
       {loading && providers.length === 0 && (
-        <div className="flex items-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+        <div className="flex items-center gap-2 text-[0.78125rem] text-[var(--text-muted)]">
           <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading providers…
         </div>
       )}
@@ -365,7 +365,7 @@ function ProviderCard({
         </div>
 
         {(provider.kind === "Vertex" || provider.includeThoughts !== undefined) && (
-          <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--text-secondary)]">
+          <label className="flex items-center gap-2.5 text-[0.78125rem] text-[var(--text-secondary)]">
             <ToggleSwitch
               ariaLabel={`Include thoughts for ${provider.name}`}
               checked={draft.includeThoughts}
@@ -384,7 +384,7 @@ function ProviderCard({
 
         <div className="border-t border-[var(--border-subtle)] pt-3">
           <div className="mb-2 flex items-center justify-between gap-2">
-            <h4 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+            <h4 className="text-[0.78125rem] font-semibold text-[var(--text-primary)]">
               Models ({provider.models.length})
             </h4>
             <button
@@ -415,7 +415,7 @@ function ProviderCard({
             {provider.models.map((m) => (
               <span
                 key={m}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-kbd)] px-2 py-0.5 text-[12px] text-[var(--text-primary)]"
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-kbd)] px-2 py-0.5 text-[0.75rem] text-[var(--text-primary)]"
               >
                 {m}
                 <button
@@ -435,7 +435,7 @@ function ProviderCard({
               </span>
             ))}
             {provider.models.length === 0 && (
-              <span className="text-[12px] text-[var(--text-muted)]">No models curated yet.</span>
+              <span className="text-[0.75rem] text-[var(--text-muted)]">No models curated yet.</span>
             )}
           </div>
           {discovered.length > 0 && (
@@ -446,7 +446,7 @@ function ProviderCard({
                   type="button"
                   disabled={busy !== null}
                   onClick={() => void addModel(m)}
-                  className="inline-flex items-center gap-1 rounded-md border border-dashed border-[var(--border-strong)] px-2 py-0.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-md border border-dashed border-[var(--border-strong)] px-2 py-0.5 text-[0.75rem] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
                   <Plus className="h-3 w-3" /> {m}
                 </button>

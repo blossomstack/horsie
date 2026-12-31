@@ -46,13 +46,13 @@ export function ChatPlaceholder({ mode, spaceId, sessionId }: ChatPlaceholderPro
             <Bot className="h-5 w-5 text-[var(--accent)]" />
           )}
         </div>
-        <h2 className="mt-4 text-[17px] font-semibold tracking-tight text-[var(--text-primary)]">
+        <h2 className="mt-4 text-[1.0625rem] font-semibold tracking-tight text-[var(--text-primary)]">
           {title}
         </h2>
-        <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+        <p className="mt-1.5 text-[0.8125rem] leading-relaxed text-[var(--text-secondary)]">
           {subtitle}
         </p>
-        <div className="mt-5 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-1 text-[11.5px] text-[var(--text-muted)]">
+        <div className="mt-5 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-1 text-[0.71875rem] text-[var(--text-muted)]">
           <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
           Chat timeline, streaming composer &amp; tool cards arrive in Phase 2
         </div>

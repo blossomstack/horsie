@@ -308,7 +308,7 @@ export function QuickSwitcher() {
       onKeyDown={onKeyDown}
     >
       <div
-        className="w-full max-w-[560px] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]"
+        className="w-full max-w-[35rem] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]"
         style={{ boxShadow: "var(--shadow-lg)" }}
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
@@ -323,12 +323,12 @@ export function QuickSwitcher() {
             role="combobox"
             aria-expanded="true"
             aria-controls="quick-switcher-list"
-            className="w-full bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            className="w-full bg-transparent text-[0.84375rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
           {(loading || creating) && (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--text-muted)]" />
           )}
-          <kbd className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+          <kbd className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.65625rem] text-[var(--text-muted)]">
             ESC
           </kbd>
         </div>
@@ -336,7 +336,7 @@ export function QuickSwitcher() {
         {error && (
           <div
             role="alert"
-            className="border-b border-[var(--border-subtle)] px-3.5 py-2 text-[12px] text-[var(--status-danger-text)]"
+            className="border-b border-[var(--border-subtle)] px-3.5 py-2 text-[0.75rem] text-[var(--status-danger-text)]"
           >
             {error}
           </div>
@@ -346,10 +346,10 @@ export function QuickSwitcher() {
           id="quick-switcher-list"
           role="listbox"
           ref={listRef}
-          className="max-h-[360px] overflow-y-auto p-1.5"
+          className="max-h-[22.5rem] overflow-y-auto p-1.5"
         >
           {rows.length === 0 ? (
-            <div className="px-3 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
+            <div className="px-3 py-8 text-center text-[0.78125rem] text-[var(--text-muted)]">
               No matches for “{query}”
             </div>
           ) : (
@@ -365,7 +365,7 @@ export function QuickSwitcher() {
                   data-row-index={idx}
                   onMouseEnter={() => selectIndex(idx)}
                   onClick={() => void activate(row)}
-                  className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors cursor-pointer ${
+                  className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-[0.8125rem] transition-colors cursor-pointer ${
                     active
                       ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -379,7 +379,7 @@ export function QuickSwitcher() {
                           Create issue “{row.title}”
                         </span>
                       </span>
-                      <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                      <span className="shrink-0 text-[0.6875rem] text-[var(--text-muted)]">
                         in <span className="font-medium text-[var(--text-primary)]">{row.spaceName}</span>
                         {userSpaces.length > 1 && " · Tab to change"}
                         {!row.explicit && " · click to create"}
@@ -394,13 +394,13 @@ export function QuickSwitcher() {
                             {row.item.label}
                           </span>
                           {row.item.detail && (
-                            <span className="block truncate text-[11.5px] text-[var(--text-muted)]">
+                            <span className="block truncate text-[0.71875rem] text-[var(--text-muted)]">
                               {row.item.detail}
                             </span>
                           )}
                         </span>
                       </span>
-                      <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                      <span className="shrink-0 text-[0.6875rem] text-[var(--text-muted)]">
                         {row.item.category}
                       </span>
                     </>
@@ -410,7 +410,7 @@ export function QuickSwitcher() {
             })
           )}
         </div>
-        <div className="flex items-center gap-3 border-t border-[var(--border-subtle)] px-3.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+        <div className="flex items-center gap-3 border-t border-[var(--border-subtle)] px-3.5 py-1.5 text-[0.6875rem] text-[var(--text-muted)]">
           <span>↑↓ navigate</span>
           <span>↵ open</span>
           <span>+ title → new issue</span>

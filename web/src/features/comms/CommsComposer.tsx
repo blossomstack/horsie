@@ -402,7 +402,7 @@ export function CommsComposer({
       {/* Drag-and-drop overlay */}
       {dragOver && (
         <div className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-xl border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)] backdrop-blur-[1px]">
-          <span className="text-[13px] font-semibold text-[var(--accent-text)]">
+          <span className="text-[0.8125rem] font-semibold text-[var(--accent-text)]">
             Drop files or images to attach
           </span>
         </div>
@@ -415,7 +415,7 @@ export function CommsComposer({
           aria-label="Mention targets"
           className="absolute bottom-full left-4 right-4 z-20 mb-2 max-h-60 max-w-md overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-1 shadow-[var(--shadow-lg)]"
         >
-          <div className="px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+          <div className="px-2.5 py-1 text-[0.65625rem] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
             Mention target
           </div>
           {mentionCandidates.map((candidate, idx) => {
@@ -440,22 +440,22 @@ export function CommsComposer({
                 {candidate.bot ? (
                   <BotAvatar bot={candidate.bot} fallbackLabel={candidate.label} size={22} />
                 ) : (
-                  <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[13px]">
+                  <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[0.8125rem]">
                     {candidate.icon}
                   </span>
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[13px] font-semibold text-[var(--accent-text)]">
+                    <span className="truncate text-[0.8125rem] font-semibold text-[var(--accent-text)]">
                       @{candidate.alias}
                     </span>
                     {candidate.label !== candidate.alias && (
-                      <span className="truncate text-[12px] text-[var(--text-secondary)]">
+                      <span className="truncate text-[0.75rem] text-[var(--text-secondary)]">
                         {candidate.label}
                       </span>
                     )}
                   </div>
-                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                  <div className="truncate text-[0.6875rem] text-[var(--text-muted)]">
                     {candidate.subtitle}
                   </div>
                 </div>
@@ -469,7 +469,7 @@ export function CommsComposer({
       {ambiguity && (
         <div className="mb-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2.5">
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2 text-[12.5px] text-[var(--status-warning-text)]">
+            <div className="flex items-start gap-2 text-[0.78125rem] text-[var(--status-warning-text)]">
               <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{ambiguity.reason}</span>
             </div>
@@ -488,7 +488,7 @@ export function CommsComposer({
                 key={target}
                 type="button"
                 onClick={() => handleApplyAmbiguityTarget(target)}
-                className="cursor-pointer rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[12px] font-semibold text-[var(--accent-text)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                className="cursor-pointer rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[0.75rem] font-semibold text-[var(--accent-text)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
               >
                 @{target}
               </button>
@@ -501,7 +501,7 @@ export function CommsComposer({
       {sendError && (
         <div
           role="alert"
-          className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12.5px] text-[var(--status-danger-text)]"
+          className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[0.78125rem] text-[var(--status-danger-text)]"
         >
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" />
@@ -524,7 +524,7 @@ export function CommsComposer({
           {staged.map((att) => (
             <div
               key={att.localId}
-              className="group relative flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-1.5 text-[12px]"
+              className="group relative flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2 py-1.5 text-[0.75rem]"
             >
               {att.isImage && att.previewUrl ? (
                 <img
@@ -535,11 +535,11 @@ export function CommsComposer({
               ) : (
                 <FileText className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
               )}
-              <div className="min-w-0 max-w-[160px]">
+              <div className="min-w-0 max-w-[10rem]">
                 <div className="truncate font-medium text-[var(--text-primary)]">
                   {att.filename}
                 </div>
-                <div className="text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                <div className="text-[0.65625rem] text-[var(--text-muted)] tabular-nums">
                   {formatAttachmentSize(att.sizeBytes)}
                 </div>
               </div>
@@ -615,7 +615,7 @@ export function CommsComposer({
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          className="max-h-40 min-h-[32px] flex-1 resize-none border-0 bg-transparent py-1 text-[13.5px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
+          className="max-h-40 min-h-[32px] flex-1 resize-none border-0 bg-transparent py-1 text-[0.84375rem] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
         />
 
         <button
@@ -623,20 +623,20 @@ export function CommsComposer({
           onClick={() => void handleSend()}
           disabled={!canSend}
           aria-label="Send message"
-          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-[12.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-[0.78125rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
           <span className="hidden sm:inline">Send</span>
         </button>
       </div>
 
-      <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
+      <div className="mt-1.5 flex items-center justify-between px-1 text-[0.6875rem] text-[var(--text-muted)]">
         <span>
-          Type <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[10.5px]">@</kbd> to mention · Paste or drop images
+          Type <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[0.65625rem]">@</kbd> to mention · Paste or drop images
         </span>
         <span className="hidden sm:inline">
-          <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[10.5px]">Enter</kbd> to send ·{" "}
-          <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[10.5px]">Shift+Enter</kbd> newline
+          <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[0.65625rem]">Enter</kbd> to send ·{" "}
+          <kbd className="rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[0.65625rem]">Shift+Enter</kbd> newline
         </span>
       </div>
     </div>

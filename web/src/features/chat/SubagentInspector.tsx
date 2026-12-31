@@ -134,13 +134,13 @@ export function SubagentInspector({
   return (
     <aside
       aria-label="Subagent Inspector"
-      className="flex h-full w-[360px] max-w-[45vw] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-rail-space)]"
+      className="flex h-full w-[22.5rem] max-w-[45vw] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-rail-space)]"
     >
       {/* Header */}
       <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5">
         <div className="flex items-center gap-2">
           <Bot className="h-4 w-4 text-[var(--accent-text)]" />
-          <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+          <span className="text-[0.8125rem] font-semibold text-[var(--text-primary)]">
             Subagent Inspector
           </span>
         </div>
@@ -179,7 +179,7 @@ export function SubagentInspector({
                   key={sub.toolCallId}
                   type="button"
                   onClick={() => onSelectToolCallId(sub.toolCallId)}
-                  className={`inline-flex max-w-[160px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors ${
+                  className={`inline-flex max-w-[10rem] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[0.71875rem] transition-colors ${
                     selected
                       ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                       : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -199,10 +199,10 @@ export function SubagentInspector({
           {/* Selected subagent task summary */}
           {selectedEntry && (
             <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/60 px-3.5 py-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              <div className="text-[0.6875rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Task
               </div>
-              <p className="mt-0.5 line-clamp-3 text-[12px] leading-[1.45] text-[var(--text-primary)]">
+              <p className="mt-0.5 line-clamp-3 text-[0.75rem] leading-[1.45] text-[var(--text-primary)]">
                 {selectedEntry.task}
               </p>
             </div>
@@ -211,14 +211,14 @@ export function SubagentInspector({
           {/* Live subagent transcript */}
           <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-3 space-y-2.5">
             {loading && transcript.messages.length === 0 && (
-              <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-[var(--text-muted)]">
+              <div className="flex items-center justify-center gap-2 py-10 text-[0.78125rem] text-[var(--text-muted)]">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 <span>Loading subagent transcript…</span>
               </div>
             )}
 
             {loadError && (
-              <div className="rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3 text-[12px] text-[var(--status-danger-text)]">
+              <div className="rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3 text-[0.75rem] text-[var(--status-danger-text)]">
                 {loadError}
               </div>
             )}
@@ -228,13 +228,13 @@ export function SubagentInspector({
               return (
                 <div
                   key={msg.id}
-                  className={`rounded-lg border p-2.5 text-[12.5px] ${
+                  className={`rounded-lg border p-2.5 text-[0.78125rem] ${
                     msg.role === "User"
                       ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
                       : "border-transparent bg-transparent px-1"
                   }`}
                 >
-                  <div className="mb-1 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                  <div className="mb-1 flex items-center justify-between text-[0.65625rem] text-[var(--text-muted)]">
                     <span className="font-semibold uppercase tracking-wider">
                       {msg.role}
                     </span>
@@ -251,7 +251,7 @@ export function SubagentInspector({
                               key={idx}
                               text={block.value.text}
                               spaceId={spaceId}
-                              className="text-[12.5px]"
+                              className="text-[0.78125rem]"
                             />
                           );
                         case "ToolCall":
@@ -296,7 +296,7 @@ export function SubagentInspector({
                   <MarkdownContent
                     text={transcript.streaming.text}
                     spaceId={spaceId}
-                    className="text-[12.5px]"
+                    className="text-[0.78125rem]"
                   />
                 )}
               </div>
@@ -308,10 +308,10 @@ export function SubagentInspector({
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
             <Bot className="h-5 w-5" />
           </div>
-          <p className="mt-3 text-[13px] font-medium text-[var(--text-primary)]">
+          <p className="mt-3 text-[0.8125rem] font-medium text-[var(--text-primary)]">
             No subagents yet
           </p>
-          <p className="mt-1 text-[12px] text-[var(--text-muted)]">
+          <p className="mt-1 text-[0.75rem] text-[var(--text-muted)]">
             When this session spawns a subagent, its live transcript and tool calls will appear here.
           </p>
         </div>

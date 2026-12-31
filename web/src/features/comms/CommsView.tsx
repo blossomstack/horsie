@@ -252,10 +252,10 @@ export function CommsView() {
             <MessagesSquare className="h-4 w-4" />
           </span>
           <div>
-            <h1 className="m-0 text-[14.5px] font-semibold leading-tight text-[var(--text-primary)]">
+            <h1 className="m-0 text-[0.90625rem] font-semibold leading-tight text-[var(--text-primary)]">
               Comms
             </h1>
-            <p className="m-0 text-[11.5px] text-[var(--text-muted)]">
+            <p className="m-0 text-[0.71875rem] text-[var(--text-muted)]">
               Unified cross-space group chat
             </p>
           </div>
@@ -266,7 +266,7 @@ export function CommsView() {
             aria-label="Filter by space"
             value={spaceFilter}
             onChange={(e) => setSpaceFilter(e.target.value)}
-            className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)]"
+            className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[0.78125rem] text-[var(--text-primary)] focus:border-[var(--accent)]"
           >
             <option value="">All Spaces</option>
             {sortedSpaces.map((space) => (
@@ -291,12 +291,12 @@ export function CommsView() {
 
       {/* Active thread filter bar */}
       {threadFilter && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)] px-4 py-1.5 text-[12px]">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)] px-4 py-1.5 text-[0.75rem]">
           <div className="flex items-center gap-1.5 text-[var(--text-primary)]">
             <GitBranch className="h-3.5 w-3.5 text-[var(--accent-text)]" />
             <span>
               Filtered by thread{" "}
-              <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px]">
+              <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[0.6875rem]">
                 {threadFilter}
               </code>
             </span>
@@ -304,7 +304,7 @@ export function CommsView() {
           <button
             type="button"
             onClick={() => setThreadFilter(null)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-hover)]"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[0.71875rem] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-hover)]"
           >
             <X className="h-3 w-3" />
             Clear thread
@@ -322,18 +322,18 @@ export function CommsView() {
           {loading ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-[var(--text-muted)]">
               <Loader2 className="h-5 w-5 animate-spin" />
-              <span className="text-[12.5px]">Loading Comms feed…</span>
+              <span className="text-[0.78125rem]">Loading Comms feed…</span>
             </div>
           ) : error ? (
             <div className="mx-auto my-8 max-w-md rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-center">
               <AlertCircle className="mx-auto mb-2 h-5 w-5 text-[var(--status-danger)]" />
-              <p className="m-0 text-[13px] font-medium text-[var(--status-danger-text)]">
+              <p className="m-0 text-[0.8125rem] font-medium text-[var(--status-danger-text)]">
                 {error}
               </p>
               <button
                 type="button"
                 onClick={() => void fetchFeed()}
-                className="mt-3 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="mt-3 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 Retry
               </button>
@@ -343,14 +343,14 @@ export function CommsView() {
               <div className="mb-3 inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
                 <MessagesSquare className="h-6 w-6" />
               </div>
-              <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
+              <h2 className="m-0 text-[0.9375rem] font-semibold text-[var(--text-primary)]">
                 {threadFilter
                   ? "No messages in this thread"
                   : spaceFilter
                     ? "No messages for this space yet"
                     : "Start a cross-space conversation"}
               </h2>
-              <p className="mt-1.5 max-w-sm text-[12.5px] text-[var(--text-secondary)]">
+              <p className="mt-1.5 max-w-sm text-[0.78125rem] text-[var(--text-secondary)]">
                 Mention <span className="font-semibold text-[var(--accent-text)]">@Horsie</span>, any
                 space maintainer, or{" "}
                 <span className="font-semibold text-[var(--accent-text)]">@all</span> — or write
@@ -361,14 +361,14 @@ export function CommsView() {
                   <button
                     type="button"
                     onClick={() => setStarterMention("@Horsie ")}
-                    className="cursor-pointer rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] font-medium text-[var(--accent-text)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                    className="cursor-pointer rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[0.75rem] font-medium text-[var(--accent-text)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
                   >
                     @Horsie
                   </button>
                   <button
                     type="button"
                     onClick={() => setStarterMention("@all ")}
-                    className="cursor-pointer rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] font-medium text-[var(--accent-text)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                    className="cursor-pointer rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[0.75rem] font-medium text-[var(--accent-text)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
                   >
                     @all
                   </button>
@@ -398,7 +398,7 @@ export function CommsView() {
           <button
             type="button"
             onClick={() => scrollToBottom("smooth")}
-            className="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-white shadow-[var(--shadow-md)] transition-transform hover:scale-[1.02] hover:bg-[var(--accent-hover)]"
+            className="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[0.75rem] font-medium text-white shadow-[var(--shadow-md)] transition-transform hover:scale-[1.02] hover:bg-[var(--accent-hover)]"
           >
             <ArrowDown className="h-3.5 w-3.5" />
             {unseenCount} new {unseenCount === 1 ? "message" : "messages"}

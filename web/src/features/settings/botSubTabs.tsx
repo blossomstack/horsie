@@ -528,12 +528,12 @@ export function BotInstructionsSubTab({ bot }: { bot: Bot }) {
         }
       >
         {loading ? (
-          <div className="flex items-center gap-2 py-8 text-[13px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 py-8 text-[0.8125rem] text-[var(--text-muted)]">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading instructions…
           </div>
         ) : preview ? (
-          <div className="prose prose-sm max-w-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-4 text-[13px] text-[var(--text-primary)]">
+          <div className="prose prose-sm max-w-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-4 text-[0.8125rem] text-[var(--text-primary)]">
             {draft.trim() ? (
               <ReactMarkdown remarkPlugins={[remarkGfm]}>{draft}</ReactMarkdown>
             ) : (
@@ -548,9 +548,9 @@ export function BotInstructionsSubTab({ bot }: { bot: Bot }) {
               onChange={(e) => setDraft(e.target.value)}
               rows={14}
               placeholder="# Role & Guidelines&#10;&#10;Describe this bot's responsibilities, tone, and boundaries…"
-              className={`${INPUT_CLASS} font-mono text-[12.5px] leading-relaxed`}
+              className={`${INPUT_CLASS} font-mono text-[0.78125rem] leading-relaxed`}
             />
-            <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
+            <div className="flex items-center justify-between text-[0.71875rem] text-[var(--text-muted)]">
               <span>{dirty ? "Unsaved changes" : "Saved"}</span>
               <span className="tabular-nums">{draft.length.toLocaleString()} chars</span>
             </div>
@@ -753,7 +753,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
                 setCollapsedDirs((prev) => ({ ...prev, [node.path]: !prev[node.path] }))
               }
               style={{ paddingLeft: `${8 + depth * 12}px` }}
-              className="flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[0.75rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
             >
               {collapsed ? (
                 <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
@@ -776,7 +776,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
             setSelectedPath(node.path);
           }}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
-          className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[12px] transition-colors cursor-pointer ${
+          className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[0.75rem] transition-colors cursor-pointer ${
             active
               ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -844,11 +844,11 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-[200px_1fr]">
           {/* Tree */}
-          <div className="max-h-[340px] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-1.5">
+          <div className="max-h-[21.25rem] overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-1.5">
             {listLoading ? (
-              <div className="p-3 text-[12px] text-[var(--text-muted)]">Loading…</div>
+              <div className="p-3 text-[0.75rem] text-[var(--text-muted)]">Loading…</div>
             ) : tree.length === 0 ? (
-              <div className="p-3 text-[12px] text-[var(--text-muted)]">No memory files yet.</div>
+              <div className="p-3 text-[0.75rem] text-[var(--text-muted)]">No memory files yet.</div>
             ) : (
               renderNodes(tree)
             )}
@@ -859,21 +859,21 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
             {selectedPath ? (
               <>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
+                  <span className="truncate font-mono text-[0.75rem] font-medium text-[var(--text-primary)]">
                     {selectedPath}
                   </span>
                   <button
                     type="button"
                     disabled={saving}
                     onClick={() => void handleDeleteFile(selectedPath)}
-                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded px-2 py-1 text-[0.71875rem] text-[var(--text-muted)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer"
                   >
                     <Trash2 className="h-3 w-3" />
                     Delete
                   </button>
                 </div>
                 {fileLoading ? (
-                  <div className="flex items-center gap-2 py-8 text-[12.5px] text-[var(--text-muted)]">
+                  <div className="flex items-center gap-2 py-8 text-[0.78125rem] text-[var(--text-muted)]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     Reading {selectedPath}…
                   </div>
@@ -883,7 +883,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
                     value={draftContent}
                     onChange={(e) => setDraftContent(e.target.value)}
                     rows={12}
-                    className={`${INPUT_CLASS} font-mono text-[12.5px] leading-relaxed`}
+                    className={`${INPUT_CLASS} font-mono text-[0.78125rem] leading-relaxed`}
                   />
                 )}
                 <SaveBar
@@ -894,7 +894,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
                 />
               </>
             ) : (
-              <div className="flex h-[220px] items-center justify-center rounded-lg border border-dashed border-[var(--border-strong)] text-[12.5px] text-[var(--text-muted)]">
+              <div className="flex h-[13.75rem] items-center justify-center rounded-lg border border-dashed border-[var(--border-strong)] text-[0.78125rem] text-[var(--text-muted)]">
                 Select a memory file to view or edit.
               </div>
             )}
@@ -1018,9 +1018,9 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
           </div>
 
           {loading ? (
-            <div className="py-4 text-[12.5px] text-[var(--text-muted)]">Loading plugins…</div>
+            <div className="py-4 text-[0.78125rem] text-[var(--text-muted)]">Loading plugins…</div>
           ) : plugins.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-4 text-center text-[12.5px] text-[var(--text-muted)]">
+            <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-4 text-center text-[0.78125rem] text-[var(--text-muted)]">
               No plugins configured for this bot.
             </div>
           ) : (
@@ -1039,11 +1039,11 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                         {p.isDirect && <StatusBadge tone="neutral">Direct</StatusBadge>}
                       </div>
                       {p.description && (
-                        <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                        <p className="mt-0.5 text-[0.75rem] text-[var(--text-secondary)]">
                           {p.description}
                         </p>
                       )}
-                      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <div className="mt-2 flex flex-wrap gap-1.5 text-[0.6875rem] text-[var(--text-muted)]">
                         <span>Skills: {p.skillCount}</span>
                         <span>•</span>
                         <span>Agents: {p.subagentCount}</span>
@@ -1057,7 +1057,7 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                           {p.skillNames.map((s) => (
                             <span
                               key={`sk-${s}`}
-                              className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                              className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.6875rem] text-[var(--text-secondary)]"
                             >
                               skill:{s}
                             </span>
@@ -1065,7 +1065,7 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                           {p.subagentNames.map((a) => (
                             <span
                               key={`ag-${a}`}
-                              className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                              className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.6875rem] text-[var(--text-secondary)]"
                             >
                               agent:{a}
                             </span>
@@ -1073,7 +1073,7 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                           {p.hookEvents.map((h) => (
                             <span
                               key={`hk-${h}`}
-                              className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                              className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 text-[0.6875rem] text-[var(--text-secondary)]"
                             >
                               hook:{h}
                             </span>
@@ -1110,9 +1110,9 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
         }
       >
         {loading ? (
-          <div className="py-4 text-[12.5px] text-[var(--text-muted)]">Loading MCP servers…</div>
+          <div className="py-4 text-[0.78125rem] text-[var(--text-muted)]">Loading MCP servers…</div>
         ) : servers.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-4 text-center text-[12.5px] text-[var(--text-muted)]">
+          <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-4 text-center text-[0.78125rem] text-[var(--text-muted)]">
             No MCP servers configured.
           </div>
         ) : (
@@ -1137,12 +1137,12 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                         {srv.status.type === "Error" ? "Error" : srv.status.type}
                       </StatusBadge>
                     </div>
-                    <span className="text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                    <span className="text-[0.71875rem] text-[var(--text-muted)] tabular-nums">
                       {srv.transportKind} • {srv.toolCount} tools
                     </span>
                   </div>
                   {srv.status.type === "Error" && (
-                    <p className="mt-1.5 text-[12px] text-[var(--status-danger-text)]">
+                    <p className="mt-1.5 text-[0.75rem] text-[var(--status-danger-text)]">
                       {srv.status.value}
                     </p>
                   )}
@@ -1151,13 +1151,13 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                       {srv.toolNames.slice(0, 12).map((t) => (
                         <span
                           key={t}
-                          className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
+                          className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[0.65625rem] text-[var(--text-secondary)]"
                         >
                           {t}
                         </span>
                       ))}
                       {srv.toolNames.length > 12 && (
-                        <span className="text-[11px] text-[var(--text-muted)]">
+                        <span className="text-[0.6875rem] text-[var(--text-muted)]">
                           +{srv.toolNames.length - 12} more
                         </span>
                       )}
@@ -1264,7 +1264,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
         description="Control which events wake this bot immediately versus batching into a periodic digest."
       >
         {loading ? (
-          <div className="flex items-center gap-2 py-6 text-[12.5px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 py-6 text-[0.78125rem] text-[var(--text-muted)]">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading inbox settings…
           </div>
@@ -1281,7 +1281,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
                     key={s}
                     type="button"
                     onClick={() => setSeverity(s)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[0.78125rem] font-medium transition-colors cursor-pointer ${
                       severity === s
                         ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                         : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -1306,7 +1306,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
                       key={p.secs}
                       type="button"
                       onClick={() => setDigestSecs(p.secs)}
-                      className={`rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                      className={`rounded-md border px-2.5 py-1 text-[0.75rem] font-medium transition-colors cursor-pointer ${
                         digestSecs === p.secs
                           ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "border-[var(--border-subtle)] bg-[var(--bg-rail-space)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
@@ -1616,9 +1616,9 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
         )}
 
         {loading ? (
-          <div className="py-4 text-[12.5px] text-[var(--text-muted)]">Loading schedules…</div>
+          <div className="py-4 text-[0.78125rem] text-[var(--text-muted)]">Loading schedules…</div>
         ) : schedules.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-6 text-center text-[12.5px] text-[var(--text-muted)]">
+          <div className="rounded-lg border border-dashed border-[var(--border-strong)] p-6 text-center text-[0.78125rem] text-[var(--text-muted)]">
             No scheduled wake-ups for this bot.
           </div>
         ) : (
@@ -1639,8 +1639,8 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
                     </StatusBadge>
                     <StatusBadge tone="neutral">{formatScheduleKind(s)}</StatusBadge>
                   </div>
-                  <p className="text-[12.5px] text-[var(--text-secondary)]">{s.prompt}</p>
-                  <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <p className="text-[0.78125rem] text-[var(--text-secondary)]">{s.prompt}</p>
+                  <div className="flex flex-wrap gap-3 text-[0.6875rem] text-[var(--text-muted)] tabular-nums">
                     <span>Runs: {s.runCount}{s.maxRuns ? ` / ${s.maxRuns}` : ""}</span>
                     {s.nextRunAt && (
                       <span>Next: {new Date(s.nextRunAt).toLocaleString()}</span>

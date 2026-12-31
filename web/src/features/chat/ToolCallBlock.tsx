@@ -50,19 +50,19 @@ export function PageCard({
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
-          <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+          <span className="truncate text-[0.8125rem] font-semibold text-[var(--text-primary)]">
             {card.title || `Interactive Page`}
           </span>
-          <span className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+          <span className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[0.625rem] text-[var(--text-muted)]">
             page
           </span>
         </div>
         {card.summary ? (
-          <p className="mt-0.5 truncate text-[12px] text-[var(--text-secondary)]">
+          <p className="mt-0.5 truncate text-[0.75rem] text-[var(--text-secondary)]">
             {card.summary}
           </p>
         ) : (
-          <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
+          <p className="mt-0.5 truncate font-mono text-[0.6875rem] text-[var(--text-muted)]">
             /pages/{card.pageId}
           </p>
         )}
@@ -139,7 +139,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
             : "border-[var(--border-subtle)] bg-[var(--bg-rail-space)]/70"
         }`}
       >
-        <div className="flex items-center gap-1.5 px-2.5 py-1.5 text-[12px]">
+        <div className="flex items-center gap-1.5 px-2.5 py-1.5 text-[0.75rem]">
           <button
             type="button"
             onClick={() => setOpen((v) => !v)}
@@ -162,19 +162,19 @@ export const ToolCallBlock = memo(function ToolCallBlock({
               <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             )}
 
-            <span className="shrink-0 font-mono text-[12px] font-medium text-[var(--text-primary)]">
+            <span className="shrink-0 font-mono text-[0.75rem] font-medium text-[var(--text-primary)]">
               {displayName}
             </span>
 
             {summary && (
-              <span className="truncate font-mono text-[11.5px] text-[var(--text-muted)]">
+              <span className="truncate font-mono text-[0.71875rem] text-[var(--text-muted)]">
                 {summary}
               </span>
             )}
           </button>
 
           {durationMs != null && durationMs >= 100 && (
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+            <span className="shrink-0 font-mono text-[0.65625rem] tabular-nums text-[var(--text-muted)]">
               {durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`}
             </span>
           )}
@@ -183,7 +183,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
             <button
               type="button"
               onClick={() => onInspectSubagent(call.id)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[0.6875rem] font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
             >
               <Bot className="h-3 w-3" />
               <span>Inspect</span>
@@ -192,13 +192,13 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         </div>
 
         {open && (
-          <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2 text-[12px]">
+          <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2 text-[0.75rem]">
             {formattedArgs && (
               <div>
-                <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <div className="mb-1 text-[0.65625rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Arguments
                 </div>
-                <pre className="m-0 max-h-56 overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11.5px] leading-[1.5] text-[var(--text-secondary)]">
+                <pre className="m-0 max-h-56 overflow-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[0.71875rem] leading-[1.5] text-[var(--text-secondary)]">
                   {formattedArgs}
                 </pre>
               </div>
@@ -207,7 +207,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
             {result && (
               <div>
                 <div
-                  className={`mb-1 text-[10.5px] font-semibold uppercase tracking-wider ${
+                  className={`mb-1 text-[0.65625rem] font-semibold uppercase tracking-wider ${
                     isError ? "text-[var(--status-danger-text)]" : "text-[var(--text-muted)]"
                   }`}
                 >
@@ -215,7 +215,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
                 </div>
                 {resultText ? (
                   <pre
-                    className={`m-0 max-h-72 overflow-auto rounded-md border p-2 font-mono text-[11.5px] leading-[1.5] whitespace-pre-wrap break-words ${
+                    className={`m-0 max-h-72 overflow-auto rounded-md border p-2 font-mono text-[0.71875rem] leading-[1.5] whitespace-pre-wrap break-words ${
                       isError
                         ? "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]"
                         : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)]"
@@ -224,7 +224,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
                     {resultText}
                   </pre>
                 ) : (
-                  <div className="text-[11.5px] italic text-[var(--text-muted)]">(empty output)</div>
+                  <div className="text-[0.71875rem] italic text-[var(--text-muted)]">(empty output)</div>
                 )}
 
                 {resultImages.length > 0 && (
@@ -247,7 +247,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
                           <img
                             src={src}
                             alt={imgBlock.value.filename ?? "Tool output image"}
-                            className="h-24 w-auto max-w-[200px] object-cover"
+                            className="h-24 w-auto max-w-[12.5rem] object-cover"
                           />
                         </button>
                       );

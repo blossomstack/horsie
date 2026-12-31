@@ -364,7 +364,7 @@ export function IssueDetailDrawer({
       />
 
       {/* Slide-over panel */}
-      <aside className="relative z-10 flex h-full w-full max-w-[600px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-lg)]">
+      <aside className="relative z-10 flex h-full w-full max-w-[37.5rem] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-lg)]">
         {/* Header */}
         <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
@@ -372,7 +372,7 @@ export function IssueDetailDrawer({
               type="button"
               onClick={onClose}
               aria-label="Back to board"
-              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.78125rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>Back</span>
@@ -380,7 +380,7 @@ export function IssueDetailDrawer({
             {issue && (
               <>
                 <span className="text-[var(--border-strong)]">/</span>
-                <span className="truncate font-mono text-[12.5px] font-medium text-[var(--text-muted)]">
+                <span className="truncate font-mono text-[0.78125rem] font-medium text-[var(--text-muted)]">
                   #{spaceName}/{issue.number}
                 </span>
               </>
@@ -397,7 +397,7 @@ export function IssueDetailDrawer({
                   const nextStatus = e.target.value as IssueStatus;
                   void handleStatusChange(nextStatus);
                 }}
-                className="h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)]"
+                className="h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)]"
               >
                 {KANBAN_COLUMNS.map((col) => (
                   <option key={col.status} value={col.status}>
@@ -409,21 +409,21 @@ export function IssueDetailDrawer({
               {/* Delete with 2-step inline confirmation */}
               {confirmDelete ? (
                 <div className="flex items-center gap-1 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2 py-0.5">
-                  <span className="text-[11.5px] font-medium text-[var(--status-danger-text)]">
+                  <span className="text-[0.71875rem] font-medium text-[var(--status-danger-text)]">
                     Delete?
                   </span>
                   <button
                     type="button"
                     disabled={deleting}
                     onClick={handleDeleteConfirm}
-                    className="rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                    className="rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[0.6875rem] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     {deleting ? "…" : "Confirm"}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDelete(false)}
-                    className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    className="rounded px-1.5 py-0.5 text-[0.6875rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                   >
                     Cancel
                   </button>
@@ -447,7 +447,7 @@ export function IssueDetailDrawer({
         {mutationError && (
           <div
             role="alert"
-            className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2 text-[12.5px] text-[var(--status-danger-text)]"
+            className="mx-5 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2 text-[0.78125rem] text-[var(--status-danger-text)]"
           >
             <span className="flex items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" />
@@ -467,12 +467,12 @@ export function IssueDetailDrawer({
         {/* Scrollable Body */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {loading && !issue ? (
-            <div className="flex h-48 items-center justify-center gap-2 text-[13px] text-[var(--text-muted)]">
+            <div className="flex h-48 items-center justify-center gap-2 text-[0.8125rem] text-[var(--text-muted)]">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>Loading issue…</span>
             </div>
           ) : error && !issue ? (
-            <div className="rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-[13px] text-[var(--status-danger-text)]">
+            <div className="rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-4 text-[0.8125rem] text-[var(--status-danger-text)]">
               {error}
             </div>
           ) : issue ? (
@@ -497,7 +497,7 @@ export function IssueDetailDrawer({
                         }
                       }}
                       aria-label="Issue title"
-                      className="w-full rounded-lg border border-[var(--accent)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[17px] font-semibold tracking-tight text-[var(--text-primary)]"
+                      className="w-full rounded-lg border border-[var(--accent)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[1.0625rem] font-semibold tracking-tight text-[var(--text-primary)]"
                     />
                   </div>
                 ) : (
@@ -507,7 +507,7 @@ export function IssueDetailDrawer({
                     title="Click to edit title"
                     className="group flex w-full items-start justify-between gap-2 rounded-lg px-1 py-0.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    <h2 className="text-[17px] font-semibold leading-snug tracking-tight text-[var(--text-primary)]">
+                    <h2 className="text-[1.0625rem] font-semibold leading-snug tracking-tight text-[var(--text-primary)]">
                       {issue.title}
                     </h2>
                     <Pencil className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100" />
@@ -515,7 +515,7 @@ export function IssueDetailDrawer({
                 )}
 
                 <div
-                  className="mt-1 px-1 text-[11.5px] text-[var(--text-muted)]"
+                  className="mt-1 px-1 text-[0.71875rem] text-[var(--text-muted)]"
                   title={formatFullTimestamp(issue.createdAt)}
                 >
                   Created {formatRelativeTime(issue.createdAt)}
@@ -539,7 +539,7 @@ export function IssueDetailDrawer({
                   <button
                     type="button"
                     onClick={() => setLabelPickerOpen((open) => !open)}
-                    className="inline-flex h-[24px] items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
+                    className="inline-flex h-[24px] items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 text-[0.71875rem] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
                   >
                     <Tag className="h-3 w-3" />
                     <span>{issueLabels.length === 0 ? "Add label" : "Edit labels"}</span>
@@ -548,7 +548,7 @@ export function IssueDetailDrawer({
 
                 {labelPickerOpen && (
                   <div className="mt-2 w-72 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-3 shadow-[var(--shadow-md)]">
-                    <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    <div className="mb-2 text-[0.6875rem] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                       Toggle labels
                     </div>
 
@@ -563,7 +563,7 @@ export function IssueDetailDrawer({
                               key={label.id}
                               type="button"
                               onClick={() => void handleToggleIssueLabel(label.name)}
-                              className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12.5px] transition-colors ${
+                              className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[0.78125rem] transition-colors ${
                                 attached
                                   ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
                                   : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -584,7 +584,7 @@ export function IssueDetailDrawer({
                         })}
                       </div>
                     ) : (
-                      <p className="py-1 text-[12px] text-[var(--text-muted)]">
+                      <p className="py-1 text-[0.75rem] text-[var(--text-muted)]">
                         No space labels yet — create one below.
                       </p>
                     )}
@@ -594,7 +594,7 @@ export function IssueDetailDrawer({
                       onSubmit={handleCreateAndAttachLabel}
                       className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5"
                     >
-                      <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                      <div className="mb-1.5 text-[0.6875rem] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                         Create new label
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -604,12 +604,12 @@ export function IssueDetailDrawer({
                           onChange={(e) => setNewLabelName(e.target.value)}
                           placeholder="Label name…"
                           aria-label="New label name"
-                          className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+                          className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[0.75rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
                         />
                         <button
                           type="submit"
                           disabled={!newLabelName.trim() || creatingLabel}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                          className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-45"
                         >
                           <Plus className="h-3 w-3" />
                           <span>Add</span>
@@ -637,7 +637,7 @@ export function IssueDetailDrawer({
                       </div>
 
                       {labelError && (
-                        <p className="mt-1.5 text-[11.5px] text-[var(--status-danger-text)]">
+                        <p className="mt-1.5 text-[0.71875rem] text-[var(--status-danger-text)]">
                           {labelError}
                         </p>
                       )}
@@ -649,14 +649,14 @@ export function IssueDetailDrawer({
               {/* Description section (Markdown with Edit/Preview toggle) */}
               <section className="border-t border-[var(--border-subtle)] pt-4">
                 <div className="mb-2 flex items-center justify-between">
-                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  <h3 className="text-[0.75rem] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                     Description
                   </h3>
                   {!editingDesc && issue.description.trim().length > 0 && (
                     <button
                       type="button"
                       onClick={startEditDesc}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <Pencil className="h-3 w-3" />
                       <span>Edit</span>
@@ -671,7 +671,7 @@ export function IssueDetailDrawer({
                         <button
                           type="button"
                           onClick={() => setDescTab("edit")}
-                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition-colors ${
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.75rem] font-medium transition-colors ${
                             descTab === "edit"
                               ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
                               : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -683,7 +683,7 @@ export function IssueDetailDrawer({
                         <button
                           type="button"
                           onClick={() => setDescTab("preview")}
-                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition-colors ${
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.75rem] font-medium transition-colors ${
                             descTab === "preview"
                               ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
                               : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -693,7 +693,7 @@ export function IssueDetailDrawer({
                           <span>Preview</span>
                         </button>
                       </div>
-                      <span className="text-[11px] text-[var(--text-muted)]">
+                      <span className="text-[0.6875rem] text-[var(--text-muted)]">
                         Markdown · ⌘↵ to save
                       </span>
                     </div>
@@ -715,14 +715,14 @@ export function IssueDetailDrawer({
                         }}
                         placeholder="Add Markdown description, acceptance criteria, or notes…"
                         aria-label="Issue description"
-                        className="w-full resize-y bg-transparent p-3 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                        className="w-full resize-y bg-transparent p-3 text-[0.8125rem] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                       />
                     ) : (
-                      <div className="min-h-[140px] p-3">
+                      <div className="min-h-[8.75rem] p-3">
                         {descDraft.trim() ? (
                           <MarkdownRenderer content={descDraft} />
                         ) : (
-                          <p className="text-[12.5px] italic text-[var(--text-muted)]">
+                          <p className="text-[0.78125rem] italic text-[var(--text-muted)]">
                             Nothing to preview.
                           </p>
                         )}
@@ -733,7 +733,7 @@ export function IssueDetailDrawer({
                       <button
                         type="button"
                         onClick={() => setEditingDesc(false)}
-                        className="rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        className="rounded-lg px-2.5 py-1 text-[0.75rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         Cancel
                       </button>
@@ -741,7 +741,7 @@ export function IssueDetailDrawer({
                         type="button"
                         disabled={savingDesc}
                         onClick={() => void commitDesc()}
-                        className="rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                        className="rounded-lg bg-[var(--accent)] px-3 py-1 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                       >
                         {savingDesc ? "Saving…" : "Save"}
                       </button>
@@ -756,13 +756,13 @@ export function IssueDetailDrawer({
                   </div>
                 ) : (
                   <div className="flex items-center justify-between rounded-xl border border-dashed border-[var(--border-subtle)] px-3.5 py-3">
-                    <span className="text-[12.5px] text-[var(--text-muted)]">
+                    <span className="text-[0.78125rem] text-[var(--text-muted)]">
                       No description yet.
                     </span>
                     <button
                       type="button"
                       onClick={startEditDesc}
-                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
+                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[0.75rem] font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
                     >
                       <Plus className="h-3.5 w-3.5" />
                       <span>Add description</span>
@@ -774,7 +774,7 @@ export function IssueDetailDrawer({
               {/* Attached Images Gallery */}
               {issue.imagePaths.length > 0 && (
                 <section className="border-t border-[var(--border-subtle)] pt-4">
-                  <h3 className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  <h3 className="mb-2 text-[0.75rem] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                     Attachments ({issue.imagePaths.length})
                   </h3>
                   <div className="flex flex-wrap gap-2.5">
@@ -786,7 +786,7 @@ export function IssueDetailDrawer({
                           key={`${path}-${idx}`}
                           type="button"
                           onClick={() => setLightboxIndex(idx)}
-                          className="group relative flex h-[92px] w-[124px] flex-col items-center justify-center overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] transition-all hover:border-[var(--accent)]"
+                          className="group relative flex h-[92px] w-[7.75rem] flex-col items-center justify-center overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] transition-all hover:border-[var(--accent)]"
                           title={path}
                         >
                           {canRenderImg ? (
@@ -798,7 +798,7 @@ export function IssueDetailDrawer({
                           ) : (
                             <div className="flex flex-col items-center gap-1.5 px-2 text-center">
                               <ImageIcon className="h-5 w-5 text-[var(--text-muted)]" />
-                              <span className="line-clamp-2 break-all text-[10.5px] text-[var(--text-secondary)]">
+                              <span className="line-clamp-2 break-all text-[0.65625rem] text-[var(--text-secondary)]">
                                 {filename}
                               </span>
                             </div>
@@ -812,12 +812,12 @@ export function IssueDetailDrawer({
 
               {/* Comments Thread */}
               <section className="border-t border-[var(--border-subtle)] pt-4">
-                <h3 className="mb-3 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                <h3 className="mb-3 text-[0.75rem] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                   Comments ({comments.length})
                 </h3>
 
                 {comments.length === 0 ? (
-                  <p className="mb-3 text-[12.5px] text-[var(--text-muted)]">
+                  <p className="mb-3 text-[0.78125rem] text-[var(--text-muted)]">
                     No comments yet.
                   </p>
                 ) : (
@@ -844,14 +844,14 @@ export function IssueDetailDrawer({
                                   <UserIcon className="h-3 w-3" />
                                 )}
                               </span>
-                              <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                              <span className="text-[0.78125rem] font-semibold text-[var(--text-primary)]">
                                 {comment.authorName}
                               </span>
                             </div>
                             <time
                               dateTime={comment.createdAt}
                               title={formatFullTimestamp(comment.createdAt)}
-                              className="text-[11px] text-[var(--text-muted)]"
+                              className="text-[0.6875rem] text-[var(--text-muted)]"
                             >
                               {formatRelativeTime(comment.createdAt)}
                             </time>
@@ -880,16 +880,16 @@ export function IssueDetailDrawer({
                     }}
                     placeholder="Write a comment… (Markdown supported, ⌘↵ to send)"
                     aria-label="Add a comment"
-                    className="w-full resize-none bg-transparent p-3 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                    className="w-full resize-none bg-transparent p-3 text-[0.8125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                   />
                   <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3 py-2">
-                    <span className="text-[11px] text-[var(--text-muted)]">
+                    <span className="text-[0.6875rem] text-[var(--text-muted)]">
                       Markdown supported
                     </span>
                     <button
                       type="submit"
                       disabled={!commentDraft.trim() || submittingComment}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-45"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-45"
                     >
                       <Send className="h-3 w-3" />
                       <span>{submittingComment ? "Posting…" : "Comment"}</span>
@@ -908,7 +908,7 @@ export function IssueDetailDrawer({
               type="button"
               disabled={sendingToBot}
               onClick={() => void handleSendToBotClick()}
-              className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-white shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               {sendingToBot ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -981,15 +981,15 @@ export function IssueDetailDrawer({
             ) : (
               <div className="flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-[var(--bg-surface)] px-8 py-6 text-center">
                 <ImageIcon className="h-10 w-10 text-[var(--text-muted)]" />
-                <div className="text-[14px] font-medium text-[var(--text-primary)]">
+                <div className="text-[0.875rem] font-medium text-[var(--text-primary)]">
                   {extractFilename(issue.imagePaths[lightboxIndex])}
                 </div>
-                <p className="max-w-md break-all font-mono text-[11.5px] text-[var(--text-muted)]">
+                <p className="max-w-md break-all font-mono text-[0.71875rem] text-[var(--text-muted)]">
                   {issue.imagePaths[lightboxIndex]}
                 </p>
               </div>
             )}
-            <div className="text-[12px] text-white/80">
+            <div className="text-[0.75rem] text-white/80">
               {extractFilename(issue.imagePaths[lightboxIndex])}
               {issue.imagePaths.length > 1 &&
                 ` (${lightboxIndex + 1} / ${issue.imagePaths.length})`}

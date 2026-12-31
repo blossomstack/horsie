@@ -61,7 +61,7 @@ export function InlineQuestionControls({
     <div className="mt-3 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 p-3">
       <div className="flex items-start gap-2">
         <HelpCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-text)]" />
-        <p className="m-0 text-[13px] font-medium text-[var(--text-primary)] whitespace-pre-wrap">
+        <p className="m-0 text-[0.8125rem] font-medium text-[var(--text-primary)] whitespace-pre-wrap">
           {question.prompt}
         </p>
       </div>
@@ -101,11 +101,11 @@ export function InlineQuestionControls({
                   {isSelected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                  <span className="block text-[0.78125rem] font-medium text-[var(--text-primary)]">
                     {opt.label}
                   </span>
                   {opt.description && (
-                    <span className="mt-0.5 block text-[11.5px] text-[var(--text-secondary)]">
+                    <span className="mt-0.5 block text-[0.71875rem] text-[var(--text-secondary)]">
                       {opt.description}
                     </span>
                   )}
@@ -137,7 +137,7 @@ export function InlineQuestionControls({
                 ? "Add a custom response (optional)…"
                 : "Type your answer…"
             }
-            className="w-full resize-y rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-2 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+            className="w-full resize-y rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-2 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
           />
         </div>
       )}
@@ -145,7 +145,7 @@ export function InlineQuestionControls({
       {error && (
         <div
           role="alert"
-          className="mt-2 flex items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-[12px] text-[var(--status-danger-text)]"
+          className="mt-2 flex items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-[0.75rem] text-[var(--status-danger-text)]"
         >
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span>{error}</span>
@@ -157,7 +157,7 @@ export function InlineQuestionControls({
           type="button"
           disabled={!canSubmit}
           onClick={() => void handleSubmit(false)}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           {submitting === "submit" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -171,7 +171,7 @@ export function InlineQuestionControls({
           type="button"
           disabled={Boolean(submitting)}
           onClick={() => void handleSubmit(true)}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
         >
           {submitting === "decline" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

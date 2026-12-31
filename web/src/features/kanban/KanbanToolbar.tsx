@@ -102,10 +102,10 @@ export function KanbanToolbar({
       <div className="flex flex-wrap items-center justify-between gap-3">
         {/* Title & counts */}
         <div className="flex items-center gap-2.5">
-          <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <h1 className="text-[0.9375rem] font-semibold tracking-tight text-[var(--text-primary)]">
             {spaceName} Issues
           </h1>
-          <span className="rounded-full bg-[var(--bg-hover)] px-2 py-0.5 text-[11.5px] font-medium tabular-nums text-[var(--text-secondary)]">
+          <span className="rounded-full bg-[var(--bg-hover)] px-2 py-0.5 text-[0.71875rem] font-medium tabular-nums text-[var(--text-secondary)]">
             {hasActiveFilter ? `${filteredCount} of ${totalCount}` : totalCount}
           </span>
         </div>
@@ -115,7 +115,7 @@ export function KanbanToolbar({
           {/* Quick-add input */}
           <form
             onSubmit={handleQuickAddSubmit}
-            className="relative flex min-w-[200px] max-w-[300px] flex-1 items-center"
+            className="relative flex min-w-[12.5rem] max-w-[18.75rem] flex-1 items-center"
           >
             <Plus className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
@@ -125,13 +125,13 @@ export function KanbanToolbar({
               disabled={creating}
               placeholder="Quick add to Todo…"
               aria-label="Quick add issue to Todo"
-              className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-8 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
+              className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-8 pl-8 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
             />
             {quickTitle.trim().length > 0 && (
               <button
                 type="submit"
                 disabled={creating}
-                className="absolute right-1.5 rounded-md bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                className="absolute right-1.5 rounded-md bg-[var(--accent)] px-1.5 py-0.5 text-[0.65625rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 Add
               </button>
@@ -139,7 +139,7 @@ export function KanbanToolbar({
           </form>
 
           {/* Search input */}
-          <div className="relative flex w-[200px] items-center">
+          <div className="relative flex w-[12.5rem] items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
               ref={searchInputRef}
@@ -148,7 +148,7 @@ export function KanbanToolbar({
               onChange={(e) => onQueryChange(e.target.value)}
               placeholder="Search issues…"
               aria-label="Search issues"
-              className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-7 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
+              className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-7 pl-8 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
             />
             {query ? (
               <button
@@ -160,7 +160,7 @@ export function KanbanToolbar({
                 <X className="h-3 w-3" />
               </button>
             ) : (
-              <kbd className="pointer-events-none absolute right-2 rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+              <kbd className="pointer-events-none absolute right-2 rounded bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[0.625rem] text-[var(--text-muted)]">
                 /
               </kbd>
             )}
@@ -173,7 +173,7 @@ export function KanbanToolbar({
               onClick={() => setLabelMenuOpen((open) => !open)}
               aria-expanded={labelMenuOpen}
               aria-label="Filter by labels"
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[0.78125rem] font-medium transition-colors ${
                 selectedLabels.length > 0
                   ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -182,7 +182,7 @@ export function KanbanToolbar({
               <Filter className="h-3.5 w-3.5" />
               <span>Labels</span>
               {selectedLabels.length > 0 && (
-                <span className="rounded-full bg-[var(--accent)] px-1.5 text-[10.5px] font-semibold tabular-nums text-white">
+                <span className="rounded-full bg-[var(--accent)] px-1.5 text-[0.65625rem] font-semibold tabular-nums text-white">
                   {selectedLabels.length}
                 </span>
               )}
@@ -191,13 +191,13 @@ export function KanbanToolbar({
             {labelMenuOpen && (
               <div className="absolute right-0 z-30 mt-1.5 w-64 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 shadow-[var(--shadow-md)]">
                 <div className="mb-2 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  <span className="text-[0.6875rem] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                     Filter by label
                   </span>
                   <div
                     role="group"
                     aria-label="Label match mode"
-                    className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-0.5 text-[11px]"
+                    className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] p-0.5 text-[0.6875rem]"
                   >
                     <button
                       type="button"
@@ -225,7 +225,7 @@ export function KanbanToolbar({
                 </div>
 
                 {spaceLabels.length === 0 ? (
-                  <p className="py-3 text-center text-[12px] text-[var(--text-muted)]">
+                  <p className="py-3 text-center text-[0.75rem] text-[var(--text-muted)]">
                     No labels in this space yet.
                   </p>
                 ) : (
@@ -239,7 +239,7 @@ export function KanbanToolbar({
                           key={label.id}
                           type="button"
                           onClick={() => onToggleLabel(label.name)}
-                          className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12.5px] transition-colors ${
+                          className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[0.78125rem] transition-colors ${
                             isSelected
                               ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
                               : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -269,7 +269,7 @@ export function KanbanToolbar({
                         onClearLabelFilters();
                         setLabelMenuOpen(false);
                       }}
-                      className="w-full rounded-md py-1 text-center text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      className="w-full rounded-md py-1 text-center text-[0.71875rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       Clear label filters
                     </button>
@@ -284,7 +284,7 @@ export function KanbanToolbar({
       {/* Active filter pills strip */}
       {selectedLabels.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+          <span className="text-[0.6875rem] font-medium text-[var(--text-muted)]">
             Matching {labelMatch === "all" ? "all" : "any"}:
           </span>
           {selectedLabels.map((name) => {
@@ -305,7 +305,7 @@ export function KanbanToolbar({
           <button
             type="button"
             onClick={onClearFilters}
-            className="ml-1 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+            className="ml-1 text-[0.71875rem] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
           >
             Clear all
           </button>

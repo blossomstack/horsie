@@ -79,7 +79,7 @@ export const MessageItem = memo(function MessageItem({
     if (!plainText) return null;
     return (
       <div className="my-3 flex items-center justify-center px-4">
-        <div className="max-w-xl rounded-full border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3.5 py-1 text-center text-[11.5px] text-[var(--text-muted)]">
+        <div className="max-w-xl rounded-full border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3.5 py-1 text-center text-[0.71875rem] text-[var(--text-muted)]">
           {plainText}
         </div>
       </div>
@@ -103,7 +103,7 @@ export const MessageItem = memo(function MessageItem({
         className={`group flex justify-end px-4 py-2 ${isOptimistic ? "opacity-75" : ""}`}
       >
         <div className="flex max-w-[85%] flex-col items-end gap-1.5">
-          <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 text-[0.6875rem] text-[var(--text-muted)]">
             <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
               {plainText && (
                 <button
@@ -138,7 +138,7 @@ export const MessageItem = memo(function MessageItem({
             </span>
           </div>
 
-          <div className="rounded-2xl rounded-tr-sm border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3.5 py-2.5 text-[13.5px] leading-[1.55] text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
+          <div className="rounded-2xl rounded-tr-sm border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-3.5 py-2.5 text-[0.84375rem] leading-[1.55] text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
             {images.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-2">
                 {images.map((img) => {
@@ -159,7 +159,7 @@ export const MessageItem = memo(function MessageItem({
                       <img
                         src={src}
                         alt={img.value.filename ?? "Uploaded image"}
-                        className="max-h-48 max-w-[240px] object-cover"
+                        className="max-h-48 max-w-[15rem] object-cover"
                       />
                     </button>
                   );
@@ -172,13 +172,13 @@ export const MessageItem = memo(function MessageItem({
                 {files.map((f) => (
                   <div
                     key={f.value.id}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] text-[var(--text-secondary)]"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[0.75rem] text-[var(--text-secondary)]"
                   >
                     <FileIcon className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                    <span className="max-w-[180px] truncate font-medium text-[var(--text-primary)]">
+                    <span className="max-w-[11.25rem] truncate font-medium text-[var(--text-primary)]">
                       {f.value.filename}
                     </span>
-                    <span className="text-[10.5px] text-[var(--text-muted)]">
+                    <span className="text-[0.65625rem] text-[var(--text-muted)]">
                       {formatBytes(f.value.sizeBytes)}
                     </span>
                   </div>
@@ -237,11 +237,11 @@ export const MessageItem = memo(function MessageItem({
         {/* Body */}
         <div className="min-w-0 flex-1">
           {/* Meta row */}
-          <div className="mb-1 flex items-center gap-2 text-[11.5px]">
+          <div className="mb-1 flex items-center gap-2 text-[0.71875rem]">
             <span className="font-semibold text-[var(--text-primary)]">{assistantLabel}</span>
             {timestamp && <span className="text-[var(--text-muted)]">{timestamp}</span>}
             {message.usage && (
-              <span className="hidden font-mono text-[10.5px] tabular-nums text-[var(--text-muted)] group-hover:inline">
+              <span className="hidden font-mono text-[0.65625rem] tabular-nums text-[var(--text-muted)] group-hover:inline">
                 {formatTokenCount(message.usage.inputTokens)} in ·{" "}
                 {formatTokenCount(message.usage.outputTokens)} out
               </span>
@@ -329,13 +329,13 @@ export const MessageItem = memo(function MessageItem({
                   return (
                     <div
                       key={block.value.id || idx}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)]"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-rail-space)] px-2.5 py-1 text-[0.75rem] text-[var(--text-secondary)]"
                     >
                       <FileIcon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                       <span className="font-medium text-[var(--text-primary)]">
                         {block.value.filename}
                       </span>
-                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                      <span className="text-[0.65625rem] text-[var(--text-muted)]">
                         {formatBytes(block.value.sizeBytes)}
                       </span>
                     </div>
