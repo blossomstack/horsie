@@ -88,22 +88,49 @@ pub fn discover(
 /// The Git Bash this process uses (Windows only; `None` elsewhere or when missing). Found once.
 pub fn git_bash() -> Option<&'static GitBash> {
     static CACHE: OnceLock<Option<GitBash>> = OnceLock::new();
-    if !cfg!(windows) {
+    if !cfg!(windows) || SIMULATE_MISSING.with(std::cell::Cell::get) {
         return None;
     }
     CACHE
         .get_or_init(|| {
-            discover(
+            let data_dir = crate::paths::data_dir();
+            let found = discover(
                 &|k| std::env::var_os(k),
                 &|p| p.is_file(),
-                &|p| p.is_dir(),
+                &|p| p.is_dir() && root_is_trusted(p, &data_dir),
             )
             .map(|g| GitBash {
                 bash: dunce::canonicalize(&g.bash).unwrap_or(g.bash),
                 root: dunce::canonicalize(&g.root).unwrap_or(g.root),
-            })
+            });
+            match &found {
+                Some(g) => tracing::info!(bash = %g.bash.display(), root = %g.root.display(), "using Git Bash"),
+                None => tracing::warn!("{GIT_BASH_MISSING}"),
+            }
+            found
         })
         .as_ref()
+}
+
+/// `false` when a candidate Git root lies inside the Horsie data dir, which holds every space
+/// workspace: an agent can write there, so a "Git Bash" found there could be its own shell
+/// running the gate hook (#HorsieDev/214 F3).
+pub fn root_is_trusted(root: &Path, data_dir: &Path) -> bool {
+    let canon = |p: &Path| {
+        crate::native_path::comparable(&dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+    };
+    !canon(root).starts_with(canon(data_dir))
+}
+
+thread_local! {
+    static SIMULATE_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test support: makes [`git_bash`] report "missing" on the calling thread only, so the
+/// fail-closed path can be tested on machines that have Git for Windows.
+#[doc(hidden)]
+pub fn simulate_missing_git_bash_on_this_thread(missing: bool) {
+    SIMULATE_MISSING.with(|s| s.set(missing));
 }
 
 /// A command that runs `script` with the platform shell: `/bin/sh -lc` (or `sh -c` for hooks)
@@ -211,6 +238,43 @@ mod tests {
         assert_eq!(f.discover().unwrap().root, PathBuf::from("/custom/Git"));
         f.env.insert(GIT_BASH_PATH_ENV, "/nope/bash.exe".into());
         assert_eq!(f.discover(), None);
+    }
+
+    #[test]
+    fn git_root_inside_the_data_dir_is_never_used() {
+        let data = std::env::temp_dir().join(format!("gb-data-{}", std::process::id()));
+        let fake = data.join("workspaces").join("space-a").join("Git");
+        std::fs::create_dir_all(fake.join("usr").join("bin")).unwrap();
+        std::fs::create_dir_all(fake.join("bin")).unwrap();
+        std::fs::write(fake.join("bin").join("bash.exe"), "").unwrap();
+        assert!(!root_is_trusted(&fake, &data));
+        assert!(root_is_trusted(&std::env::temp_dir(), &data));
+
+        // Discovery skips it whether it comes from PATH or the explicit env var.
+        let path = std::env::join_paths([fake.join("cmd")]).unwrap();
+        std::fs::create_dir_all(fake.join("cmd")).unwrap();
+        std::fs::write(fake.join("cmd").join("git.exe"), "").unwrap();
+        let explicit = fake.join("bin").join("bash.exe").into_os_string();
+        for env in [("PATH", path), (GIT_BASH_PATH_ENV, explicit)] {
+            let found = discover(
+                &|k| (k == env.0).then(|| env.1.clone()),
+                &|p| p.is_file(),
+                &|p| p.is_dir() && root_is_trusted(p, &data),
+            );
+            assert_eq!(found, None, "{}", env.0);
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn simulated_missing_git_bash_is_per_thread() {
+        simulate_missing_git_bash_on_this_thread(true);
+        assert!(git_bash().is_none());
+        if cfg!(windows) {
+            assert!(shell_command("true", true).unwrap_err().contains("Git for Windows"));
+            assert!(crate::policy::shell_unavailable());
+        }
+        simulate_missing_git_bash_on_this_thread(false);
     }
 
     #[test]

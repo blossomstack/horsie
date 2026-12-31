@@ -34,6 +34,8 @@ struct HealthResponse {
     capabilities: ServerCapabilities,
     /// Why shell commands can't run (Windows without Git Bash), with how to fix it.
     shell_error: Option<String>,
+    /// The Git Bash `bash.exe` Horsie runs shell commands and hooks with (Windows only).
+    shell_path: Option<String>,
 }
 
 enum ThinkingLevel {

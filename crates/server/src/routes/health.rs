@@ -25,6 +25,7 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> ApiResult<Json
             shell_error.is_none(),
         ),
         shell_error,
+        horsie_core::git_bash::git_bash().map(|g| g.bash.to_string_lossy().into_owned()),
     );
     Ok(Json(resp))
 }

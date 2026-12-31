@@ -34,6 +34,8 @@ export interface HealthResponse {
   capabilities: ServerCapabilities;
   /** Why shell tools can't run (Windows without Git Bash), with how to fix it. */
   shellError?: string | null;
+  /** The Git Bash `bash.exe` used for shell tools and hooks (Windows only). */
+  shellPath?: string | null;
 }
 
 export type ThinkingLevel = "Off" | "Low" | "Medium" | "High";
