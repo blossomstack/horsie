@@ -454,6 +454,10 @@ pub fn fs_guided_backslash_reading(word: &str) -> Option<String> {
 /// keeping drive colons (`C:\x`, `C:/x`) inside their part. A word without a list separator
 /// yields nothing.
 pub fn path_list_parts(word: &str) -> Vec<String> {
+    // `\\?\C:\x`, `//?/C:/x`, UNC: one path whose colon belongs to the drive.
+    if word.starts_with(r"\\") || word.starts_with("//") || word.starts_with(r"\??\") {
+        return Vec::new();
+    }
     let b = word.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
@@ -776,6 +780,7 @@ mod tests {
         assert_eq!(path_list_parts(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
         assert!(path_list_parts(r"C:\x").is_empty());
         assert!(path_list_parts("plain").is_empty());
+        assert!(path_list_parts(r"\\?\C:\x").is_empty() && path_list_parts("//?/C:/x").is_empty());
         assert_eq!(path_list_parts("s:foo:bar:"), vec!["s", "foo", "bar"]);
     }
 

@@ -65,10 +65,17 @@ fn mklink_junction(link: &Path, target: &Path) -> bool {
     run_ok("cmd", &["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
 }
 
-/// The 8.3 short form of an existing path, via cmd's `%~s` expansion.
+/// The 8.3 short form of an existing directory (Scripting.FileSystemObject's ShortPath).
 fn short_path(p: &Path) -> Option<String> {
-    let out = std::process::Command::new("cmd")
-        .args(["/C", &format!("for %I in (\"{}\") do @echo %~sI", p.display())])
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{}').ShortPath",
+                p.display()
+            ),
+        ])
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();

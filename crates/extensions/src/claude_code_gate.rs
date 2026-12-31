@@ -439,6 +439,16 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
     ))
 }
 
+/// Windows: the block reason when `candidate` (from `token`) can't be pinned to one path, so
+/// the user sees why instead of a misleading "another bot's directory".
+fn unresolvable_block_reason(token: &str, candidate: &Path) -> Option<String> {
+    is_unresolvable(candidate).then(|| {
+        format!(
+            "Blocked: the Horsie gate can't tell which file '{token}' refers to on Windows (UNC or device path, drive-relative `C:x`, MSYS `/proc`, or a native `C:\\` path left unquoted). Quote native paths ('C:\\…') or use /c/… paths."
+        )
+    })
+}
+
 /// Commands that run (some of) their arguments as another command (`env cmd /c`, `xargs pwsh`,
 /// `timeout -s KILL 5 cmd`, `find -exec cmd`). After one, every later word of the stage is
 /// treated as being in command position, since their options can take arguments.
@@ -851,10 +861,10 @@ fn evaluate_maintainer_tool_call(
             {
                 let candidate = resolve_path(effective_cwd, &token);
                 if is_other_space_or_bot_path_with_mode(store, bot, &candidate, access_mode) {
-                    return GateDecision::Block(
+                    return GateDecision::Block(unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| {
                         "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
-                            .to_string(),
-                    );
+                            .to_string()
+                    }));
                 }
             }
             GateDecision::Allow
@@ -1109,10 +1119,10 @@ fn evaluate_regular_session_bash(
         {
             let candidate = resolve_path(effective_cwd, &token);
             if is_foreign_bot_bin_or_ancestor_path(store, session_id, &candidate, access_mode) {
-                return GateDecision::Block(format!(
+                return GateDecision::Block(unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| format!(
                     "Access denied: cannot access another bot's directory or `bin/` ('{}').",
                     candidate.display()
-                ));
+                )));
             }
         }
         return GateDecision::Allow;
@@ -1726,10 +1736,14 @@ fn evaluate_regular_session_bash_inner(
                         &candidate,
                         foreign_access_mode,
                     ) {
-                        return GateDecision::Block(format!(
-                            "Access denied: cannot access another bot's directory or `bin/` ('{}').",
-                            candidate.display()
-                        ));
+                        return GateDecision::Block(
+                            unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| {
+                                format!(
+                                    "Access denied: cannot access another bot's directory or `bin/` ('{}').",
+                                    candidate.display()
+                                )
+                            }),
+                        );
                     }
                 }
             }
@@ -5486,8 +5500,15 @@ fn extract_path_candidates_inner(
     };
     // Whole words that contain pattern groups (zsh `(a|b)`, extglob `@(..)`, braces `{a,b}`)
     // are also emitted as candidates, since splitting on `(`, `|`, `,` would break the path.
+    // Windows: this pass unquotes lossily (every `\` is an escape, even inside quotes), so
+    // `'C:\x'` would come out as the drive-relative `C:x`. Tokens with a backslash are read by
+    // the Windows pass below and `push_windows_word_candidates` instead.
+    let lossy_on_windows = |raw: &str| cfg!(windows) && raw.contains('\\');
     for raw_word in raw_cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '>' | '<'))
     {
+        if lossy_on_windows(raw_word) {
+            continue;
+        }
         let word = unquote(raw_word);
         let word = word.trim();
         if word.contains(['(', '|', ',']) {
@@ -5507,6 +5528,9 @@ fn extract_path_candidates_inner(
                 ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | ',' | '='
             )
     }) {
+        if lossy_on_windows(raw_tok) {
+            continue;
+        }
         // Strip embedded quotes and unescape shell backslashes (`b\in` -> `bin`) so
         // `"$HOME"/.ti/settings.json`, `'$HOME'/.ti/settings.json`, and `b\in/secret` stay
         // intact as single path tokens before variable expansion.
@@ -8248,6 +8272,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> drive-relative `C:x`, unresolvable). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_printf_echo_literal_data_allowed_and_adversarial_sinks_blocked() {
         let dir = make_temp_dir("horsie-cc-gate-printf-literal");

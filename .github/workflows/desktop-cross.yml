@@ -95,8 +95,12 @@ jobs:
           mkdir -p /tmp/probe-sub && cd /tmp/probe-sub
           echo "cwd: $(pwd) = $(pwd -W)"
           rm -f /c/probe-f2.txt /tmp/probe-sub/probe-f2.txt /c/probe-f1.txt /probe-f1.txt
-          echo hi > C:probe-f2.txt
+          echo hi > C:probe-f2.txt; echo "PROBE F2 write exit=$?"
           echo "PROBE F2 'C:probe-f2.txt' -> drive root: $(ls /c/probe-f2.txt 2>&1) | cwd: $(ls /tmp/probe-sub/probe-f2.txt 2>&1)"
+          echo "PROBE F2 readback: $(cat C:probe-f2.txt 2>&1) | cygpath -aw: $(cygpath -aw C:probe-f2.txt 2>&1) | ls: $(ls -la C:probe-f2.txt 2>&1)"
+          echo "PROBE F2 found: $(find /c/Users/runneradmin /c/Windows/Temp '/c/Program Files/Git' /d/a -maxdepth 5 -iname 'probe-f2.txt' 2>/dev/null | head -5)"
+          cd /d/a && echo hi > C:probe-f2b.txt; echo "PROBE F2 from D: exit=$? cygpath: $(cygpath -aw C:probe-f2b.txt 2>&1) found: $(find /c/Users/runneradmin /c/Windows/Temp '/c/Program Files/Git' /d/a -maxdepth 5 -iname 'probe-f2b.txt' 2>/dev/null | head -5)"
+          cd /tmp/probe-sub
           echo hi > '\probe-f1.txt'
           echo "PROBE F1 '\\probe-f1.txt' -> C: root: $(ls /c/probe-f1.txt 2>&1) | Git root: $(ls /probe-f1.txt 2>&1)"
           cmd //c "cd" ; echo "Win32 cwd above"
