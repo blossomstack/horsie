@@ -21379,10 +21379,12 @@ impl TiApp {
         let cc_missing_while_enabled =
             active_space_computer_control_enabled && !cc_perms.all_granted();
         // Computer control runs in this process, so it exists only in Local mode, and only on
-        // macOS (`supported`; `/health` reports the same through the registered tool).
-        let show_cc_section = self.server_config.mode == ServerMode::Local && cc_perms.supported;
+        // macOS (`supported`; `/health` reports the same through the registered tool). A space
+        // that has it on anyway (e.g. a data dir from a Mac) keeps the section to turn it off.
+        let show_cc_section = self.server_config.mode == ServerMode::Local
+            && (cc_perms.supported || active_space_computer_control_enabled);
         let show_cc_permission_banner =
-            show_cc_section && (cc_prompt_open || cc_missing_while_enabled);
+            show_cc_section && cc_perms.supported && (cc_prompt_open || cc_missing_while_enabled);
         let cc_granted_color = gpui::Hsla::from(rgb(0x3fb950));
         let cc_missing_color = gpui::Hsla::from(rgb(0xf85149));
         let cc_warn_color = gpui::Hsla::from(rgb(0xd29922));
@@ -21715,7 +21717,9 @@ impl TiApp {
                             ),
                     ))
                     .when(
-                        show_cc_section && (active_space_computer_control_enabled || cc_prompt_open),
+                        show_cc_section
+                            && cc_perms.supported
+                            && (active_space_computer_control_enabled || cc_prompt_open),
                         |el| {
                             el.child(
                                 // Live macOS permission status strip
@@ -23041,7 +23045,11 @@ impl TiApp {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(if crate::system_tray::tray_available() {
-                                    "Closing the window hides Horsie to the system tray. Press Ctrl+Q to quit."
+                                    if cfg!(target_os = "windows") {
+                                        "Closing the window hides Horsie to the system tray. Press Ctrl+Q to quit."
+                                    } else {
+                                        "Closing the window minimizes Horsie; reopen it from the tray icon. Press Ctrl+Q to quit."
+                                    }
                                 } else {
                                     "No system tray is available, so closing the window quits Horsie."
                                 }),

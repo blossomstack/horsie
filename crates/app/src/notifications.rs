@@ -469,12 +469,13 @@ mod macos {
 const APP_IDENTIFIER: &str = "com.blossomstack.horsie";
 
 /// The `userInfo` of a notification, carried in GPUI's notification tag (the only field that
-/// comes back on a click) as `{"id": …, "info": [[key, value], …]}`. The id keeps tags unique,
-/// since a toast with an existing tag replaces the earlier one.
+/// comes back on a click) as `{"info": [[key, value], …]}`. The tag is deterministic: a
+/// repeat for the same space, session, request and event replaces the earlier notification
+/// instead of piling up (GPUI's Windows backend keeps every live toast by tag).
 #[cfg(any(not(target_os = "macos"), test))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn encode_click_tag(id: &str, user_info: &[(String, String)]) -> String {
-    serde_json::json!({ "id": id, "info": user_info }).to_string()
+fn encode_click_tag(user_info: &[(String, String)]) -> String {
+    serde_json::json!({ "info": user_info }).to_string()
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -511,9 +512,8 @@ mod desktop {
     /// Hands the notification to the OS. Delivery itself is asynchronous; a missing
     /// notification daemon (Linux) is logged by GPUI, not reported here.
     pub fn deliver(formatted: &FormattedNotification, cx: &App) -> Result<bool, String> {
-        let id = uuid::Uuid::new_v4().to_string();
         cx.show_system_notification(SystemNotification {
-            tag: super::encode_click_tag(&id, &formatted.user_info).into(),
+            tag: super::encode_click_tag(&formatted.user_info).into(),
             title: formatted.title.clone().into(),
             body: formatted.body.clone().into(),
             actions: Vec::new(),
@@ -749,9 +749,10 @@ mod tests {
     fn click_tag_round_trips_the_click_target() {
         let payload = sample_payload("session_failed", "Session failed: S1", "boom");
         let formatted = format_notification(&payload);
-        let tag = encode_click_tag("n-1", &formatted.user_info);
-        let other = encode_click_tag("n-2", &formatted.user_info);
-        assert_ne!(tag, other, "tags are unique per notification");
+        let tag = encode_click_tag(&formatted.user_info);
+        let finished = format_notification(&sample_payload("session_finished", "S1", "done"));
+        assert_eq!(tag, encode_click_tag(&formatted.user_info), "repeats replace");
+        assert_ne!(tag, encode_click_tag(&finished.user_info), "other events don't");
 
         let target = decode_click_tag(&tag);
         assert_eq!(target, parse_click_target(&formatted.user_info));

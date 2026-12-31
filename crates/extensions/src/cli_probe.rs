@@ -177,7 +177,18 @@ fn parse_version_dir(name: &str) -> Option<Vec<u64>> {
 /// path separator), in which case callers should leave the inherited `PATH` untouched.
 pub fn enriched_cli_path() -> Option<OsString> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    enriched_cli_path_with(std::env::var_os("PATH").as_deref(), home.as_deref())
+    let enriched = enriched_cli_path_with(std::env::var_os("PATH").as_deref(), home.as_deref());
+    // Linux: also the newest Node under `$NVM_DIR` (which may not be `~/.nvm`), so a CLI that
+    // `resolve_cli_binary` found there can run `node` (#HorsieDev/213).
+    #[cfg(target_os = "linux")]
+    let enriched = {
+        let newest_nvm: Vec<PathBuf> = nvm_version_bins(nvm_dir(home.as_deref()).as_deref())
+            .into_iter()
+            .take(1)
+            .collect();
+        merge_path_dirs(enriched.as_deref(), &newest_nvm)
+    };
+    enriched
 }
 
 /// Deterministic helper for [`enriched_cli_path`].

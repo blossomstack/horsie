@@ -483,6 +483,7 @@ fn main() {
                         if system_tray::allow_quit() || !system_tray::tray_available() {
                             return true;
                         }
+                        // Windows hides the window; Linux minimizes it (see system_tray).
                         tracing::info!("window close: hiding to the system tray");
                         system_tray::hide_main_windows();
                         false

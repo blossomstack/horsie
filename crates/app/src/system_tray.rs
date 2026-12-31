@@ -21,6 +21,15 @@ pub enum TrayCommand {
     Quit,
 }
 
+#[cfg(target_os = "windows")]
+const SUPER_SHIFT_J: &str = "Win+Shift+J";
+#[cfg(not(target_os = "windows"))]
+const SUPER_SHIFT_J: &str = "Super+Shift+J";
+#[cfg(target_os = "windows")]
+const SUPER_SHIFT_SPACE: &str = "Win+Shift+Space";
+#[cfg(not(target_os = "windows"))]
+const SUPER_SHIFT_SPACE: &str = "Super+Shift+Space";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GlobalHotkeyPreset {
@@ -41,13 +50,15 @@ impl GlobalHotkeyPreset {
         Self::Disabled,
     ];
 
-    /// Off macOS, Cmd maps to Ctrl and Option to Alt (the keys `global-hotkey` registers).
+    /// Off macOS, Cmd maps to Super (the Windows key) and Option to Alt, the keys
+    /// `global-hotkey` registers. Super, not Ctrl: a global Ctrl+Shift+J would take the
+    /// browsers' DevTools shortcut away from every app.
     pub fn display_label(self) -> &'static str {
         use crate::platform_ui::shortcut;
         match self {
-            Self::CmdShiftJ => shortcut("⌘⇧J (Cmd+Shift+J)", "Ctrl+Shift+J"),
+            Self::CmdShiftJ => shortcut("⌘⇧J (Cmd+Shift+J)", SUPER_SHIFT_J),
             Self::OptionSpace => shortcut("⌥Space (Option+Space)", "Alt+Space"),
-            Self::CmdShiftSpace => shortcut("⌘⇧Space (Cmd+Shift+Space)", "Ctrl+Shift+Space"),
+            Self::CmdShiftSpace => shortcut("⌘⇧Space (Cmd+Shift+Space)", SUPER_SHIFT_SPACE),
             Self::CtrlSpace => shortcut("⌃Space (Ctrl+Space)", "Ctrl+Space"),
             Self::Disabled => "Disabled",
         }
@@ -56,9 +67,9 @@ impl GlobalHotkeyPreset {
     pub fn short_badge(self) -> &'static str {
         use crate::platform_ui::shortcut;
         match self {
-            Self::CmdShiftJ => shortcut("⌘⇧J", "Ctrl+Shift+J"),
+            Self::CmdShiftJ => shortcut("⌘⇧J", SUPER_SHIFT_J),
             Self::OptionSpace => shortcut("⌥Space", "Alt+Space"),
-            Self::CmdShiftSpace => shortcut("⌘⇧Space", "Ctrl+Shift+Space"),
+            Self::CmdShiftSpace => shortcut("⌘⇧Space", SUPER_SHIFT_SPACE),
             Self::CtrlSpace => shortcut("⌃Space", "Ctrl+Space"),
             Self::Disabled => "Off",
         }
@@ -668,7 +679,7 @@ mod desktop {
             assert_eq!(status_text("Horsie", 3), "Horsie — 3 sessions running");
             assert_eq!(
                 quick_switcher_menu_title(GlobalHotkeyPreset::CmdShiftJ),
-                "Quick Switcher… (Ctrl+Shift+J)"
+                format!("Quick Switcher… ({})", super::super::SUPER_SHIFT_J)
             );
             assert_eq!(
                 quick_switcher_menu_title(GlobalHotkeyPreset::Disabled),
@@ -700,13 +711,13 @@ mod hotkey {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     }
 
-    /// Cmd maps to Ctrl and Option to Alt, matching the labels off macOS.
+    /// Cmd maps to Super and Option to Alt, matching the labels off macOS.
     pub(super) fn hotkey_for(preset: GlobalHotkeyPreset) -> Option<HotKey> {
-        let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
+        let super_shift = Modifiers::SUPER | Modifiers::SHIFT;
         match preset {
-            GlobalHotkeyPreset::CmdShiftJ => Some(HotKey::new(Some(ctrl_shift), Code::KeyJ)),
+            GlobalHotkeyPreset::CmdShiftJ => Some(HotKey::new(Some(super_shift), Code::KeyJ)),
             GlobalHotkeyPreset::OptionSpace => Some(HotKey::new(Some(Modifiers::ALT), Code::Space)),
-            GlobalHotkeyPreset::CmdShiftSpace => Some(HotKey::new(Some(ctrl_shift), Code::Space)),
+            GlobalHotkeyPreset::CmdShiftSpace => Some(HotKey::new(Some(super_shift), Code::Space)),
             GlobalHotkeyPreset::CtrlSpace => {
                 Some(HotKey::new(Some(Modifiers::CONTROL), Code::Space))
             }
@@ -767,6 +778,7 @@ mod hotkey {
             if let Some(old) = state.registered.take() {
                 let _ = state.manager.unregister(old);
             }
+            set_hotkey_note(None);
             let Some(hotkey) = hotkey_for(preset) else {
                 return;
             };
@@ -775,11 +787,17 @@ mod hotkey {
                     state.registered = Some(hotkey);
                     tracing::info!(?preset, "registered global hotkey");
                 }
-                Err(err) => tracing::warn!(
-                    ?preset,
-                    error = %err,
-                    "failed to register global hotkey (may conflict with another app)"
-                ),
+                Err(err) => {
+                    set_hotkey_note(Some(
+                        "This hotkey couldn't be registered; another app or the system may \
+                         be using it. Pick a different one.",
+                    ));
+                    tracing::warn!(
+                        ?preset,
+                        error = %err,
+                        "failed to register global hotkey (may conflict with another app)"
+                    )
+                }
             }
         });
     }
@@ -789,11 +807,15 @@ mod hotkey {
         use super::*;
 
         #[test]
-        fn presets_map_cmd_to_ctrl_and_option_to_alt() {
-            let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
+        fn presets_map_cmd_to_super_and_option_to_alt() {
+            let super_shift = Modifiers::SUPER | Modifiers::SHIFT;
             assert_eq!(
                 hotkey_for(GlobalHotkeyPreset::CmdShiftJ),
-                Some(HotKey::new(Some(ctrl_shift), Code::KeyJ))
+                Some(HotKey::new(Some(super_shift), Code::KeyJ))
+            );
+            assert_eq!(
+                hotkey_for(GlobalHotkeyPreset::CmdShiftSpace),
+                Some(HotKey::new(Some(super_shift), Code::Space))
             );
             assert_eq!(
                 hotkey_for(GlobalHotkeyPreset::OptionSpace),
@@ -1238,8 +1260,9 @@ mod windows_tray {
     }
 
     fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        match window.window_handle().ok()?.as_raw() {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        // Not `window.window_handle()`: GPUI's inherent method of that name wins.
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
             _ => None,
         }
