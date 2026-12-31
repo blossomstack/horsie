@@ -65,6 +65,7 @@ function makeFetch(calls: Calls) {
         spaces: [space("__root__", "Horsie", true), space("sp-a", "Alpha"), space("sp-b", "Beta")],
       });
     }
+    if (url.endsWith("/api/v1/health")) return json({ status: "ok", capabilities: { computerControl: true } });
     if (url.endsWith("/api/v1/bots")) return json({ bots: [] });
     if (url.includes("/api/v1/user-inbox")) return json({ openCount: 0, items: [] });
     if (url.includes("/api/v1/sessions")) {

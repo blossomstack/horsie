@@ -25,6 +25,27 @@ import {
   ToggleSwitch,
 } from "./shared";
 
+/** Whether the server supports Computer Control. Unknown/loading/failed counts as unsupported. */
+function useComputerControlSupported(): boolean {
+  const { api } = useAppStore();
+  const [supported, setSupported] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getHealth()
+      .then((h) => {
+        if (!cancelled) setSupported(h.capabilities?.computerControl === true);
+      })
+      .catch(() => {
+        if (!cancelled) setSupported(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+  return supported;
+}
+
 interface SpacesTabProps {
   settings: FullSettings;
   providers: ProviderInfo[];
@@ -33,6 +54,7 @@ interface SpacesTabProps {
 
 export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProps) {
   const { api, spaces, refreshAll, createSpace } = useAppStore();
+  const ccSupported = useComputerControlSupported();
 
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>(() => {
     if (initialSpaceId && spaces.some((s) => s.id === initialSpaceId)) return initialSpaceId;
@@ -402,6 +424,7 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
             </div>
           </SettingsCard>
 
+          {(ccSupported || selectedSpace.computerControlEnabled) && (
           <SettingsCard
             title="Computer Control"
             description="Allow coding sessions in this space to inspect and interact with desktop windows."
@@ -448,6 +471,7 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
               )}
             </div>
           </SettingsCard>
+          )}
 
           <SaveBar
             dirty={dirty}
