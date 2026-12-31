@@ -83,7 +83,7 @@ fn origin(url: &str) -> String {
 
 /// Applies a base URL and key edit. Moving to another origin drops the saved key unless the
 /// request sets one, so a key never follows the URL to a new host (turns, test, discovery).
-/// A key saved before any URL was set has never been sent anywhere, so it is kept.
+/// Setting a first URL counts as a move too, as in discovery: send the key with it.
 fn apply_endpoint(
     url: &mut String,
     key: &mut Option<String>,
@@ -92,7 +92,7 @@ fn apply_endpoint(
 ) {
     if let Some(new_url) = new_url {
         let new_url = new_url.trim().to_string();
-        let moved = !url.trim().is_empty() && origin(url) != origin(&new_url);
+        let moved = origin(url) != origin(&new_url);
         *url = new_url;
         if moved && new_key.is_none() {
             *key = None;
@@ -418,10 +418,16 @@ mod tests {
             edit(saved(), Some("https://open.bigmodel.cn/api/anthropic"), Some("k2")).1.as_deref(),
             Some("k2")
         );
-        // A key typed before any URL was saved has never left the server: kept.
+        // Setting a first URL is a move too: the key has to come with it.
         assert_eq!(
             edit(endpoint("", Some("sk")), Some("https://api.deepseek.com/anthropic"), None).1,
-            Some("sk".to_string())
+            None
+        );
+        assert_eq!(
+            edit(endpoint("", Some("sk")), Some("https://api.deepseek.com/anthropic"), Some("sk2"))
+                .1
+                .as_deref(),
+            Some("sk2")
         );
         // No URL in the request: nothing moves.
         assert_eq!(edit(saved(), None, None), saved());
@@ -464,6 +470,12 @@ mod tests {
         assert!(s.repair_custom_ids());
         let ids: Vec<&str> = s.custom_anthropic.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["anthropic-custom-4", "anthropic-custom-3", "anthropic-custom-5"]);
+        assert!(!s.repair_custom_ids());
+
+        // Padded ids are stored trimmed (and then clash like any duplicate).
+        s.custom_anthropic[0].id = " anthropic-custom-9 ".into();
+        assert!(s.repair_custom_ids());
+        assert_eq!(s.custom_anthropic[0].id, "anthropic-custom-9");
         assert!(!s.repair_custom_ids());
     }
 

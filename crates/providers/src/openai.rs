@@ -58,7 +58,8 @@ impl OpenAiCompatibleProvider {
             id,
             name,
             config: RwLock::new(config),
-            client: reqwest::Client::new(),
+            // Sends the key as a bearer token: never follow a redirect with it.
+            client: crate::anthropic::no_redirect_client(),
         }
     }
 

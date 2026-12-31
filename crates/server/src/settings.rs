@@ -139,22 +139,35 @@ impl ServerSettings {
             .custom_ids()
             .filter_map(custom_id_number)
             .max()
-            .map_or(2, |n| n + 1);
+            .map_or(2, |n| n.saturating_add(1));
         let mut n = self.next_custom_provider_id.max(floor).max(2);
         loop {
             let id = format!("{prefix}-{n}");
             if !BUILTIN_PROVIDER_IDS.contains(&id.as_str()) && !self.custom_ids().any(|c| c == id)
             {
-                self.next_custom_provider_id = n + 1;
+                self.next_custom_provider_id = n.saturating_add(1);
                 return (id, n);
             }
-            n += 1;
+            n = n.saturating_add(1);
         }
     }
 
     /// Gives added providers with a blank, builtin or duplicate id (hand-edited settings) a
     /// fresh id, so each shows up once. Returns whether anything changed.
     pub fn repair_custom_ids(&mut self) -> bool {
+        // Ids are stored trimmed, so `" x "` and `"x"` are one provider.
+        let mut trimmed = false;
+        for id in self
+            .custom_openai
+            .iter_mut()
+            .map(|c| &mut c.id)
+            .chain(self.custom_anthropic.iter_mut().map(|c| &mut c.id))
+        {
+            if id.trim() != id.as_str() {
+                *id = id.trim().to_string();
+                trimmed = true;
+            }
+        }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut bad_openai = Vec::new();
         for (i, c) in self.custom_openai.iter().enumerate() {
@@ -186,7 +199,7 @@ impl ServerSettings {
             tracing::warn!(provider_id = %id, "repaired an added provider without a usable id");
             self.custom_anthropic[*i].id = id;
         }
-        !(bad_openai.is_empty() && bad_anthropic.is_empty())
+        trimmed || !(bad_openai.is_empty() && bad_anthropic.is_empty())
     }
 
     pub fn load(store: &SessionStore) -> Self {

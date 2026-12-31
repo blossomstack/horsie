@@ -163,11 +163,22 @@ fn percent_encode(s: &str, lower_hex: bool) -> String {
         .collect()
 }
 
+/// An HTTP client that never follows redirects: reqwest strips `Authorization` on a
+/// cross-host redirect but not custom headers like `x-api-key`, so a redirect could carry the
+/// key to another host.
+pub(crate) fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// The API root: trimmed, without trailing slashes or a trailing `/v1`, so both
 /// `https://host/anthropic` and `https://host/anthropic/v1/` give `…/v1/messages`.
 fn api_base(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
-    let base = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case("/v1") {
+    // Byte comparison: slicing a `str` at len-3 panics inside a multi-byte character.
+    let base = if base.as_bytes().ends_with(b"/v1") || base.as_bytes().ends_with(b"/V1") {
         &base[..base.len() - 3]
     } else {
         base
@@ -212,7 +223,7 @@ impl AnthropicProvider {
             id: config.id.clone(),
             name: config.name.clone(),
             config: RwLock::new(config),
-            client: reqwest::Client::new(),
+            client: no_redirect_client(),
         }
     }
 
@@ -1136,6 +1147,10 @@ mod tests {
             ("https://api.z.ai/api/anthropic", "https://api.z.ai/api/anthropic"),
             ("https://host/V1", "https://host"),
             ("https://host/v1beta", "https://host/v1beta"),
+            // Multi-byte endings must not panic.
+            ("https://host/éé", "https://host/éé"),
+            ("https://host/é", "https://host/é"),
+            ("https://hôst/路径/v1", "https://hôst/路径"),
         ] {
             assert_eq!(api_base(input), want, "{input}");
         }
@@ -1159,6 +1174,26 @@ mod tests {
         let reqs = seen.await.unwrap();
         assert!(reqs[0].starts_with("POST /v1/messages "), "{}", reqs[0]);
         assert!(reqs[1].starts_with("GET /v1/models?"), "{}", reqs[1]);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_with_the_key() {
+        let (elsewhere, elsewhere_seen) =
+            mock_server(vec![(200, "text/event-stream", sse_reply())]).await;
+        let header: &'static str =
+            Box::leak(format!("text/plain\r\nlocation: {elsewhere}/v1/messages").into_boxed_str());
+        let (base, _seen) = mock_server(vec![(307, header, String::new())]).await;
+        let mut cfg = AnthropicConfig::custom("x".into(), "x".into());
+        cfg.base_url = base;
+        cfg.api_key = Some("sk-redirect-1234".into());
+        let provider = AnthropicProvider::new(cfg);
+        let res = provider
+            .stream(sample_request(None), CancellationToken::new())
+            .await;
+        assert!(res.is_err(), "a redirect must surface as an error");
+        // The other host never got a request.
+        elsewhere_seen.abort();
+        assert!(elsewhere_seen.await.is_err());
     }
 
     #[tokio::test]

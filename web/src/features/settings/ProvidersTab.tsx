@@ -115,7 +115,6 @@ export function keyDroppedByHostChange(
     !next.apiKeySet &&
     req.apiKey === undefined &&
     req.baseUrl !== undefined &&
-    prev.baseUrl.trim() !== "" &&
     originOf(prev.baseUrl) !== originOf(req.baseUrl)
   );
 }
@@ -354,10 +353,12 @@ function ProviderCard({
             onClick={() =>
               void run("test", async () => {
                 const res = await testProviderAuth(api, provider.id);
+                const detail = res.message || "Authentication failed";
                 if (res.ok) setNotice(res.message || "Authentication OK");
-                else if (needsKey || (keyDropped && /\b(401|403)\b/.test(res.message)))
-                  setError("Re-enter the API key for the new host.");
-                else setError(res.message || "Authentication failed");
+                else if (keyDropped && /\b(401|403)\b/.test(detail))
+                  setError(`Re-enter the API key for the new host. (${detail})`);
+                else if (needsKey) setError(`${KEY_REQUIRED_FOR_NEW_HOST}. ${detail}`);
+                else setError(detail);
               })
             }
           >

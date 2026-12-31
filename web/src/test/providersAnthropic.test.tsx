@@ -77,6 +77,9 @@ describe("key dropped on a host change", () => {
       keyDroppedByHostChange(saved, saved, { baseUrl: "https://x.example", apiKey: "sk" }),
     ).toBe(false);
     expect(keyDroppedByHostChange(saved, cleared, { apiKey: "" })).toBe(false);
+    // Setting a first URL is a host change too.
+    const fresh = { ...saved, baseUrl: "" };
+    expect(keyDroppedByHostChange(fresh, cleared, { baseUrl: "https://api.deepseek.com" })).toBe(true);
   });
 
   it("tells the user to re-enter the key and blocks Test on unsaved edits", async () => {
@@ -130,7 +133,11 @@ describe("key dropped on a host change", () => {
 
     await waitFor(() => expect(test.disabled).toBe(false));
     fireEvent.click(test);
-    expect(await screen.findByText("Re-enter the API key for the new host.")).toBeTruthy();
+    expect(
+      await screen.findByText(
+        "Re-enter the API key for the new host. (HTTP 401 Unauthorized: invalid x-api-key)",
+      ),
+    ).toBeTruthy();
   });
 });
 
