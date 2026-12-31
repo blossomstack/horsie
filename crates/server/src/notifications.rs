@@ -989,6 +989,78 @@ pub fn sign_apns_jwt(
     Ok(format!("{signing_input}.{}", B64_URL.encode(sig.as_ref())))
 }
 
+/// How long a signed APNs provider token is reused. Apple accepts a token for up to 60
+/// minutes and rejects refreshing it more often than every 20 minutes
+/// (`TooManyProviderTokenUpdates`), so signing a new one per push is both wasteful and liable
+/// to be throttled; 50 minutes stays safely inside both limits.
+pub const APNS_JWT_TTL_SECS: u64 = 50 * 60;
+
+/// Process-wide cache of the current APNs provider token.
+pub struct ApnsJwtCache {
+    entry: std::sync::Mutex<Option<CachedApnsJwt>>,
+}
+
+struct CachedApnsJwt {
+    /// Key id, team id and SHA-256 of the key PEM: a changed key or team never reuses a token.
+    identity: (String, String, Vec<u8>),
+    iat_secs: u64,
+    token: String,
+}
+
+impl Default for ApnsJwtCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApnsJwtCache {
+    pub const fn new() -> Self {
+        Self {
+            entry: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Returns the cached token for this key if it was signed less than [`APNS_JWT_TTL_SECS`]
+    /// ago, otherwise signs (and caches) a new one with `iat = now_secs`.
+    pub fn get_or_sign(
+        &self,
+        key_id: &str,
+        team_id: &str,
+        pem: &str,
+        now_secs: u64,
+    ) -> Result<String, String> {
+        let identity = (
+            key_id.trim().to_string(),
+            team_id.trim().to_string(),
+            ring::digest::digest(&ring::digest::SHA256, pem.as_bytes())
+                .as_ref()
+                .to_vec(),
+        );
+        let mut entry = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = entry.as_ref()
+            && cached.identity == identity
+            && now_secs >= cached.iat_secs
+            && now_secs - cached.iat_secs < APNS_JWT_TTL_SECS
+        {
+            return Ok(cached.token.clone());
+        }
+        let token = sign_apns_jwt(key_id, team_id, pem, now_secs)?;
+        *entry = Some(CachedApnsJwt {
+            identity,
+            iat_secs: now_secs,
+            token: token.clone(),
+        });
+        Ok(token)
+    }
+
+    /// Drops the cached token (e.g. APNs rejected it), so the next push signs a fresh one.
+    pub fn invalidate(&self) {
+        *self.entry.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+static APNS_JWT_CACHE: ApnsJwtCache = ApnsJwtCache::new();
+
 async fn send_apns(
     client: &reqwest::Client,
     cfg: &ApnsChannelConfig,
@@ -1006,7 +1078,7 @@ async fn send_apns(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let jwt = sign_apns_jwt(&cfg.key_id, &cfg.team_id, &pem, now_secs)?;
+    let jwt = APNS_JWT_CACHE.get_or_sign(&cfg.key_id, &cfg.team_id, &pem, now_secs)?;
 
     let host = host_override.unwrap_or(if cfg.sandbox {
         "https://api.sandbox.push.apple.com"
@@ -1049,11 +1121,17 @@ async fn send_apns(
 
         match resp {
             Ok(r) if r.status().is_success() => {}
-            Ok(r) => failures.push(format!(
-                "device {} returned HTTP {}",
-                redact_device_token(&dev.token),
-                r.status().as_u16()
-            )),
+            Ok(r) => {
+                // 403 covers `ExpiredProviderToken` / `InvalidProviderToken`: sign anew next time.
+                if r.status() == reqwest::StatusCode::FORBIDDEN {
+                    APNS_JWT_CACHE.invalidate();
+                }
+                failures.push(format!(
+                    "device {} returned HTTP {}",
+                    redact_device_token(&dev.token),
+                    r.status().as_u16()
+                ));
+            }
             Err(e) => failures.push(format!(
                 "device {} request failed: {}",
                 redact_device_token(&dev.token),
@@ -1219,6 +1297,59 @@ mod tests {
                 Some("sp-1"),
             )
         ));
+    }
+
+    #[test]
+    fn apns_jwt_cache_reuses_token_within_ttl_and_resigns_after() {
+        let rng = SystemRandom::new();
+        let new_pem = || {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                .expect("generate p256 pkcs8");
+            format!(
+                "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+                B64_STANDARD.encode(pkcs8.as_ref())
+            )
+        };
+        let pem = new_pem();
+        let cache = ApnsJwtCache::new();
+        let t0 = 1_700_000_000;
+
+        let first = cache.get_or_sign("KEY1", "TEAM1", &pem, t0).unwrap();
+        // ES256 signatures are randomized, so an equal token proves it was reused, not re-signed.
+        let again = cache
+            .get_or_sign("KEY1", "TEAM1", &pem, t0 + APNS_JWT_TTL_SECS - 1)
+            .unwrap();
+        assert_eq!(first, again, "token must be reused within the TTL");
+
+        let expired = cache
+            .get_or_sign("KEY1", "TEAM1", &pem, t0 + APNS_JWT_TTL_SECS)
+            .unwrap();
+        assert_ne!(first, expired, "token must be re-signed once the TTL elapses");
+        let claims: serde_json::Value = serde_json::from_slice(
+            &B64_URL
+                .decode(expired.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["iat"], t0 + APNS_JWT_TTL_SECS);
+
+        // A different key id, team, or key never gets another identity's token.
+        let now = t0 + APNS_JWT_TTL_SECS + 1;
+        let cached = cache.get_or_sign("KEY1", "TEAM1", &pem, now).unwrap();
+        assert_eq!(cached, expired);
+        assert_ne!(cache.get_or_sign("KEY2", "TEAM1", &pem, now).unwrap(), cached);
+        let other_key = cache.get_or_sign("KEY2", "TEAM1", &new_pem(), now).unwrap();
+        assert_ne!(
+            cache.get_or_sign("KEY2", "TEAM1", &pem, now).unwrap(),
+            other_key
+        );
+
+        // A clock that went backwards, or an explicit invalidation, re-signs.
+        let fresh = cache.get_or_sign("KEY2", "TEAM1", &pem, now).unwrap();
+        assert_ne!(cache.get_or_sign("KEY2", "TEAM1", &pem, now - 10).unwrap(), fresh);
+        let current = cache.get_or_sign("KEY2", "TEAM1", &pem, now - 10).unwrap();
+        cache.invalidate();
+        assert_ne!(cache.get_or_sign("KEY2", "TEAM1", &pem, now - 10).unwrap(), current);
     }
 
     #[test]

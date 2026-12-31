@@ -5,6 +5,7 @@ use crate::cli_probe::{
 };
 use crate::mcp_bridge::{BridgePolicy, LocalMcpBridge, prepare_bridge_context};
 use crate::session_store::SessionStore;
+use crate::warm_pool::{ActiveTurnGuard, ActiveTurns};
 use async_trait::async_trait;
 use chrono::Utc;
 use horsie_core::{
@@ -12,7 +13,8 @@ use horsie_core::{
     ApprovalRequest, ContentBlock, ExtensionHost, ExternalAgentConfig, Message,
     PendingMessagesDrainer, PermissionMode, PolicyDecisionSource, QuestionAnswer, QuestionBroker,
     QuestionOption, QuestionRequest, RUNTIME_PI, Result, Role, RuntimeCapabilities, RuntimeInfo,
-    RuntimeProbeInfo, StopReason, ThinkingLevel, ToolCall, ToolContext, ToolResult, Usage, new_id,
+    RuntimeProbeInfo, StopReason, ThinkingLevel, ToolCall, ToolContext, ToolResult,
+    UNATTENDED_QUESTION_REFUSAL, Usage, new_id,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +38,7 @@ pub struct PiAgentRuntime {
     config_resolver: ExternalAgentConfigResolver,
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
-    active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    active_cancels: ActiveTurns,
 }
 
 impl PiAgentRuntime {
@@ -55,7 +57,7 @@ impl PiAgentRuntime {
             config_resolver,
             pending_messages_drainer: RwLock::new(None),
             events,
-            active_cancels: Mutex::new(HashMap::new()),
+            active_cancels: ActiveTurns::new(),
         })
     }
 
@@ -139,6 +141,16 @@ impl PiAgentRuntime {
             return Ok(None);
         };
         let method = event.get("method").and_then(Value::as_str).unwrap_or("");
+
+        // Nobody can answer in an unattended run: cancel the dialog instead of waiting forever.
+        if unattended && matches!(method, "select" | "input" | "editor") {
+            tracing::info!(session_id = %session_id, method, "{UNATTENDED_QUESTION_REFUSAL}");
+            return Ok(Some(json!({
+                "type": "extension_ui_response",
+                "id": req_id,
+                "cancelled": true
+            })));
+        }
 
         match method {
             "select" => {
@@ -257,22 +269,41 @@ impl PiAgentRuntime {
                 } else {
                     format!("{title}: {message}")
                 };
+                let arguments = json!({
+                    "title": title,
+                    "message": message,
+                });
+                // "Allow for this session" given earlier for this exact confirmation.
+                if self
+                    .approval_broker
+                    .is_exactly_allowed_for_session(session_id, "pi_confirm", &arguments)
+                {
+                    return Ok(Some(json!({
+                        "type": "extension_ui_response",
+                        "id": req_id,
+                        "confirmed": true
+                    })));
+                }
                 let req = ApprovalRequest {
                     id: new_id(),
                     session_id: session_id.to_string(),
                     tool_call_id: new_id(),
                     tool_name: "pi_confirm".to_string(),
                     reason,
-                    arguments: json!({
-                        "title": title,
-                        "message": message,
-                    }),
+                    arguments: arguments.clone(),
                     source: PolicyDecisionSource::Rule,
                 };
                 let decision = self
                     .approval_broker
                     .request(req, &self.events, cancel)
                     .await?;
+                if decision == ApprovalDecision::AllowForSession {
+                    self.approval_broker.record_exact_session_allowance(
+                        session_id,
+                        "pi_confirm",
+                        &arguments,
+                    );
+                }
                 let confirmed = matches!(
                     decision,
                     ApprovalDecision::AllowOnce | ApprovalDecision::AllowForSession
@@ -297,16 +328,44 @@ impl PiAgentRuntime {
     }
 }
 
-struct ActiveCancelGuard<'a> {
-    map: &'a Mutex<HashMap<String, CancellationToken>>,
+/// RAII owner of one Pi turn.
+///
+/// Registers the turn's cancel token (generation-checked, see [`ActiveTurns`]) and, unless
+/// [`Self::end`] was called because the turn emitted its own `TurnEnd`, on drop it cancels
+/// the turn (so bridged calls and prompts still waiting are released) and emits `TurnEnd`.
+/// That covers every early `?` return after `TurnStart` and a turn future that is dropped
+/// mid-way; without it the session would show a turn that never ends, and prompts it left
+/// open would never be cleaned up.
+struct TurnGuard<'a> {
+    _active: ActiveTurnGuard<'a>,
+    events: broadcast::Sender<AgentEvent>,
     session_id: String,
+    turn_cancel: CancellationToken,
+    ended: bool,
 }
 
-impl Drop for ActiveCancelGuard<'_> {
+impl TurnGuard<'_> {
+    /// The turn is about to emit its own `TurnEnd`.
+    fn end(&mut self) {
+        self.ended = true;
+    }
+}
+
+impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.lock() {
-            guard.remove(&self.session_id);
+        if self.ended {
+            return;
         }
+        let stop_reason = if self.turn_cancel.is_cancelled() {
+            StopReason::Interrupted
+        } else {
+            StopReason::Error
+        };
+        self.turn_cancel.cancel();
+        let _ = self.events.send(AgentEvent::TurnEnd {
+            session_id: self.session_id.clone(),
+            stop_reason,
+        });
     }
 }
 
@@ -421,11 +480,7 @@ impl AgentRuntime for PiAgentRuntime {
     }
 
     async fn cancel_session_resources(&self, session_id: &str) {
-        if let Ok(guard) = self.active_cancels.lock()
-            && let Some(token) = guard.get(session_id)
-        {
-            token.cancel();
-        }
+        self.active_cancels.cancel(session_id);
         self.question_broker.cancel_session(session_id);
         self.approval_broker.cancel_session(session_id);
     }
@@ -452,16 +507,12 @@ impl AgentRuntime for PiAgentRuntime {
         }
 
         let turn_cancel = cancel.child_token();
-        {
-            let mut guard = self
-                .active_cancels
-                .lock()
-                .expect("active_cancels mutex poisoned");
-            guard.insert(session_id.clone(), turn_cancel.clone());
-        }
-        let _cancel_guard = ActiveCancelGuard {
-            map: &self.active_cancels,
+        let mut turn_guard = TurnGuard {
+            _active: self.active_cancels.register(&session_id, turn_cancel.clone()),
+            events: self.events.clone(),
             session_id: session_id.clone(),
+            turn_cancel: turn_cancel.clone(),
+            ended: false,
         };
 
         self.emit(AgentEvent::TurnStart {
@@ -574,6 +625,7 @@ impl AgentRuntime for PiAgentRuntime {
                     message: msg.clone(),
                 })
                 .await;
+                turn_guard.end();
                 self.emit(AgentEvent::TurnEnd {
                     session_id: session_id.clone(),
                     stop_reason: StopReason::Error,
@@ -633,6 +685,7 @@ impl AgentRuntime for PiAgentRuntime {
                 message: msg.clone(),
             })
             .await;
+            turn_guard.end();
             self.emit(AgentEvent::TurnEnd {
                 session_id: session_id.clone(),
                 stop_reason: StopReason::Error,
@@ -1146,6 +1199,7 @@ impl AgentRuntime for PiAgentRuntime {
                 session_id: session_id.clone(),
             })
             .await;
+            turn_guard.end();
             self.emit(AgentEvent::TurnEnd {
                 session_id: session_id.clone(),
                 stop_reason: StopReason::Interrupted,
@@ -1197,6 +1251,7 @@ impl AgentRuntime for PiAgentRuntime {
                     message: err_msg.clone(),
                 })
                 .await;
+                turn_guard.end();
                 self.emit(AgentEvent::TurnEnd {
                     session_id: session_id.clone(),
                     stop_reason: StopReason::Error,
@@ -1205,6 +1260,8 @@ impl AgentRuntime for PiAgentRuntime {
                 return Err(AgentError::Provider(err_msg));
             }
         }
+
+        turn_guard.end();
 
         self.emit(AgentEvent::TurnEnd {
             session_id,
@@ -1458,24 +1515,16 @@ fn write_temp_pi_mcp_extension(bridge: &LocalMcpBridge) -> Result<TempFileGuard>
          }}\n"
     );
 
-    std::fs::write(&path, script)
+    // Holds the bridge bearer token: created `0o600` atomically (see `write_private_file`).
+    crate::mcp_bridge::write_private_file(&path, script.as_bytes())
         .map_err(|e| AgentError::Provider(format!("failed to write Pi MCP extension: {e}")))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
 
     Ok(TempFileGuard { path })
 }
 
+/// Bounded (see [`crate::stdin_io`]): a CLI that stops reading stdin can't hang the turn.
 async fn write_jsonl_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::Result<()> {
-    let mut line = serde_json::to_string(payload)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    line.push('\n');
-    stdin.write_all(line.as_bytes()).await?;
-    stdin.flush().await
+    crate::stdin_io::write_json_line(stdin, payload).await
 }
 
 #[cfg(test)]
@@ -1938,5 +1987,93 @@ done
         );
         // If model already embeds `:<thinking>`, omit redundant `--thinking`.
         assert!(thinking_cli_args(Some(ThinkingLevel::High), Some("sonnet:low")).is_empty());
+    }
+
+    /// R-6: a Pi turn future that is dropped mid-turn (the host aborted it) still ends the
+    /// turn: `TurnEnd` is emitted, its registration is removed, and its cancel token fires so
+    /// bridged calls/prompts are released. Before, the session showed a turn that never ended.
+    #[tokio::test]
+    async fn dropped_pi_turn_emits_turn_end_and_unregisters() {
+        let dir = make_temp_dir("ti-pi-turn-guard");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+      exec sleep 30
+      ;;
+  esac
+done
+"#;
+        let mock_bin = write_mock_script(&dir, "mock-pi-guard.sh", script);
+        let (_store, runtime, session_id) =
+            setup_runtime(&dir, mock_bin.to_string_lossy().to_string());
+        let cfg = AgentRunConfig {
+            session_id: session_id.clone(),
+            provider_id: RUNTIME_PI.to_string(),
+            model_id: "default".to_string(),
+            working_dir: dir.clone(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::Ask,
+            unattended: false,
+            classifier: Default::default(),
+            allowed_tools: None,
+        };
+        let mut events = runtime.event_sender().subscribe();
+        let outer_cancel = CancellationToken::new();
+        let turn = {
+            let runtime = runtime.clone();
+            let cancel = outer_cancel.clone();
+            tokio::spawn(async move {
+                let mut history = Vec::new();
+                runtime
+                    .run_turn_with_messages(
+                        &cfg,
+                        &mut history,
+                        vec![Message::user_text("Hang")],
+                        cancel,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(AgentEvent::TurnStart { .. }) = events.recv().await {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn started");
+        for _ in 0..200 {
+            if runtime.active_cancels.contains(&session_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(runtime.active_cancels.contains(&session_id));
+
+        turn.abort();
+        let _ = turn.await;
+
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentEvent::TurnEnd { session_id: sid, stop_reason }) = events.recv().await
+                    && sid == session_id
+                {
+                    return stop_reason;
+                }
+            }
+        })
+        .await
+        .expect("dropped turn must still emit TurnEnd");
+        assert_eq!(end, StopReason::Error);
+        assert!(!runtime.active_cancels.contains(&session_id));
+        assert!(!outer_cancel.is_cancelled(), "only the turn's own child token is cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

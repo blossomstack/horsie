@@ -1311,6 +1311,11 @@ impl SessionStore {
         run_schema_migration(&mut conn, PAGES_MIGRATION, PAGES_SCHEMA)?;
         run_schema_migration(&mut conn, PAGE_ASSETS_MIGRATION, PAGE_ASSETS_SCHEMA)?;
         run_schema_migration(&mut conn, USER_INBOX_MIGRATION, USER_INBOX_SCHEMA)?;
+        run_schema_migration(
+            &mut conn,
+            crate::user_inbox::USER_INBOX_OPEN_DEDUP_UNIQUE_MIGRATION,
+            crate::user_inbox::USER_INBOX_OPEN_DEDUP_UNIQUE_SCHEMA,
+        )?;
         run_schema_migration(&mut conn, SECRET_POLICIES_MIGRATION, SECRET_POLICIES_SCHEMA)?;
         run_schema_migration(
             &mut conn,

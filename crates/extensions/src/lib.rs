@@ -20,7 +20,9 @@ pub mod secrets;
 pub mod session_context;
 pub mod session_store;
 pub mod skills;
+pub mod stdin_io;
 pub mod user_inbox;
+pub mod warm_pool;
 
 pub use agy::{
     ACP_IDLE_HANG_ERROR_MARKER, ACP_IDLE_HANG_TIMEOUT_ENV, AgyRuntime, DEFAULT_IDLE_HANG_TIMEOUT,

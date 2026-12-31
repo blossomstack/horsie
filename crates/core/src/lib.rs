@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod paths;
 pub mod policy;
 pub mod provider;
+pub mod prompt;
 pub mod question;
 pub mod runtime;
 pub mod subagent;
@@ -52,7 +53,7 @@ pub use provider::{
     ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest, ModelStreamEvent,
     ProviderRegistry,
 };
-pub use question::QuestionBroker;
+pub use question::{QuestionBroker, UNATTENDED_QUESTION_REFUSAL};
 pub use runtime::{
     AgentRuntime, NativeAgentRuntime, RuntimeCapabilities, RuntimeInfo, RuntimeProbeInfo,
     RuntimeRegistry,

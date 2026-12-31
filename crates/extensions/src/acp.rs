@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use horsie_core::{ContentBlock, Message, Role, ToolCall, ToolResult, Usage, new_id};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 /// ACP protocol version this client speaks.
@@ -117,8 +117,14 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpConnection<W> {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push('\n');
         let mut w = self.writer.lock().await;
-        w.write_all(line.as_bytes()).await?;
-        w.flush().await
+        // Bounded: a wedged agent that stops reading must not hang the caller (and every
+        // other writer queued on this lock) forever.
+        crate::stdin_io::write_all_with_timeout(
+            &mut *w,
+            line.as_bytes(),
+            crate::stdin_io::STDIN_WRITE_TIMEOUT,
+        )
+        .await
     }
 
     /// Sends a request; the returned receiver yields its response.
@@ -492,6 +498,7 @@ pub fn permission_outcome(option_id: Option<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn accumulator_streams_text_and_tools_into_messages() {

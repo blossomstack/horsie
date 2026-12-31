@@ -2,48 +2,21 @@ use crate::error::{AgentError, Result};
 use crate::event::AgentEvent;
 use crate::types::{ApprovalDecision, ApprovalRequest, SessionId, ToolCall};
 use std::collections::{HashMap, HashSet};
+use crate::prompt::{PendingPrompts, PromptLease, PromptOutcome, await_answer};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// Coordinates interactive tool-approval prompts between the agent loop and the UI,
 /// and tracks per-session `AllowForSession` rules.
 #[derive(Debug, Default)]
 pub struct ApprovalBroker {
-    pending: Mutex<HashMap<String, (ApprovalRequest, oneshot::Sender<ApprovalDecision>)>>,
+    pending: PendingPrompts<ApprovalRequest, ApprovalDecision>,
     session_allowances: Mutex<HashMap<SessionId, HashSet<String>>>,
     /// Per-session interactive prompt lock so concurrent confirmation-gated calls on the same
     /// session queue cleanly one at a time for the single-slot UI without blocking read-only
     /// calls or other sessions, and without blocking cancellation while queued.
     session_gates: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-/// Ensures a pending approval entry is always removed (and the UI notified) if the awaiting
-/// future is cancelled or dropped before a decision is submitted.
-struct PendingApprovalGuard<'a> {
-    broker: &'a ApprovalBroker,
-    events: &'a broadcast::Sender<AgentEvent>,
-    session_id: String,
-    approval_id: String,
-    armed: bool,
-}
-
-impl<'a> PendingApprovalGuard<'a> {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PendingApprovalGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed && self.broker.remove(&self.approval_id) {
-            let _ = self.events.send(AgentEvent::ApprovalResolved {
-                session_id: self.session_id.clone(),
-                approval_id: self.approval_id.clone(),
-                decision: ApprovalDecision::Deny("Cancelled".to_string()),
-            });
-        }
-    }
 }
 
 impl ApprovalBroker {
@@ -77,28 +50,64 @@ impl ApprovalBroker {
         }
     }
 
+    /// Allowance key for a request an external runtime makes for its own tools (Claude Code's
+    /// `Bash`/`Write`, its `PreToolUse` gate, Pi's `confirm`): the exact tool **and** input, so
+    /// "Allow for this session" re-allows that same request only, never the whole tool.
+    pub fn exact_allowance_key(tool_name: &str, input: &serde_json::Value) -> String {
+        format!("exact:{tool_name}:{}", serde_json::to_string(input).unwrap_or_default())
+    }
+
     pub fn is_allowed_for_session(&self, session_id: &str, call: &ToolCall) -> bool {
-        let key = Self::allowance_key(call);
+        self.has_allowance(session_id, &Self::allowance_key(call))
+    }
+
+    pub fn record_session_allowance(&self, session_id: &str, call: &ToolCall) {
+        self.insert_allowance(session_id, Self::allowance_key(call));
+    }
+
+    /// True when the user already chose "Allow for this session" for this exact request.
+    pub fn is_exactly_allowed_for_session(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> bool {
+        self.has_allowance(session_id, &Self::exact_allowance_key(tool_name, input))
+    }
+
+    /// Remembers "Allow for this session" for this exact request (see
+    /// [`Self::exact_allowance_key`]).
+    pub fn record_exact_session_allowance(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) {
+        self.insert_allowance(session_id, Self::exact_allowance_key(tool_name, input));
+    }
+
+    fn has_allowance(&self, session_id: &str, key: &str) -> bool {
         let guard = self
             .session_allowances
             .lock()
             .expect("approval broker allowances mutex poisoned");
-        guard
-            .get(session_id)
-            .map(|set| set.contains(&key))
-            .unwrap_or(false)
+        guard.get(session_id).is_some_and(|set| set.contains(key))
     }
 
-    pub fn record_session_allowance(&self, session_id: &str, call: &ToolCall) {
-        let key = Self::allowance_key(call);
+    fn insert_allowance(&self, session_id: &str, key: String) {
         let mut guard = self
             .session_allowances
             .lock()
             .expect("approval broker allowances mutex poisoned");
-        guard
-            .entry(session_id.to_string())
-            .or_default()
-            .insert(key);
+        guard.entry(session_id.to_string()).or_default().insert(key);
+    }
+
+    /// Number of sessions holding "Allow for this session" rules (tests/diagnostics).
+    pub fn sessions_with_allowances(&self) -> usize {
+        self.session_allowances
+            .lock()
+            .expect("approval broker allowances mutex poisoned")
+            .len()
     }
 
     fn session_gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -184,81 +193,41 @@ impl ApprovalBroker {
             return Some(Err(AgentError::Interrupted));
         }
 
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .pending
-                .lock()
-                .expect("approval broker pending mutex poisoned");
-            guard.insert(approval_id.clone(), (request.clone(), tx));
-        }
-
-        let mut cleanup = PendingApprovalGuard {
-            broker: self,
+        let (lease, rx) = PromptLease::open(
+            &self.pending,
             events,
-            session_id: session_id.clone(),
-            approval_id: approval_id.clone(),
-            armed: true,
-        };
-
-        let _ = events.send(AgentEvent::ApprovalRequested {
-            request: request.clone(),
-        });
-
-        match deadline {
-            Some(dl) => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Some(Err(AgentError::Interrupted)),
-                _ = tokio::time::sleep_until(dl) => {
-                    cleanup.disarm();
-                    if self.remove(&approval_id) {
-                        let _ = events.send(AgentEvent::ApprovalResolved {
-                            session_id,
-                            approval_id,
-                            decision: ApprovalDecision::Deny("Timed out".to_string()),
-                        });
-                    }
-                    None
-                }
-                res = rx => {
-                    match res {
-                        Ok(decision) => {
-                            cleanup.disarm();
-                            let _ = events.send(AgentEvent::ApprovalResolved {
-                                session_id,
-                                approval_id,
-                                decision: decision.clone(),
-                            });
-                            Some(Ok(decision))
-                        }
-                        Err(_) => {
-                            cleanup.disarm();
-                            Some(Err(AgentError::Interrupted))
-                        }
-                    }
-                }
+            approval_id.clone(),
+            request.clone(),
+            AgentEvent::ApprovalResolved {
+                session_id: session_id.clone(),
+                approval_id: approval_id.clone(),
+                decision: ApprovalDecision::Deny("Cancelled".to_string()),
             },
-            None => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Some(Err(AgentError::Interrupted)),
-                res = rx => {
-                    match res {
-                        Ok(decision) => {
-                            cleanup.disarm();
-                            let _ = events.send(AgentEvent::ApprovalResolved {
-                                session_id,
-                                approval_id,
-                                decision: decision.clone(),
-                            });
-                            Some(Ok(decision))
-                        }
-                        Err(_) => {
-                            cleanup.disarm();
-                            Some(Err(AgentError::Interrupted))
-                        }
-                    }
-                }
-            },
+        );
+
+        let _ = events.send(AgentEvent::ApprovalRequested { request });
+
+        match await_answer(rx, &cancel, deadline).await {
+            PromptOutcome::Answered(decision) => {
+                lease.settle(Some(AgentEvent::ApprovalResolved {
+                    session_id,
+                    approval_id,
+                    decision: decision.clone(),
+                }));
+                Some(Ok(decision))
+            }
+            PromptOutcome::TimedOut => {
+                lease.settle(Some(AgentEvent::ApprovalResolved {
+                    session_id,
+                    approval_id,
+                    decision: ApprovalDecision::Deny("Timed out".to_string()),
+                }));
+                None
+            }
+            // Dropping the lease emits `ApprovalResolved(Deny("Cancelled"))`.
+            PromptOutcome::Withdrawn | PromptOutcome::Cancelled => {
+                Some(Err(AgentError::Interrupted))
+            }
         }
     }
 
@@ -338,14 +307,6 @@ impl ApprovalBroker {
             .lock()
             .expect("approval broker session gates mutex poisoned");
         gates.retain(|_, gate| Arc::strong_count(gate) > 1);
-    }
-
-    fn remove(&self, approval_id: &str) -> bool {
-        let mut guard = self
-            .pending
-            .lock()
-            .expect("approval broker pending mutex poisoned");
-        guard.remove(approval_id).is_some()
     }
 }
 
@@ -556,5 +517,81 @@ mod tests {
                 ..
             } if approval_id == "appr-timeout-1" && reason == "Timed out"
         ));
+    }
+
+    fn simple_req(id: &str, session: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.into(),
+            session_id: session.into(),
+            tool_call_id: format!("call-{id}"),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+            reason: "needs approval".into(),
+            source: PolicyDecisionSource::Rule,
+        }
+    }
+
+    /// P-2: a decision delivered at the same time as a cancel is honoured, never discarded.
+    #[tokio::test]
+    async fn delivered_decision_wins_over_a_racing_cancel() {
+        for _ in 0..50 {
+            let broker = ApprovalBroker::new();
+            let (events, _rx) = broadcast::channel(16);
+            let cancel = CancellationToken::new();
+            let b = broker.clone();
+            let c = cancel.clone();
+            let task =
+                tokio::spawn(async move { b.request(simple_req("a-1", "s"), &events, c).await });
+            while broker.get_pending_by_id("a-1").is_none() {
+                tokio::task::yield_now().await;
+            }
+            let delivered = broker.submit("a-1", ApprovalDecision::AllowOnce);
+            cancel.cancel();
+            assert!(delivered);
+            assert!(matches!(task.await.unwrap(), Ok(ApprovalDecision::AllowOnce)));
+        }
+    }
+
+    /// P-1: `cancel_session` emits `ApprovalResolved(Deny("Cancelled"))` for the withdrawn
+    /// prompt, so its inbox item and the UI clear instead of waiting forever.
+    #[tokio::test]
+    async fn cancel_session_emits_cancelled_resolution() {
+        let broker = ApprovalBroker::new();
+        let (events, mut rx) = broadcast::channel(16);
+        let b = broker.clone();
+        let e = events.clone();
+        let task = tokio::spawn(async move {
+            b.request(simple_req("a-2", "s"), &e, CancellationToken::new())
+                .await
+        });
+        let _ = rx.recv().await.unwrap();
+        broker.cancel_session("s");
+        assert!(matches!(task.await.unwrap(), Err(AgentError::Interrupted)));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            AgentEvent::ApprovalResolved { ref approval_id, decision: ApprovalDecision::Deny(ref r), .. }
+                if approval_id == "a-2" && r == "Cancelled"
+        ));
+    }
+
+    /// P-4: exact allowances cover only the identical request and are per session.
+    #[test]
+    fn exact_session_allowance_is_scoped_to_identical_input_and_clearable() {
+        let broker = ApprovalBroker::new();
+        let input = serde_json::json!({"command": "rm -rf build"});
+        assert!(!broker.is_exactly_allowed_for_session("s", "Bash", &input));
+        broker.record_exact_session_allowance("s", "Bash", &input);
+        assert!(broker.is_exactly_allowed_for_session("s", "Bash", &input));
+        assert!(!broker.is_exactly_allowed_for_session(
+            "s",
+            "Bash",
+            &serde_json::json!({"command": "rm -rf /"})
+        ));
+        assert!(!broker.is_exactly_allowed_for_session("other", "Bash", &input));
+        assert!(!broker.is_exactly_allowed_for_session("s", "Write", &input));
+        assert_eq!(broker.sessions_with_allowances(), 1);
+        broker.clear_session_allowances("s");
+        assert!(!broker.is_exactly_allowed_for_session("s", "Bash", &input));
+        assert_eq!(broker.sessions_with_allowances(), 0);
     }
 }

@@ -1026,6 +1026,34 @@ impl AgyRuntime {
                 _ = force_kill.cancelled() => {
                     return PromptEnd::Cancelled;
                 }
+                // The prompt's response right after `force_kill`: once agy has answered, the
+                // turn is over. Polling it after cancel / grace deadline / idle watchdog let a
+                // timer that fired in the same poll discard a finished turn (or force-kill a
+                // worker that had already answered, reported as an idle hang).
+                res = &mut response => {
+                    while let Ok(msg) = inbound.try_recv() {
+                        if msg.method == "session/update" && let Some(update) = msg.params.get("update") {
+                            let outputs = acc.on_update(update);
+                            self.apply_outputs(session_id, history, outputs).await;
+                        }
+                    }
+                    return match res {
+                        Ok(Ok(v)) if cancel.is_cancelled() || v.get("stopReason").and_then(Value::as_str) == Some("cancelled") => {
+                            let _ = v;
+                            PromptEnd::Cancelled
+                        }
+                        Ok(Ok(v)) => PromptEnd::Done(v),
+                        Ok(Err(e)) if cancel.is_cancelled() => {
+                            let _ = e;
+                            PromptEnd::Cancelled
+                        }
+                        Ok(Err(e)) => PromptEnd::Failed(e),
+                        Err(_) => PromptEnd::Failed(RpcError {
+                            code: -32000,
+                            message: "agent process closed the connection".into(),
+                        }),
+                    };
+                }
                 _ = cancel.cancelled(), if cancel_deadline.is_none() => {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(1),
@@ -1116,30 +1144,6 @@ impl AgyRuntime {
                             worker_pid,
                         };
                     }
-                }
-                res = &mut response => {
-                    while let Ok(msg) = inbound.try_recv() {
-                        if msg.method == "session/update" && let Some(update) = msg.params.get("update") {
-                            let outputs = acc.on_update(update);
-                            self.apply_outputs(session_id, history, outputs).await;
-                        }
-                    }
-                    return match res {
-                        Ok(Ok(v)) if cancel.is_cancelled() || v.get("stopReason").and_then(Value::as_str) == Some("cancelled") => {
-                            let _ = v;
-                            PromptEnd::Cancelled
-                        }
-                        Ok(Ok(v)) => PromptEnd::Done(v),
-                        Ok(Err(e)) if cancel.is_cancelled() => {
-                            let _ = e;
-                            PromptEnd::Cancelled
-                        }
-                        Ok(Err(e)) => PromptEnd::Failed(e),
-                        Err(_) => PromptEnd::Failed(RpcError {
-                            code: -32000,
-                            message: "agent process closed the connection".into(),
-                        }),
-                    };
                 }
             }
         }
@@ -1550,7 +1554,11 @@ impl AgentRuntime for AgyRuntime {
                         tail.clear();
                     }
                     if let Some(bridge) = &proc.bridge {
-                        bridge.set_turn(config, &turn_cancel);
+                        bridge.set_turn_with_history(
+                            config,
+                            &turn_cancel,
+                            &history[..prior_history_len],
+                        );
                     }
                     match self
                         .configure_session(

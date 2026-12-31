@@ -12,6 +12,36 @@ pub const DEFAULT_USER_INBOX_LIST_LIMIT: usize = 200;
 pub const MAX_USER_INBOX_LIST_LIMIT: usize = 500;
 /// `dedup_key` prefixes reserved for system-managed interactive prompts (`ApprovalBroker` /
 /// `QuestionBroker`). Agent-created `horsie_user_inbox` calls must not use these prefixes.
+/// One-time migration enforcing "at most one **open** item per `(space_id, dedup_key)`" in the
+/// database, not just in `upsert_user_inbox_item`'s lookup.
+pub(crate) const USER_INBOX_OPEN_DEDUP_UNIQUE_MIGRATION: &str = "user_inbox_open_dedup_unique";
+/// Existing duplicates (open rows sharing a key) would make the index creation fail, so they
+/// are resolved first: the most recently updated row (ties: the later insert) stays open and
+/// the older copies are dismissed with a note, never deleted.
+pub(crate) const USER_INBOX_OPEN_DEDUP_UNIQUE_SCHEMA: &str = "
+    UPDATE user_inbox_items
+       SET status = 'dismissed',
+           resolution_note = COALESCE(
+               resolution_note,
+               'Dismissed as a duplicate of a newer open item with the same dedup key'
+           ),
+           resolved_at = COALESCE(resolved_at, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'))
+     WHERE status = 'open'
+       AND dedup_key IS NOT NULL
+       AND EXISTS (
+           SELECT 1 FROM user_inbox_items newer
+            WHERE newer.space_id = user_inbox_items.space_id
+              AND newer.dedup_key = user_inbox_items.dedup_key
+              AND newer.status = 'open'
+              AND (newer.updated_at > user_inbox_items.updated_at
+                   OR (newer.updated_at = user_inbox_items.updated_at
+                       AND newer.rowid > user_inbox_items.rowid))
+       );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_inbox_open_dedup
+        ON user_inbox_items(space_id, dedup_key)
+        WHERE status = 'open';
+";
+
 pub const RESERVED_TRANSIENT_USER_INBOX_DEDUP_PREFIXES: &[&str] = &["approval:", "question:"];
 
 /// Returns `true` if `dedup_key` starts with a reserved transient interactive-prompt prefix
@@ -624,6 +654,27 @@ impl SessionStore {
             if existing.space_id != space_id {
                 return Err(UserInboxError::NotFound(format!(
                     "user inbox item not found: {id}"
+                )));
+            }
+        }
+
+        // Only one open item may hold a dedup key (enforced by `idx_user_inbox_open_dedup`).
+        if existing.status != UserInboxStatus::Open
+            && let Some(key) = existing.dedup_key.as_deref()
+        {
+            let other_open: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM user_inbox_items
+                     WHERE space_id = ?1 AND dedup_key = ?2 AND status = 'open' AND id != ?3
+                     LIMIT 1",
+                    params![&existing.space_id, key, id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| AgentError::Storage(format!("lookup user_inbox dedup_key: {e}")))?;
+            if let Some(other) = other_open {
+                return Err(UserInboxError::Invalid(format!(
+                    "cannot reopen: open item {other} already uses dedup key '{key}'; update or resolve that item instead"
                 )));
             }
         }
@@ -1483,5 +1534,85 @@ mod tests {
         assert!(is_reserved_transient_dedup_key("  QUESTION:design  "));
         assert!(!is_reserved_transient_dedup_key("deploy-approval:prod"));
         assert!(!is_reserved_transient_dedup_key("decision:api"));
+    }
+
+    #[test]
+    fn open_dedup_unique_migration_resolves_existing_duplicates_and_enforces_uniqueness() {
+        let dir = std::env::temp_dir().join(format!("ti-user-inbox-dedup-mig-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let space_id = {
+            let store = SessionStore::open(&dir).unwrap();
+            store.create_space("Alpha").unwrap().id
+        };
+
+        // Simulate a database from before the migration that already holds duplicate open rows.
+        {
+            let conn = Connection::open(horsie_core::resolve_db_path(&dir)).unwrap();
+            conn.execute_batch(&format!(
+                "DROP INDEX idx_user_inbox_open_dedup;
+                 DELETE FROM migrations WHERE name = '{USER_INBOX_OPEN_DEDUP_UNIQUE_MIGRATION}';"
+            ))
+            .unwrap();
+            let insert = |id: &str, key: Option<&str>, status: &str, updated_at: &str| {
+                conn.execute(
+                    "INSERT INTO user_inbox_items
+                     (id, space_id, title, status, dedup_key, created_at, updated_at)
+                     VALUES (?1, ?2, ?1, ?3, ?4, ?5, ?5)",
+                    params![id, &space_id, status, key, updated_at],
+                )
+                .unwrap();
+            };
+            insert("old", Some("pr:1"), "open", "2026-01-01T00:00:00+00:00");
+            insert("newest", Some("pr:1"), "open", "2026-01-03T00:00:00+00:00");
+            insert("middle", Some("pr:1"), "open", "2026-01-02T00:00:00+00:00");
+            insert("done", Some("pr:1"), "done", "2026-01-04T00:00:00+00:00");
+            insert("tie-a", Some("pr:2"), "open", "2026-01-01T00:00:00+00:00");
+            insert("tie-b", Some("pr:2"), "open", "2026-01-01T00:00:00+00:00");
+            insert("nokey-1", None, "open", "2026-01-01T00:00:00+00:00");
+            insert("nokey-2", None, "open", "2026-01-01T00:00:00+00:00");
+        }
+
+        // Reopening runs the migration: it must succeed despite the duplicates.
+        let store = SessionStore::open(&dir).unwrap();
+        let status = |id: &str| store.get_user_inbox_item(id).unwrap().unwrap().status;
+        assert_eq!(status("newest"), UserInboxStatus::Open);
+        assert_eq!(status("old"), UserInboxStatus::Dismissed);
+        assert_eq!(status("middle"), UserInboxStatus::Dismissed);
+        assert_eq!(status("done"), UserInboxStatus::Done);
+        assert_eq!(status("tie-b"), UserInboxStatus::Open, "ties keep the later insert");
+        assert_eq!(status("tie-a"), UserInboxStatus::Dismissed);
+        assert_eq!(status("nokey-1"), UserInboxStatus::Open);
+        assert_eq!(status("nokey-2"), UserInboxStatus::Open);
+        let dismissed = store.get_user_inbox_item("old").unwrap().unwrap();
+        assert!(
+            dismissed
+                .resolution_note
+                .as_deref()
+                .is_some_and(|n| n.contains("duplicate"))
+        );
+
+        // The database itself now rejects a second open row for the same key...
+        {
+            let conn = Connection::open(horsie_core::resolve_db_path(&dir)).unwrap();
+            let dup = conn.execute(
+                "INSERT INTO user_inbox_items
+                 (id, space_id, title, status, dedup_key, created_at, updated_at)
+                 VALUES ('dup', ?1, 'dup', 'open', 'pr:1', 'x', 'x')",
+                params![&space_id],
+            );
+            assert!(dup.is_err(), "unique index must reject duplicate open dedup keys");
+        }
+
+        // ...and reopening a resolved copy while another is open is refused cleanly.
+        let err = store.reopen_user_inbox_item("old", None).unwrap_err();
+        assert!(matches!(err, UserInboxError::Invalid(_)), "got {err:?}");
+        store
+            .resolve_user_inbox_item("newest", None, UserInboxStatus::Done, None)
+            .unwrap();
+        assert_eq!(
+            store.reopen_user_inbox_item("old", None).unwrap().status,
+            UserInboxStatus::Open
+        );
     }
 }
