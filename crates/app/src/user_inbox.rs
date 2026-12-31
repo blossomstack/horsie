@@ -231,6 +231,7 @@ impl UserInboxState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_note_draft(&mut self, item_id: &str) -> Option<String> {
         let draft = self.note_drafts.remove(item_id)?;
         let trimmed = draft.trim().to_string();
@@ -238,6 +239,27 @@ impl UserInboxState {
             None
         } else {
             Some(trimmed)
+        }
+    }
+
+    /// Returns the trimmed note to submit for `item_id` **without** removing the draft, so a
+    /// failed resolve keeps what the user typed.
+    pub fn peek_note_submission(&self, item_id: &str) -> Option<String> {
+        self.note_drafts
+            .get(item_id)
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+    }
+
+    /// Applies the outcome of resolving `item_id` with a note. Drops the draft and closes
+    /// the editor on success. Keeps both on failure so the user can retry.
+    pub fn finish_note_submission(&mut self, item_id: &str, succeeded: bool) {
+        if !succeeded {
+            return;
+        }
+        self.note_drafts.remove(item_id);
+        if self.active_note_item_id.as_deref() == Some(item_id) {
+            self.active_note_item_id = None;
         }
     }
 
@@ -578,6 +600,28 @@ mod tests {
 
         assert_eq!(UserInboxStatusFilter::Open.as_str(), "open");
         assert_eq!(UserInboxStatusFilter::Resolved.as_str(), "resolved");
+    }
+
+    #[test]
+    fn note_draft_survives_failed_resolve_and_clears_on_success() {
+        let mut state = UserInboxState::default();
+        state.active_note_item_id = Some("i1".into());
+        state.set_note_draft("i1", "  ship it  ".into());
+
+        assert_eq!(state.peek_note_submission("i1").as_deref(), Some("ship it"));
+        // Peeking must not consume the draft.
+        assert_eq!(state.peek_note_submission("i1").as_deref(), Some("ship it"));
+
+        state.finish_note_submission("i1", false);
+        assert_eq!(state.note_drafts.get("i1").map(String::as_str), Some("  ship it  "));
+        assert_eq!(state.active_note_item_id.as_deref(), Some("i1"));
+
+        state.finish_note_submission("i1", true);
+        assert!(state.note_drafts.get("i1").is_none());
+        assert!(state.active_note_item_id.is_none());
+
+        state.set_note_draft("i2", "   ".into());
+        assert_eq!(state.peek_note_submission("i2"), None);
     }
 
     #[test]
