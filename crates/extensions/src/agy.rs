@@ -3835,7 +3835,7 @@ while IFS= read -r line; do
     *'"method":"session/set_'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
     *'"method":"session/prompt"'*)
       echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-tool-1","update":{"sessionUpdate":"tool_call","toolCallId":"build-1","name":"run_command","title":"cargo build","status":"pending","rawInput":{"CommandLine":"cargo build"}}}}'
-      sleep 0.45
+      sleep 1.6
       echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-tool-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"build-1","status":"completed","rawOutput":{"output":"built ok","exit_code":0}}}}'
       echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-tool-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"build complete"}}}}'
       echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
@@ -3844,8 +3844,8 @@ done
 "#;
         let script = write_script(&dir, script_body);
         let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
-        // Tool takes 450ms with zero intermediate notifications (> 180ms idle-hang timeout).
-        runtime.set_idle_hang_timeout(Duration::from_millis(180));
+        // Tool takes 1.6s with zero intermediate notifications (> 750ms idle-hang timeout).
+        runtime.set_idle_hang_timeout(Duration::from_millis(750));
 
         let mut history = Vec::new();
         let stop = runtime
@@ -3894,7 +3894,7 @@ done
         );
         let script = write_script(&dir, &script_body);
         let (_store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
-        runtime.set_idle_hang_timeout(Duration::from_millis(180));
+        runtime.set_idle_hang_timeout(Duration::from_millis(750));
 
         // Register a pending ask_user question on the session's QuestionBroker.
         let qb = runtime.question_broker().unwrap();
@@ -3932,11 +3932,11 @@ done
         .await
         .expect("question should become pending");
 
-        // Release after 450ms (> 2x idle_hang_timeout) so the watchdog would have fired if not suppressed.
+        // Release after 1.6s (> 2x idle_hang_timeout) so the watchdog would have fired if not suppressed.
         let release_clone = release_file.clone();
         let qb_clone = qb.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(1600)).await;
             let _ = qb_clone.submit_answer(horsie_core::QuestionAnswer {
                 question_id: q_id_for_answer,
                 selected_options: Vec::new(),
