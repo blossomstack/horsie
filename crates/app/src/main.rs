@@ -13,6 +13,7 @@ mod quick_switcher;
 mod server_bridge;
 mod settings;
 mod settings_ui;
+mod state_guards;
 mod stats_view;
 mod system_tray;
 mod timeline;

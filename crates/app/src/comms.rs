@@ -2,6 +2,7 @@ use chrono::{DateTime, Local, Utc};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use horsie_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessageKind};
+use crate::state_guards::UploadedAttachmentIds;
 
 /// Maximum characters shown in a collapsed comms message preview.
 pub const COMMS_BODY_PREVIEW_MAX_CHARS: usize = 320;
@@ -108,6 +109,9 @@ pub struct CommsFeedState {
     /// Attachment IDs currently being downloaded to avoid duplicate requests.
     pub attachment_fetching: HashSet<String>,
     pub sending: bool,
+    /// Server upload IDs for staged attachments that were already uploaded by an earlier
+    /// (failed or ambiguous) send, so a retry doesn't upload the same file again.
+    pub uploaded_attachment_ids: UploadedAttachmentIds,
     pub send_error: Option<String>,
     pub send_hint: Option<String>,
     pub ambiguity: Option<CommsAmbiguityState>,
@@ -203,6 +207,7 @@ impl CommsFeedState {
     pub fn remove_pending_attachment(&mut self, id: &str) -> bool {
         let before = self.pending_attachments.len();
         self.pending_attachments.retain(|att| att.id != id);
+        self.uploaded_attachment_ids.forget(id);
         self.pending_attachments.len() != before
     }
 
@@ -210,6 +215,7 @@ impl CommsFeedState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_pending_attachments(&mut self) {
         self.pending_attachments.clear();
+        self.uploaded_attachment_ids.clear();
     }
 
     /// Drain pending attachments for upload on send.

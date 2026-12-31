@@ -33,7 +33,10 @@ use crate::user_inbox::{
     format_remaining_countdown, is_timed_out_note, kind_label, link_button_label,
     should_show_urgency_pill, status_label, truncate_preview, urgency_label, urgency_tone,
 };
-use horsie_api::comms::{CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest};
+use horsie_api::comms::{
+    CommsAttachment, CommsFeedItem, InterSpaceMessage, SendCommsMessageRequest,
+    SendCommsMessageResponse,
+};
 use horsie_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
@@ -63,6 +66,11 @@ use crate::settings_ui::{
     settings_feedback_banner, settings_header_card, settings_page_header, settings_row,
     settings_section_card, settings_shell, settings_sidebar, settings_sidebar_group,
     settings_sidebar_item, settings_status_badge,
+};
+use crate::state_guards::{
+    AttachmentDestination, BotEditorSurface, BotSettingsFormOwner, InFlightSends, RequestSeq,
+    bot_form_matches, remove_sent_by_id, restore_prompt_if_vacant, route_picked_attachments,
+    SEND_REQUEST_TIMEOUT, with_send_timeout,
 };
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
 use crate::system_tray::{
@@ -1083,6 +1091,42 @@ impl PendingAttachment {
     }
 }
 
+/// Identifies which server a connection config points at. A change means every
+/// server-scoped ID (spaces, sessions, bots, issues) the app holds is meaningless.
+fn server_identity(config: &ServerConnectionConfig) -> (ServerMode, String) {
+    match config.mode {
+        ServerMode::Local => (ServerMode::Local, String::new()),
+        ServerMode::Remote => (
+            ServerMode::Remote,
+            config.remote_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+        ),
+    }
+}
+
+/// Progress events from a background Comms send.
+enum CommsSendEvent {
+    /// One staged attachment finished uploading (cached so a retry can reuse it).
+    Uploaded { pending_id: String, uploaded_id: String },
+    /// The send finished (or failed during an upload).
+    Finished(Result<SendCommsMessageResponse, String>),
+}
+
+/// App-internal follow-ups that need a `Window` but are raised from code paths that only
+/// have a `Context` (SSE handlers, refreshes, `reconnect_server`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UiCommand {
+    /// Load spaces/sessions/bots from the newly connected server. Ignored if the app has
+    /// switched servers again since `generation`.
+    RehydrateAfterServerSwitch { generation: u64 },
+    /// The shared Bot Settings form was loaded for a different bot/surface; reload it.
+    /// Reloads the shared Bot Settings form; `notice` is shown after the reload so it
+    /// isn't wiped by the reload itself.
+    ReloadBotSettingsForm { notice: Option<String> },
+    /// The active session or bot was deleted; select a valid one instead of showing its
+    /// stale timeline.
+    RecoverFromRemovedActiveSession,
+}
+
 #[derive(Default, Clone)]
 struct SessionDraft {
     composer_text: String,
@@ -1123,6 +1167,10 @@ struct SessionRunState {
     /// Number of cancelled turns whose stale `Interrupted`/`TurnEnd` events should be ignored
     /// (e.g. when the user sends a new message to dismiss a pending `ask_user` prompt).
     suppressed_interrupts: usize,
+    /// Message ID whose optimistic send flipped `is_running` on locally. Cleared once the
+    /// server confirms a turn (`TurnStart`). A failed send rolls `is_running` back only while
+    /// it still owns the flag, so it can't stop a turn the server actually started.
+    optimistic_turn_owner: Option<String>,
 }
 
 impl SessionRunState {
@@ -1138,7 +1186,59 @@ impl SessionRunState {
             && self.pending_messages.is_empty()
             && self.optimistic_message_ids.is_empty()
             && self.suppressed_interrupts == 0
+            && self.optimistic_turn_owner.is_none()
     }
+}
+
+/// Applies the server's authoritative run snapshot (from `get_session_view`) for a session.
+///
+/// The server's view is the source of truth for prompts: when it reports no pending
+/// question/approval, any locally cached prompt is stale (answered elsewhere, timed out, or
+/// from before a reconnect) and is cleared instead of being left on screen. Locally
+/// optimistic messages the server has not acknowledged yet are kept.
+fn hydrate_session_run_from_view(
+    runs: &mut HashMap<String, SessionRunState>,
+    session_id: &str,
+    is_running: bool,
+    pending_messages: Vec<Message>,
+    pending_question: Option<QuestionRequest>,
+    pending_approval: Option<ApprovalRequest>,
+) {
+    let has_server_state = is_running
+        || !pending_messages.is_empty()
+        || pending_question.is_some()
+        || pending_approval.is_some();
+    if !has_server_state && !runs.contains_key(session_id) {
+        return;
+    }
+    let run = runs.entry(session_id.to_string()).or_default();
+    let unacked: Vec<Message> = run
+        .pending_messages
+        .iter()
+        .filter(|m| {
+            run.optimistic_message_ids.contains(&m.id)
+                && !pending_messages.iter().any(|p| p.id == m.id)
+        })
+        .cloned()
+        .collect();
+    let owner_unacked = run
+        .optimistic_turn_owner
+        .as_ref()
+        .is_some_and(|id| run.optimistic_message_ids.contains(id));
+    if !owner_unacked {
+        run.optimistic_turn_owner = None;
+    }
+    // A send whose HTTP request hasn't reached the server yet keeps the spinner on.
+    run.is_running = is_running || owner_unacked;
+    run.pending_messages = pending_messages;
+    run.pending_messages.extend(unacked);
+    let same_question = run.pending_question.as_ref().map(|q| q.id.as_str())
+        == pending_question.as_ref().map(|q| q.id.as_str());
+    if !same_question {
+        run.selected_question_options.clear();
+    }
+    run.pending_question = pending_question;
+    run.pending_approval = pending_approval;
 }
 
 #[derive(Debug, Clone)]
@@ -1180,6 +1280,7 @@ fn apply_optimistic_user_messages(
             run.pending_approval = None;
             run.selected_question_options.clear();
             run.is_running = true;
+            run.optimistic_turn_owner = Some(msg.id.clone());
 
             if let Some(ref mut msgs) = active_messages
                 && !msgs.iter().any(|m| m.id == msg.id)
@@ -1217,7 +1318,11 @@ fn reconcile_optimistic_send_outcome(
                 return;
             }
             if !optimistic_queued && actual_queued {
-                // Client guessed idle, but server queued it behind a concurrent turn.
+                // Client guessed idle, but server queued it behind a concurrent turn. That
+                // turn is real (server-owned), so this message no longer owns `is_running`.
+                if run.optimistic_turn_owner.as_deref() == Some(msg.id.as_str()) {
+                    run.optimistic_turn_owner = None;
+                }
                 if let Some(msgs) = active_messages {
                     msgs.retain(|m| m.id != msg.id);
                 }
@@ -1228,6 +1333,7 @@ fn reconcile_optimistic_send_outcome(
                 // Client guessed running, but server started a fresh turn immediately.
                 run.pending_messages.retain(|m| m.id != msg.id);
                 run.is_running = true;
+                run.optimistic_turn_owner = Some(msg.id.clone());
                 if let Some(msgs) = active_messages
                     && !msgs.iter().any(|m| m.id == msg.id)
                 {
@@ -1246,8 +1352,17 @@ fn reconcile_optimistic_send_outcome(
             if let Some(msgs) = active_messages {
                 msgs.retain(|m| m.id != msg_id);
             }
-            if !optimistic_queued && !was_running_before_send {
+            // Roll back the optimistic "running" state only if this failed message still
+            // owns it. If the server has since confirmed a turn (`TurnStart`) or another
+            // send took over, leave `is_running` alone.
+            if !optimistic_queued
+                && !was_running_before_send
+                && run.optimistic_turn_owner.as_deref() == Some(msg_id.as_str())
+            {
                 run.is_running = false;
+            }
+            if run.optimistic_turn_owner.as_deref() == Some(msg_id.as_str()) {
+                run.optimistic_turn_owner = None;
             }
             run.notices
                 .push((format!("Failed to send message: {error}"), true));
@@ -1584,6 +1699,9 @@ pub struct TiApp {
     sessions_section_collapsed: bool,
     bot_settings_open: bool,
     bot_settings_tab: BotSettingsTab,
+    /// Bot + surface the shared Bot Settings form inputs below were loaded for. Saves are
+    /// refused unless this matches the bot the current surface targets.
+    bot_settings_form_owner: Option<BotSettingsFormOwner>,
     bot_edit_name_input: Entity<InputState>,
     bot_edit_icon: String,
     bot_working_hours_enabled: bool,
@@ -1778,6 +1896,24 @@ pub struct TiApp {
     remote_listener_addr: Option<std::net::SocketAddr>,
     server_connection_state: ConnectionState,
     sse_cancel: Option<CancellationToken>,
+    /// Server epoch, bumped when `reconnect_server` switches to a *different* server and
+    /// resets all server-scoped state. Async callbacks capture it and drop their results
+    /// once the app has moved to another server.
+    server_generation: RequestSeq,
+    /// Bumped on every reconnect (even to the same server); each SSE loop only applies
+    /// events while its own generation is current.
+    sse_generation: RequestSeq,
+    /// Set when a server switch reset all server-scoped state but the new server could not
+    /// be loaded yet. Cleared once spaces load from the new server.
+    server_rehydrate_pending: bool,
+    /// Follow-ups that need a `Window` (rehydrate after a server switch, reload a stale Bot
+    /// Settings form, recover from a deleted active session).
+    ui_cmd_tx: futures_mpsc::UnboundedSender<UiCommand>,
+    /// Per-session guard against duplicate sends while a `send_message` request is pending.
+    in_flight_sends: InFlightSends,
+    /// Sequences async MCP status loads so a slow, superseded response can't overwrite a newer one.
+    space_mcp_seq: RequestSeq,
+    bot_mcp_seq: RequestSeq,
     server_remote_url_input: Entity<InputState>,
     server_remote_token_input: Entity<InputState>,
     server_local_addr_input: Entity<InputState>,
@@ -2951,7 +3087,11 @@ impl TiApp {
                 cx.spawn(async move |this, cx| {
                     while let Some(ev) = sse_rx.next().await {
                         let _ = this.update(cx, |app, cx| {
-                            app.handle_client_event(ev, cx);
+                            // Generation 0 is the startup connection; ignore late events
+                            // once the user has switched/reconnected servers.
+                            if app.sse_generation.is_current(0) {
+                                app.handle_client_event(ev, cx);
+                            }
                         });
                     }
                 })
@@ -3051,10 +3191,11 @@ impl TiApp {
                     if let Some(item_id) = this.user_inbox.active_note_item_id.clone() {
                         let val = input.read(cx).value().to_string();
                         this.user_inbox.set_note_draft(&item_id, val);
-                        let note = this.user_inbox.take_note_draft(&item_id);
-                        this.user_inbox.active_note_item_id = None;
-                        input.update(cx, |state, cx| state.set_value("", window, cx));
-                        this.resolve_user_inbox_item(item_id, "done", note, cx);
+                        let note = this.user_inbox.peek_note_submission(&item_id);
+                        // Only clear the editor once the server accepted the note.
+                        if this.resolve_user_inbox_item(item_id, "done", note, cx) {
+                            input.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
                     }
                 }
                 _ => {}
@@ -3126,6 +3267,16 @@ impl TiApp {
             while let Some(change) = sc_rx.next().await {
                 let _ = this.update_in(cx, |app, window, cx| {
                     app.handle_ti_state_change(change, window, cx);
+                });
+            }
+        })
+        .detach();
+
+        let (ui_cmd_tx, mut ui_cmd_rx) = futures_mpsc::unbounded::<UiCommand>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(cmd) = ui_cmd_rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    app.handle_ui_command(cmd, window, cx);
                 });
             }
         })
@@ -3588,6 +3739,7 @@ impl TiApp {
             sessions_section_collapsed: false,
             bot_settings_open: false,
             bot_settings_tab: BotSettingsTab::General,
+            bot_settings_form_owner: None,
             bot_edit_name_input,
             bot_edit_icon: "🤖".to_string(),
             bot_working_hours_enabled: false,
@@ -3748,6 +3900,13 @@ impl TiApp {
             remote_listener_addr,
             server_connection_state: initial_connection_state,
             sse_cancel: initial_sse_cancel,
+            server_generation: RequestSeq::default(),
+            sse_generation: RequestSeq::default(),
+            server_rehydrate_pending: false,
+            ui_cmd_tx,
+            in_flight_sends: InFlightSends::default(),
+            space_mcp_seq: RequestSeq::default(),
+            bot_mcp_seq: RequestSeq::default(),
             server_remote_url_input,
             server_remote_token_input,
             server_local_addr_input,
@@ -5151,7 +5310,12 @@ impl TiApp {
                     }
                 }
             } else {
-                self.active_session = self.sessions.first().cloned();
+                // The active session disappeared (deleted/archived elsewhere). Don't just
+                // swap in another session's metadata over the deleted one's timeline; recover
+                // properly (with drafts and messages) on the next UI tick.
+                let _ = self
+                    .ui_cmd_tx
+                    .unbounded_send(UiCommand::RecoverFromRemovedActiveSession);
             }
         }
     }
@@ -5519,9 +5683,23 @@ impl TiApp {
             })
         });
 
+        // The subagent inspector shows a child of the previous space's session.
+        self.close_subagent_inspector();
+
         if let Some(view) = view {
+            let is_running = view.session.is_running;
             let sess = from_api_session(view.session);
             self.messages = view.messages.into_iter().map(from_api_message).collect();
+            // Hydrate run/approval/question state for the restored session, exactly like
+            // `select_session` does, so a pending prompt there is shown, not dropped.
+            hydrate_session_run_from_view(
+                &mut self.session_runs,
+                &sess.id,
+                is_running,
+                view.pending_messages.into_iter().map(from_api_message).collect(),
+                view.pending_question.map(from_api_question_request),
+                view.pending_approval.map(from_api_approval_request),
+            );
             self.active_session = Some(sess);
             if let Some(bot) = restored_bot {
                 self.active_bot = Some(bot);
@@ -5697,22 +5875,14 @@ impl TiApp {
                 .collect();
             let pending_q = view.pending_question.map(from_api_question_request);
             let pending_a = view.pending_approval.map(from_api_approval_request);
-            if is_running
-                || !pending.is_empty()
-                || pending_q.is_some()
-                || pending_a.is_some()
-                || self.session_runs.contains_key(&session_id)
-            {
-                let run = self.session_runs.entry(session_id.clone()).or_default();
-                run.is_running = is_running;
-                run.pending_messages = pending;
-                if pending_q.is_some() {
-                    run.pending_question = pending_q;
-                }
-                if pending_a.is_some() {
-                    run.pending_approval = pending_a;
-                }
-            }
+            hydrate_session_run_from_view(
+                &mut self.session_runs,
+                &meta.id,
+                is_running,
+                pending,
+                pending_q,
+                pending_a,
+            );
             self.active_bot = None;
             self.reset_bot_settings_state();
             self.bot_schedules.clear();
@@ -5723,8 +5893,7 @@ impl TiApp {
                 .and_then(|s| s.parent_session_id.as_deref())
                 != Some(meta.id.as_str())
             {
-                self.active_subagent_session = None;
-                self.subagent_messages.clear();
+                self.close_subagent_inspector();
             }
             self.active_session = Some(meta);
             self.active_view = ActiveView::Chat;
@@ -5764,6 +5933,9 @@ impl TiApp {
         self.refresh_sessions();
         if deleting_active {
             self.active_session = None;
+            // Don't leave the deleted session's timeline mounted if selecting another fails.
+            self.messages.clear();
+            self.close_subagent_inspector();
             if let Some(first) = self.sessions.first().cloned() {
                 self.select_session(first.id, window, cx);
             } else {
@@ -5829,8 +6001,92 @@ impl TiApp {
                 self.bots = list.into_iter().map(from_api_bot).collect();
             }
         }
-        if let Some(ref active) = self.active_bot {
-            self.active_bot = self.bots.iter().find(|b| b.id == active.id).cloned();
+        if let Some(active_id) = self.active_bot.as_ref().map(|b| b.id.clone()) {
+            if let Some(found) = self.bots.iter().find(|b| b.id == active_id) {
+                self.active_bot = Some(found.clone());
+            } else if self.ti_bot.id == active_id {
+                self.active_bot = Some(self.ti_bot.clone());
+            } else {
+                // Not in this space's list: confirm with the server before treating the bot
+                // as deleted (it may be the root bot or live in another space).
+                let lookup = self
+                    .server_client
+                    .as_ref()
+                    .map(|c| self.runtime.block_on(c.get_bot(&active_id)));
+                match lookup {
+                    Some(Ok(bot)) => self.active_bot = Some(from_api_bot(bot)),
+                    Some(Err(err)) if err.is_not_found() => {
+                        // The bot whose view is open was deleted; leave its dangling view.
+                        self.active_bot = None;
+                        let _ = self
+                            .ui_cmd_tx
+                            .unbounded_send(UiCommand::RecoverFromRemovedActiveSession);
+                    }
+                    // Transient (network/5xx/timeout) errors are not deletion: keep the
+                    // view, draft, and attachments; the next refresh will confirm.
+                    Some(Err(_)) | None => {}
+                }
+            }
+        }
+    }
+
+    /// Leaves a view whose session or bot was deleted, selecting a valid one (or the empty
+    /// state) through the normal select paths so drafts, runs, and messages stay consistent.
+    fn recover_from_removed_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_view == ActiveView::Bot && self.active_bot.is_none() {
+            if let Some(sid) = self.active_session.take().map(|s| s.id) {
+                self.session_drafts.remove(&sid);
+            }
+            self.messages.clear();
+            self.close_subagent_inspector();
+            self.reset_bot_settings_state();
+            if let Some(bot) = self.bots.first().cloned() {
+                self.select_bot(bot.id, window, cx);
+                return;
+            }
+            self.active_view = ActiveView::Chat;
+            if let Some(first) = self.sessions.first().cloned() {
+                self.select_session(first.id, window, cx);
+            } else {
+                self.load_active_session_draft(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        let Some(active) = self.active_session.clone() else {
+            return;
+        };
+        if self.sessions.iter().any(|s| s.id == active.id)
+            || self
+                .active_bot
+                .as_ref()
+                .is_some_and(|b| b.session_id == active.id)
+        {
+            return;
+        }
+        // Only an explicit not-found (or archived) counts as removed. A transient error must
+        // not drop the draft and attachments or navigate away.
+        let Some(client) = self.server_client.as_ref() else {
+            return;
+        };
+        let removed = match self.runtime.block_on(client.get_session(&active.id)) {
+            Ok(s) => from_api_session(s).archived_at.is_some(),
+            Err(err) => err.is_not_found(),
+        };
+        if !removed {
+            return;
+        }
+        self.session_runs.remove(&active.id);
+        self.session_drafts.remove(&active.id);
+        self.in_flight_sends.clear_session(&active.id);
+        self.active_session = None;
+        self.messages.clear();
+        self.close_subagent_inspector();
+        if let Some(first) = self.sessions.first().cloned() {
+            self.select_session(first.id, window, cx);
+        } else {
+            self.load_active_session_draft(window, cx);
+            cx.notify();
         }
     }
 
@@ -8298,6 +8554,7 @@ impl TiApp {
         };
         let space_id = self.active_space_id.clone();
         self.space_mcp_loading = true;
+        let seq = self.space_mcp_seq.next();
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<McpServerSnapshot>>();
         let sid_req = space_id.clone();
@@ -8316,7 +8573,8 @@ impl TiApp {
         cx.spawn(async move |this, cx| {
             if let Some(snapshots) = rx.next().await {
                 let _ = this.update(cx, |app, cx| {
-                    if app.active_space_id == space_id {
+                    // Only the latest request may apply (a slow list can't overwrite a reload).
+                    if app.space_mcp_seq.is_current(seq) && app.active_space_id == space_id {
                         app.space_mcp_servers = snapshots;
                         app.space_mcp_loading = false;
                         cx.notify();
@@ -8340,6 +8598,7 @@ impl TiApp {
         };
         let bot_id = bot.id.clone();
         self.bot_mcp_loading = true;
+        let seq = self.bot_mcp_seq.next();
 
         let (tx, mut rx) = futures_mpsc::unbounded::<Vec<McpServerSnapshot>>();
         let bid_req = bot_id.clone();
@@ -8358,8 +8617,9 @@ impl TiApp {
         cx.spawn(async move |this, cx| {
             if let Some(snapshots) = rx.next().await {
                 let _ = this.update(cx, |app, cx| {
-                    if app.settings_target_bot().as_ref().map(|b| b.id.as_str())
-                        == Some(bot_id.as_str())
+                    if app.bot_mcp_seq.is_current(seq)
+                        && app.settings_target_bot().as_ref().map(|b| b.id.as_str())
+                            == Some(bot_id.as_str())
                     {
                         app.bot_mcp_servers = snapshots;
                         app.bot_mcp_loading = false;
@@ -8479,10 +8739,72 @@ impl TiApp {
         cx.notify();
     }
 
+    /// The surface currently showing the Bot Settings form, if any.
+    fn current_bot_editor_surface(&self) -> Option<BotEditorSurface> {
+        if self.is_in_app_bots_settings() {
+            Some(BotEditorSurface::AppSettings)
+        } else if self.bot_settings_open && self.active_view == ActiveView::Bot {
+            Some(BotEditorSurface::Inline)
+        } else {
+            None
+        }
+    }
+
+    /// Bot ID the current surface targets, without any network lookups.
+    fn current_bot_editor_target_id(&self) -> Option<String> {
+        match self.current_bot_editor_surface()? {
+            BotEditorSurface::AppSettings => self.settings_bot_id.clone(),
+            BotEditorSurface::Inline => self.active_bot.as_ref().map(|b| b.id.clone()),
+        }
+    }
+
+    fn bot_settings_form_is_current(&self) -> bool {
+        bot_form_matches(
+            self.bot_settings_form_owner.as_ref(),
+            self.current_bot_editor_surface(),
+            self.current_bot_editor_target_id().as_deref(),
+        )
+    }
+
+    /// Resolves the bot a Bot Settings save should write to. Returns it only when the shared
+    /// form inputs were loaded for that bot on this surface. Otherwise the save is refused
+    /// and the form is reloaded, so one bot's values are never written into another bot.
+    fn bot_settings_save_target(&mut self) -> Option<BotMeta> {
+        if !self.bot_settings_form_is_current() {
+            let notice =
+                "Bot settings were out of date and have been reloaded. Please re-apply your changes."
+                    .to_string();
+            self.bot_settings_feedback = Some(notice.clone());
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm {
+                notice: Some(notice),
+            });
+            return None;
+        }
+        let bot = self.settings_target_bot()?;
+        let owner_id = self.bot_settings_form_owner.as_ref().map(|o| o.bot_id.as_str());
+        (owner_id == Some(bot.id.as_str())).then_some(bot)
+    }
+
+    /// Reloads the shared form for whichever surface is showing it (no-op if none).
+    fn reload_bot_settings_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bot_settings_form_is_current() {
+            return;
+        }
+        match self.current_bot_editor_surface() {
+            Some(BotEditorSurface::AppSettings) => self.ensure_settings_bot_selected(window, cx),
+            Some(BotEditorSurface::Inline) => {
+                let tab = self.bot_settings_tab;
+                self.open_bot_settings(tab, window, cx);
+            }
+            None => {}
+        }
+    }
+
     fn load_bot_settings_form(
         &mut self,
         bot: &BotMeta,
         tab: BotSettingsTab,
+        surface: BotEditorSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8514,6 +8836,7 @@ impl TiApp {
         self.bot_schedule_expanded_ids.clear();
         self.bot_settings_feedback = None;
         self.bot_settings_tab = tab;
+        self.bot_settings_form_owner = Some(BotSettingsFormOwner::new(surface, bot.id.clone()));
         self.usage_dropdown_open = false;
         self.sync_model_select(window, cx);
         self.refresh_active_bot_schedules();
@@ -8531,7 +8854,7 @@ impl TiApp {
         let Some(bot) = self.active_bot.clone() else {
             return;
         };
-        self.load_bot_settings_form(&bot, tab, window, cx);
+        self.load_bot_settings_form(&bot, tab, BotEditorSurface::Inline, window, cx);
         self.bot_settings_open = true;
         cx.notify();
     }
@@ -8551,7 +8874,11 @@ impl TiApp {
         });
         if let Some(bot) = bot_opt {
             let tab = self.bot_settings_tab;
-            self.load_bot_settings_form(&bot, tab, window, cx);
+            self.load_bot_settings_form(&bot, tab, BotEditorSurface::AppSettings, window, cx);
+        } else {
+            // The form still holds the previous bot's values; unbind it so a save can't
+            // write them into `bot_id`.
+            self.bot_settings_form_owner = None;
         }
         cx.notify();
     }
@@ -8630,21 +8957,17 @@ impl TiApp {
             .collect();
         let pending_q = view.pending_question.map(from_api_question_request);
         let pending_a = view.pending_approval.map(from_api_approval_request);
-        if is_running
-            || !pending.is_empty()
-            || pending_q.is_some()
-            || pending_a.is_some()
-            || self.session_runs.contains_key(&sess.id)
-        {
-            let run = self.session_runs.entry(sess.id.clone()).or_default();
-            run.is_running = is_running;
-            run.pending_messages = pending;
-            if pending_q.is_some() {
-                run.pending_question = pending_q;
-            }
-            if pending_a.is_some() {
-                run.pending_approval = pending_a;
-            }
+        hydrate_session_run_from_view(
+            &mut self.session_runs,
+            &sess.id,
+            is_running,
+            pending,
+            pending_q,
+            pending_a,
+        );
+        if switching_session {
+            // The subagent inspector belongs to the previous session's tool calls.
+            self.close_subagent_inspector();
         }
         self.active_bot = Some(bot);
         self.active_session = Some(sess);
@@ -8693,6 +9016,7 @@ impl TiApp {
                 if let Some(run) = self.session_runs.get_mut(&bot.session_id) {
                     run.pending_messages.clear();
                     run.is_running = false;
+                    run.optimistic_turn_owner = None;
                 }
             } else {
                 self.known_paused_bots.remove(&bot.id);
@@ -8750,7 +9074,8 @@ impl TiApp {
     }
 
     fn save_bot_working_hours(&mut self, cx: &mut Context<Self>) {
-        let Some(bot) = self.settings_target_bot() else {
+        let Some(bot) = self.bot_settings_save_target() else {
+            cx.notify();
             return;
         };
         let start_at = self
@@ -8905,7 +9230,8 @@ impl TiApp {
     }
 
     fn save_bot_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.settings_target_bot() else {
+        let Some(active) = self.bot_settings_save_target() else {
+            cx.notify();
             return;
         };
         let new_name = self.bot_edit_name_input.read(cx).value().trim().to_string();
@@ -8938,7 +9264,8 @@ impl TiApp {
     }
 
     fn start_editing_bot_agent_md(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bot) = self.settings_target_bot() else {
+        let Some(bot) = self.bot_settings_save_target() else {
+            cx.notify();
             return;
         };
         let agent_md = self
@@ -8958,7 +9285,8 @@ impl TiApp {
     }
 
     fn save_bot_agent_md(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.settings_target_bot() else {
+        let Some(active) = self.bot_settings_save_target() else {
+            cx.notify();
             return;
         };
         let Some(ref client) = self.server_client else {
@@ -9652,6 +9980,18 @@ impl TiApp {
         };
 
         let pending = self.comms.take_pending_attachments();
+        // Reuse uploads from an earlier failed/ambiguous attempt; forget ones for files the
+        // user has since removed.
+        self.comms
+            .uploaded_attachment_ids
+            .retain_pending(pending.iter().map(|a| a.id.as_str()));
+        let jobs: Vec<(PendingCommsAttachment, Option<String>)> = pending
+            .iter()
+            .map(|a| {
+                let cached = self.comms.uploaded_attachment_ids.get(&a.id).map(str::to_string);
+                (a.clone(), cached)
+            })
+            .collect();
         self.comms.sending = true;
         self.comms.send_error = None;
         self.comms.send_hint = None;
@@ -9662,83 +10002,146 @@ impl TiApp {
         }
         cx.notify();
 
-        let mut uploaded_ids = Vec::with_capacity(pending.len());
-        for att in &pending {
-            let bytes = if let Some(ref path) = att.source_path {
-                match std::fs::read(path) {
-                    Ok(b) => b,
+        // Upload and send off the UI thread; results come back as events.
+        let (tx, mut rx) = futures_mpsc::unbounded::<CommsSendEvent>();
+        self.runtime.spawn(async move {
+            let mut uploaded_ids = Vec::with_capacity(jobs.len());
+            for (att, cached) in jobs {
+                if let Some(id) = cached {
+                    uploaded_ids.push(id);
+                    continue;
+                }
+                let bytes = if let Some(ref path) = att.source_path {
+                    match std::fs::read(path) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            let _ = tx.unbounded_send(CommsSendEvent::Finished(Err(format!(
+                                "Failed to read '{}': {err}",
+                                att.filename
+                            ))));
+                            return;
+                        }
+                    }
+                } else if let Some(ref b) = att.fallback_bytes {
+                    b.clone()
+                } else {
+                    let _ = tx.unbounded_send(CommsSendEvent::Finished(Err(format!(
+                        "Attachment '{}' is unavailable.",
+                        att.filename
+                    ))));
+                    return;
+                };
+                match client
+                    .upload_comms_attachment(&att.filename, &att.media_type, bytes)
+                    .await
+                {
+                    Ok(uploaded) => {
+                        let _ = tx.unbounded_send(CommsSendEvent::Uploaded {
+                            pending_id: att.id.clone(),
+                            uploaded_id: uploaded.id.clone(),
+                        });
+                        uploaded_ids.push(uploaded.id);
+                    }
                     Err(err) => {
-                        let msg = format!("Failed to read '{}': {err}", att.filename);
-                        self.comms.sending = false;
-                        self.comms.restore_pending_attachments(pending);
-                        self.comms.send_error = Some(msg);
-                        cx.notify();
+                        let _ = tx.unbounded_send(CommsSendEvent::Finished(Err(format!(
+                            "Failed to upload '{}': {err}",
+                            att.filename
+                        ))));
                         return;
                     }
                 }
-            } else if let Some(ref b) = att.fallback_bytes {
-                b.clone()
+            }
+            let attachment_ids = if uploaded_ids.is_empty() {
+                None
             } else {
-                let msg = format!("Attachment '{}' is unavailable.", att.filename);
-                self.comms.sending = false;
+                Some(uploaded_ids)
+            };
+            let req = SendCommsMessageRequest::new(None, None, None, None, trimmed, attachment_ids);
+            let res = client
+                .send_comms_message(&req)
+                .await
+                .map_err(|err| format!("Failed to send message: {err}"));
+            let _ = tx.unbounded_send(CommsSendEvent::Finished(res));
+        });
+
+        let generation = self.server_generation.current();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut pending = Some(pending);
+            while let Some(event) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if !app.server_generation.is_current(generation) {
+                        return;
+                    }
+                    match event {
+                        CommsSendEvent::Uploaded {
+                            pending_id,
+                            uploaded_id,
+                        } => app.comms.uploaded_attachment_ids.record(pending_id, uploaded_id),
+                        CommsSendEvent::Finished(res) => {
+                            let pending = pending.take().unwrap_or_default();
+                            app.finish_comms_send(res, pending, &draft, window, cx);
+                        }
+                    }
+                });
+            }
+            // The task ended without a result (dropped); never leave the composer stuck.
+            let _ = this.update_in(cx, |app, _window, cx| {
+                if app.server_generation.is_current(generation) && app.comms.sending {
+                    app.comms.sending = false;
+                    if let Some(pending) = pending.take() {
+                        app.comms.restore_pending_attachments(pending);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_comms_send(
+        &mut self,
+        res: Result<SendCommsMessageResponse, String>,
+        pending: Vec<PendingCommsAttachment>,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.comms.sending = false;
+        match res {
+            Ok(resp) if resp.ambiguous == Some(true) => {
+                // Uploaded IDs stay cached, so picking a target won't re-upload.
+                self.comms.restore_pending_attachments(pending);
+                self.comms.set_ambiguity(
+                    resp.routing_reason,
+                    resp.suggested_targets.unwrap_or_default(),
+                );
+            }
+            Ok(resp) => {
+                for att in &pending {
+                    self.comms.uploaded_attachment_ids.forget(&att.id);
+                }
+                self.comms.clear_ambiguity();
+                let mut delivered_items = Vec::with_capacity(resp.deliveries.len());
+                for delivery in resp.deliveries {
+                    delivered_items.push(delivery.item.clone());
+                    self.comms.apply_live_item(delivery.item);
+                }
+                self.prefetch_comms_feed_images(&delivered_items, cx);
+                self.clear_comms_composer_draft_if_matches(draft, true, false, window, cx);
+                if self.comms.pending_scroll_to_bottom {
+                    self.comms.pending_scroll_to_bottom = false;
+                    self.comms_scroll_handle.scroll_to_bottom();
+                }
+            }
+            Err(msg) => {
                 self.comms.restore_pending_attachments(pending);
                 self.comms.send_error = Some(msg);
-                cx.notify();
-                return;
-            };
-            match self.runtime.block_on(client.upload_comms_attachment(
-                &att.filename,
-                &att.media_type,
-                bytes,
-            )) {
-                Ok(uploaded) => uploaded_ids.push(uploaded.id),
-                Err(err) => {
-                    let msg = format!("Failed to upload '{}': {err}", att.filename);
-                    self.comms.sending = false;
-                    self.comms.restore_pending_attachments(pending);
-                    self.comms.send_error = Some(msg);
-                    cx.notify();
-                    return;
+                // The composer was never cleared; only refill it if the user emptied it.
+                if self.comms_composer_input.read(cx).value().trim().is_empty() {
+                    let draft = draft.to_string();
+                    self.comms_composer_input
+                        .update(cx, |state, cx| state.set_value(draft, window, cx));
                 }
-            }
-        }
-
-        let attachment_ids = if uploaded_ids.is_empty() {
-            None
-        } else {
-            Some(uploaded_ids)
-        };
-        let req = SendCommsMessageRequest::new(None, None, None, None, trimmed, attachment_ids);
-        match self.runtime.block_on(client.send_comms_message(&req)) {
-            Ok(resp) => {
-                self.comms.sending = false;
-                if resp.ambiguous == Some(true) {
-                    self.comms.restore_pending_attachments(pending);
-                    self.comms.set_ambiguity(
-                        resp.routing_reason,
-                        resp.suggested_targets.unwrap_or_default(),
-                    );
-                } else {
-                    self.comms.clear_ambiguity();
-                    let mut delivered_items = Vec::with_capacity(resp.deliveries.len());
-                    for delivery in resp.deliveries {
-                        delivered_items.push(delivery.item.clone());
-                        self.comms.apply_live_item(delivery.item);
-                    }
-                    self.prefetch_comms_feed_images(&delivered_items, cx);
-                    self.clear_comms_composer_draft_if_matches(&draft, true, false, window, cx);
-                    if self.comms.pending_scroll_to_bottom {
-                        self.comms.pending_scroll_to_bottom = false;
-                        self.comms_scroll_handle.scroll_to_bottom();
-                    }
-                }
-            }
-            Err(err) => {
-                self.comms.sending = false;
-                self.comms.restore_pending_attachments(pending);
-                self.comms.send_error = Some(format!("Failed to send message: {err}"));
-                self.comms_composer_input
-                    .update(cx, |state, cx| state.set_value(draft, window, cx));
             }
         }
         cx.notify();
@@ -9906,9 +10309,12 @@ impl TiApp {
                 });
             let _ = tx.send(res);
         });
+        let generation = self.server_generation.current();
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |app, cx| match res {
+                // The inbox was reset for a different server; this result is stale.
+                _ if !app.server_generation.is_current(generation) => {}
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => {
                     app.user_inbox.submitting_item_ids.remove(&item_id);
@@ -9968,9 +10374,12 @@ impl TiApp {
                 });
             let _ = tx.send(res);
         });
+        let generation = self.server_generation.current();
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |app, cx| match res {
+                // The inbox was reset for a different server; this result is stale.
+                _ if !app.server_generation.is_current(generation) => {}
                 Ok(Ok(())) => {
                     app.user_inbox.clear_item_ephemeral_state(&item_id);
                     app.user_inbox.synced_question_input_item_id = None;
@@ -9998,30 +10407,31 @@ impl TiApp {
         status: &'static str,
         note: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(ref client) = self.server_client else {
             self.user_inbox.error = Some("Not connected to server.".to_string());
             cx.notify();
-            return;
+            return false;
         };
         self.user_inbox.busy_item_id = Some(item_id.clone());
-        match self
+        let succeeded = match self
             .runtime
             .block_on(client.resolve_user_inbox_item(&item_id, status, note.as_deref()))
         {
             Ok(updated) => {
                 self.user_inbox.upsert_item(updated);
-                self.user_inbox.note_drafts.remove(&item_id);
-                if self.user_inbox.active_note_item_id.as_deref() == Some(item_id.as_str()) {
-                    self.user_inbox.active_note_item_id = None;
-                }
+                true
             }
             Err(err) => {
                 self.user_inbox.busy_item_id = None;
                 self.user_inbox.error = Some(format!("Failed to update item: {err}"));
+                false
             }
-        }
+        };
+        // On failure the note draft (and open note editor) are kept for a retry.
+        self.user_inbox.finish_note_submission(&item_id, succeeded);
         cx.notify();
+        succeeded
     }
 
     fn reopen_user_inbox_item(&mut self, item_id: String, cx: &mut Context<Self>) {
@@ -11139,17 +11549,17 @@ impl TiApp {
                                         .disabled(is_busy)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let note =
-                                                this.user_inbox.take_note_draft(&id_note_save);
-                                            this.user_inbox.active_note_item_id = None;
-                                            this.user_inbox_note_input.update(cx, |state, cx| {
-                                                state.set_value("", window, cx)
-                                            });
-                                            this.resolve_user_inbox_item(
+                                                this.user_inbox.peek_note_submission(&id_note_save);
+                                            if this.resolve_user_inbox_item(
                                                 id_note_save.clone(),
                                                 "done",
                                                 note,
                                                 cx,
-                                            );
+                                            ) {
+                                                this.user_inbox_note_input.update(cx, |state, cx| {
+                                                    state.set_value("", window, cx)
+                                                });
+                                            }
                                         })),
                                     )
                                     .child(
@@ -11208,7 +11618,7 @@ impl TiApp {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let note = this
                                                             .user_inbox
-                                                            .take_note_draft(&id_dismiss);
+                                                            .peek_note_submission(&id_dismiss);
                                                         this.resolve_user_inbox_item(
                                                             id_dismiss.clone(),
                                                             "dismissed",
@@ -11247,7 +11657,7 @@ impl TiApp {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let note = this
                                                             .user_inbox
-                                                            .take_note_draft(&id_done);
+                                                            .peek_note_submission(&id_done);
                                                         this.resolve_user_inbox_item(
                                                             id_done.clone(),
                                                             "done",
@@ -14543,19 +14953,40 @@ impl TiApp {
             prompt: Some("Attach images or files".into()),
         });
 
+        // The picker is async: remember which session it was opened for, so files picked
+        // after the user switched sessions don't land in the wrong composer.
+        let origin_session_id = self.active_session.as_ref().map(|s| s.id.clone());
+        let generation = self.server_generation.current();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await {
                 let _ = this.update(cx, |app, cx| {
-                    for path in paths {
-                        if is_image_path(&path) {
-                            if let Ok(img_att) = ImageAttachment::from_file(&path) {
-                                app.pending_attachments
-                                    .push(PendingAttachment::Image(img_att));
+                    let picked: Vec<PendingAttachment> = paths
+                        .iter()
+                        .filter_map(|path| {
+                            if is_image_path(path) {
+                                ImageAttachment::from_file(path).ok().map(PendingAttachment::Image)
+                            } else {
+                                FileAttachment::from_file(path).ok().map(PendingAttachment::File)
                             }
-                        } else if let Ok(file_att) = FileAttachment::from_file(&path) {
-                            app.pending_attachments
-                                .push(PendingAttachment::File(file_att));
+                        })
+                        .collect();
+                    let destination = route_picked_attachments(
+                        origin_session_id.as_deref(),
+                        app.active_session.as_ref().map(|s| s.id.as_str()),
+                        app.server_generation.is_current(generation),
+                    );
+                    match destination {
+                        AttachmentDestination::ActiveComposer => {
+                            app.pending_attachments.extend(picked);
                         }
+                        AttachmentDestination::SessionDraft(sid) => {
+                            app.session_drafts
+                                .entry(sid)
+                                .or_default()
+                                .pending_attachments
+                                .extend(picked);
+                        }
+                        AttachmentDestination::Discard => {}
                     }
                     cx.notify();
                 });
@@ -14949,7 +15380,9 @@ impl TiApp {
                     Some(api_blocks),
                     Some(msg.id.clone()),
                 );
-                match client.send_message(&sid_req, &req).await {
+                match with_send_timeout(SEND_REQUEST_TIMEOUT, client.send_message(&sid_req, &req))
+                    .await
+                {
                     Ok(resp) => {
                         if let Some(ref res_tx) = send_result_tx {
                             let _ = res_tx.unbounded_send(true);
@@ -14974,7 +15407,7 @@ impl TiApp {
                             msg_id: msg.id,
                             optimistic_queued,
                             was_running_before_send: was_running,
-                            error: err.to_string(),
+                            error: err,
                         });
                     }
                 }
@@ -15038,12 +15471,24 @@ impl TiApp {
         if text.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
+        // The composer keeps its text and attachments until the server accepts the send, so
+        // a second Enter while the request is pending must not post the same message twice.
+        let Some(send_ticket) = self.in_flight_sends.try_begin(&session.id) else {
+            return;
+        };
 
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(ContentBlock::Text { text });
         }
-        for att in self.pending_attachments.drain(..) {
+        // Stage copies of the attachments; they stay in the composer until the HTTP send
+        // succeeds, so a failed send loses nothing.
+        let sent_attachment_ids: HashSet<String> = self
+            .pending_attachments
+            .iter()
+            .map(|a| a.id().to_string())
+            .collect();
+        for att in self.pending_attachments.iter().cloned() {
             match att {
                 PendingAttachment::Image(i) => content.push(ContentBlock::Image(i)),
                 PendingAttachment::File(f) => content.push(ContentBlock::File(f)),
@@ -15056,12 +15501,10 @@ impl TiApp {
         {
             self.schedule_draft_flush(cx);
         }
-        if let Some(draft) = self.session_drafts.get_mut(&session.id) {
-            draft.pending_attachments.clear();
-        }
 
         let (result_tx, mut result_rx) = futures_mpsc::unbounded::<bool>();
         let sid = session.id.clone();
+        let generation = self.server_generation.current();
         self.dispatch_user_content_to_active_session_with_result(
             &session.id,
             content,
@@ -15070,13 +15513,37 @@ impl TiApp {
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(true) = result_rx.next().await {
-                let _ = this.update_in(cx, |app, window, cx| {
+            // `None` means the request was never sent (e.g. no server); treat as failure.
+            let succeeded = matches!(result_rx.next().await, Some(true));
+            let _ = this.update_in(cx, |app, window, cx| {
+                if !app.server_generation.is_current(generation) {
+                    return;
+                }
+                app.in_flight_sends.finish(&sid, send_ticket);
+                if succeeded {
+                    app.clear_sent_attachments(&sid, &sent_attachment_ids);
                     app.clear_session_draft_if_matches(&sid, &raw_text, window, cx);
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// After a successful send, removes exactly the attachments that were sent. They come out
+    /// of the live composer if that session is still active, or out of its saved draft if
+    /// the user switched away while the send was pending.
+    fn clear_sent_attachments(&mut self, session_id: &str, sent_ids: &HashSet<String>) {
+        let is_active = self.active_session.as_ref().is_some_and(|s| s.id == session_id);
+        if is_active {
+            remove_sent_by_id(&mut self.pending_attachments, sent_ids, |a| a.id());
+        } else if let Some(draft) = self.session_drafts.get_mut(session_id) {
+            remove_sent_by_id(&mut draft.pending_attachments, sent_ids, |a| a.id());
+            if draft.is_empty() {
+                self.session_drafts.remove(session_id);
+            }
+        }
     }
 
     fn dispatch_user_content_to_active_session(
@@ -15129,11 +15596,14 @@ impl TiApp {
     }
 
     fn interrupt_session_by_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        // Stop is the user's way out of a stuck send; never leave Send disabled after it.
+        self.in_flight_sends.clear_session(session_id);
         if let Some(run) = self.session_runs.get_mut(session_id) {
             if let Some(token) = run.cancel_token.take() {
                 token.cancel();
             }
             run.is_running = false;
+            run.optimistic_turn_owner = None;
             run.live_running_tool = None;
             run.pending_question = None;
             run.pending_approval = None;
@@ -15202,17 +15672,80 @@ impl TiApp {
         let Some(req) = req else {
             return;
         };
+        let freeform = self.question_input.read(cx).value().to_string();
         self.question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        if let Some(client) = self.server_client.clone() {
-            let req_id = req.id.clone();
-            let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
-            self.runtime.spawn(async move {
-                if let Err(err) = client.submit_question_answer(&req_id, &payload).await {
-                    tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer (decline) failed");
-                }
-            });
+        let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
+        self.submit_question_payload(session_id, req, Vec::new(), freeform, payload, window, cx);
+        cx.notify();
+    }
+
+    /// Sends a question answer/decline in the background. If the request fails, the prompt
+    /// (and the user's selection and typed text) is restored with an error notice, so the
+    /// session doesn't hang with no way to answer.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_question_payload(
+        &mut self,
+        session_id: String,
+        req: QuestionRequest,
+        selected: Vec<String>,
+        freeform: String,
+        payload: SubmitQuestionAnswerRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.server_client.clone() else {
+            self.restore_failed_question(&session_id, req, selected, freeform, "Not connected to server.".into(), window, cx);
+            return;
+        };
+        let generation = self.server_generation.current();
+        let req_id = req.id.clone();
+        let (tx, mut rx) = futures_mpsc::unbounded::<Result<(), String>>();
+        self.runtime.spawn(async move {
+            let res = client
+                .submit_question_answer(&req_id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(Err(err)) = rx.next().await {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if !app.server_generation.is_current(generation) {
+                        return;
+                    }
+                    tracing::warn!(request_id = %req.id, error = %err, "submit_question_answer failed");
+                    app.restore_failed_question(&session_id, req, selected, freeform, err, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_failed_question(
+        &mut self,
+        session_id: &str,
+        req: QuestionRequest,
+        selected: Vec<String>,
+        freeform: String,
+        err: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let run = self.session_runs.entry(session_id.to_string()).or_default();
+        if restore_prompt_if_vacant(&mut run.pending_question, req) {
+            run.selected_question_options = selected.into_iter().collect();
+            let is_active = self.active_session.as_ref().is_some_and(|s| s.id == session_id);
+            if is_active && self.question_input.read(cx).value().trim().is_empty() {
+                self.question_input
+                    .update(cx, |s, cx| s.set_value(freeform, window, cx));
+            }
         }
+        let run = self.session_runs.entry(session_id.to_string()).or_default();
+        run.notices
+            .push((format!("Failed to submit answer: {err}"), true));
         cx.notify();
     }
 
@@ -15229,16 +15762,47 @@ impl TiApp {
         else {
             return;
         };
-        if let Some(client) = self.server_client.clone() {
-            let req_id = req.id.clone();
-            let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
-            self.runtime.spawn(async move {
-                if let Err(err) = client.submit_approval_decision(&req_id, &payload).await {
-                    tracing::warn!(request_id = %req_id, error = %err, "submit_approval_decision failed");
-                }
-            });
-        }
+        let Some(client) = self.server_client.clone() else {
+            self.restore_failed_approval(session_id, req, "Not connected to server.".into());
+            cx.notify();
+            return;
+        };
+        let generation = self.server_generation.current();
+        let req_id = req.id.clone();
+        let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
+        let (tx, mut rx) = futures_mpsc::unbounded::<Result<(), String>>();
+        self.runtime.spawn(async move {
+            let res = client
+                .submit_approval_decision(&req_id, &payload)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.unbounded_send(res);
+        });
+        let sid = session_id.to_string();
+        cx.spawn(async move |this, cx| {
+            if let Some(Err(err)) = rx.next().await {
+                let _ = this.update(cx, |app, cx| {
+                    if !app.server_generation.is_current(generation) {
+                        return;
+                    }
+                    tracing::warn!(request_id = %req.id, error = %err, "submit_approval_decision failed");
+                    app.restore_failed_approval(&sid, req, err);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
+    }
+
+    /// Puts an approval prompt back after its decision failed to reach the server, so the
+    /// user can retry instead of the session waiting on an approval nobody can see.
+    fn restore_failed_approval(&mut self, session_id: &str, req: ApprovalRequest, err: String) {
+        let run = self.session_runs.entry(session_id.to_string()).or_default();
+        restore_prompt_if_vacant(&mut run.pending_approval, req);
+        run.notices
+            .push((format!("Failed to submit approval decision: {err}"), true));
     }
 
     fn submit_question_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -15255,7 +15819,8 @@ impl TiApp {
             let selected: Vec<String> = run.selected_question_options.drain().collect();
             (req, selected)
         };
-        let freeform = self.question_input.read(cx).value().trim().to_string();
+        let raw_freeform = self.question_input.read(cx).value().to_string();
+        let freeform = raw_freeform.trim().to_string();
         self.question_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
@@ -15264,15 +15829,8 @@ impl TiApp {
         } else {
             Some(freeform)
         };
-        if let Some(client) = self.server_client.clone() {
-            let req_id = req.id.clone();
-            let payload = SubmitQuestionAnswerRequest::new(selected, freeform_opt, false);
-            self.runtime.spawn(async move {
-                if let Err(err) = client.submit_question_answer(&req_id, &payload).await {
-                    tracing::warn!(request_id = %req_id, error = %err, "submit_question_answer failed");
-                }
-            });
-        }
+        let payload = SubmitQuestionAnswerRequest::new(selected.clone(), freeform_opt, false);
+        self.submit_question_payload(session_id, req, selected, raw_freeform, payload, window, cx);
         cx.notify();
     }
 
@@ -15781,11 +16339,16 @@ impl TiApp {
     }
 
     fn close_subagent_panel(&mut self, cx: &mut Context<Self>) {
+        self.close_subagent_inspector();
+        self.prune_idle_session_runs();
+        cx.notify();
+    }
+
+    /// Closes the read-only subagent inspector without touching any run state.
+    fn close_subagent_inspector(&mut self) {
         self.active_subagent_session = None;
         self.subagent_messages.clear();
         self.resizing_subagent_panel = false;
-        self.prune_idle_session_runs();
-        cx.notify();
     }
 
     fn active_server_url(&self) -> String {
@@ -15809,7 +16372,14 @@ impl TiApp {
     fn handle_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
         match event {
             ClientEvent::ConnectionState(state) => {
+                let connected = matches!(state, ConnectionState::Connected);
                 self.server_connection_state = state;
+                if connected && self.server_rehydrate_pending {
+                    let generation = self.server_generation.current();
+                    let _ = self
+                        .ui_cmd_tx
+                        .unbounded_send(UiCommand::RehydrateAfterServerSwitch { generation });
+                }
                 cx.notify();
             }
             ClientEvent::Agent(agent_event) => {
@@ -15853,6 +16423,13 @@ impl TiApp {
                     ServerEvent::SessionDeleted(e) => {
                         self.sessions.retain(|s| s.id != e.session_id);
                         self.session_runs.remove(&e.session_id);
+                        if self.active_session.as_ref().map(|s| s.id.as_str())
+                            == Some(e.session_id.as_str())
+                        {
+                            let _ = self
+                                .ui_cmd_tx
+                                .unbounded_send(UiCommand::RecoverFromRemovedActiveSession);
+                        }
                     }
                     ServerEvent::IssuesUpdated(_) => {
                         self.refresh_issues();
@@ -15981,6 +16558,7 @@ impl TiApp {
         if let Some(cancel) = self.sse_cancel.take() {
             cancel.cancel();
         }
+        let previous_identity = server_identity(&self.server_config);
 
         let remote_url = self
             .server_remote_url_input
@@ -16100,23 +16678,30 @@ impl TiApp {
             }
         };
 
+        // Swap the client and (if the server changed) drop every piece of the old server's
+        // state in one step, before any new event or callback can run. Otherwise Server A's
+        // sessions/bots/runs would stay mounted and be read or written via Server B's client.
+        let server_changed = server_identity(&self.server_config) != previous_identity;
         self.server_client = next_client.clone();
+        if server_changed {
+            self.reset_server_scoped_state();
+        }
+        // Any reconnect (same server too) is the user's recovery from a hung connection, so
+        // release every pending send guard; a late completion can't clear a newer send's guard.
+        self.in_flight_sends.clear();
+        let sse_generation = self.sse_generation.next();
         if let Some(client) = next_client {
             self.server_connection_state = ConnectionState::Reconnecting {
                 attempt: 0,
                 reason: "Connecting…".to_string(),
             };
-            let (mut sse_rx, sse_cancel) =
-                server_bridge::start_sse_bridge(&self.runtime, client);
-            self.sse_cancel = Some(sse_cancel);
-            cx.spawn(async move |this, cx| {
-                while let Some(ev) = sse_rx.next().await {
-                    let _ = this.update(cx, |app, cx| {
-                        app.handle_client_event(ev, cx);
-                    });
-                }
-            })
-            .detach();
+            self.spawn_sse_loop(client, sse_generation, cx);
+            if server_changed {
+                let generation = self.server_generation.current();
+                let _ = self
+                    .ui_cmd_tx
+                    .unbounded_send(UiCommand::RehydrateAfterServerSwitch { generation });
+            }
             // A different server has different settings and providers.
             let _ = self
                 .settings_refresh_tx
@@ -16127,6 +16712,176 @@ impl TiApp {
             };
         }
         cx.notify();
+    }
+
+    /// Starts the SSE bridge for `client`. Events are applied only while `sse_generation`
+    /// is still current, so a superseded connection can't deliver late events.
+    fn spawn_sse_loop(&mut self, client: TiClient, sse_generation: u64, cx: &mut Context<Self>) {
+        let (mut sse_rx, sse_cancel) = server_bridge::start_sse_bridge(&self.runtime, client);
+        self.sse_cancel = Some(sse_cancel);
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = sse_rx.next().await {
+                let alive = this.update(cx, |app, cx| {
+                    if !app.sse_generation.is_current(sse_generation) {
+                        return false;
+                    }
+                    app.handle_client_event(ev, cx);
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Drops all state that belongs to the previous server, in one step. Afterwards the app
+    /// shows an empty shell until `rehydrate_after_server_switch` loads the new server.
+    fn reset_server_scoped_state(&mut self) {
+        self.server_generation.next();
+        self.server_rehydrate_pending = true;
+
+        // Sessions, runs, and in-flight work.
+        self.sessions.clear();
+        self.active_session = None;
+        self.messages.clear();
+        for run in self.session_runs.values_mut() {
+            if let Some(token) = run.cancel_token.take() {
+                token.cancel();
+            }
+        }
+        self.session_runs.clear();
+        self.in_flight_sends.clear();
+        self.close_subagent_inspector();
+        self.session_drafts.clear();
+        self.space_drafts.clear();
+        self.pending_attachments.clear();
+        self.expanded_groups.clear();
+        self.expanded_items.clear();
+        self.expanded_event_notifications.clear();
+        self.message_collapse_overrides.clear();
+        self.pending_scroll_to_message_id = None;
+        self.highlighted_message_id = None;
+
+        // Bots.
+        self.bots.clear();
+        self.active_bot = None;
+        self.settings_bot_id = None;
+        self.reset_bot_settings_state();
+        self.bot_settings_form_owner = None;
+        self.bot_unread_inbox_counts.clear();
+        self.known_paused_bots.clear();
+        self.bot_working_hours_state.clear();
+        self.bot_schedules.clear();
+        self.clear_active_bot_inbox();
+        self.bot_memory_files.clear();
+        self.bot_memory_dir = None;
+        self.bot_plugins.clear();
+        self.bot_mcp_servers.clear();
+        self.bot_mcp_loading = false;
+        self.bot_mcp_seq.next();
+
+        // Spaces, issues, pages.
+        self.spaces.clear();
+        self.space_plugins.clear();
+        self.space_plugin_feedback = None;
+        self.space_mcp_servers.clear();
+        self.space_mcp_loading = false;
+        self.space_mcp_seq.next();
+        self.issues.clear();
+        self.space_labels.clear();
+        self.issue_filter_labels.clear();
+        self.issue_filter_match_all = false;
+        self.all_space_issue_numbers.clear();
+        self.selected_issue_id = None;
+        self.selected_issue_comments.clear();
+        self.selected_issue_links.clear();
+        self.reset_issue_overlay_ui_state();
+        self.issue_editing = false;
+        self.page_summaries.clear();
+        self.active_page_viewer = None;
+        self.page_text_inputs.clear();
+        self.page_note_inputs.clear();
+
+        // Comms + User Inbox. Keep staged Comms files (they are local), but forget
+        // upload IDs from the old server.
+        let comms_pending = std::mem::take(&mut self.comms.pending_attachments);
+        self.comms = CommsFeedState::default();
+        self.comms.pending_attachments = comms_pending;
+        self.user_inbox = UserInboxState::default();
+
+        if self.active_view == ActiveView::Bot {
+            self.active_view = ActiveView::Chat;
+        }
+    }
+
+    /// Loads spaces/sessions/bots from the newly connected server after
+    /// `reset_server_scoped_state`. If the server isn't reachable yet, it retries on the
+    /// next `Connected` event.
+    fn rehydrate_after_server_switch(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.server_generation.is_current(generation) || !self.server_rehydrate_pending {
+            return;
+        }
+        // Clear editors that showed the old server's data.
+        self.composer_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.question_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_issue_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.user_inbox_note_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.user_inbox_question_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        self.refresh_spaces();
+        if self.spaces.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.server_rehydrate_pending = false;
+        let preferred = std::mem::take(&mut self.active_space_id);
+        let target = if self.spaces.iter().any(|s| s.id == preferred) {
+            Some(preferred)
+        } else {
+            self.first_user_space_id()
+        };
+        if let Some(space_id) = target {
+            self.switch_space(space_id, window, cx);
+        }
+        // `switch_space` saved a draft for the placeholder empty space ID.
+        self.space_drafts.remove("");
+        match self.active_view {
+            ActiveView::Comms => self.refresh_comms_messages(cx),
+            ActiveView::UserInbox => self.refresh_user_inbox(cx),
+            ActiveView::Issues => self.refresh_issues(),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn handle_ui_command(&mut self, cmd: UiCommand, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            UiCommand::RehydrateAfterServerSwitch { generation } => {
+                self.rehydrate_after_server_switch(generation, window, cx);
+            }
+            UiCommand::ReloadBotSettingsForm { notice } => {
+                self.reload_bot_settings_form(window, cx);
+                if notice.is_some() {
+                    self.bot_settings_feedback = notice;
+                }
+                cx.notify();
+            }
+            UiCommand::RecoverFromRemovedActiveSession => {
+                self.recover_from_removed_active_session(window, cx);
+            }
+        }
     }
 
     /// Persists the current `server_config` into `app-settings.json`.
@@ -16186,16 +16941,9 @@ impl TiApp {
             cancel.cancel();
         }
         self.server_client = Some(client.clone());
-        let (mut sse_rx, sse_cancel) = server_bridge::start_sse_bridge(&self.runtime, client);
-        self.sse_cancel = Some(sse_cancel);
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = sse_rx.next().await {
-                let _ = this.update(cx, |app, cx| {
-                    app.handle_client_event(ev, cx);
-                });
-            }
-        })
-        .detach();
+        self.in_flight_sends.clear();
+        let sse_generation = self.sse_generation.next();
+        self.spawn_sse_loop(client, sse_generation, cx);
         Ok(new_handle)
     }
 
@@ -16389,6 +17137,7 @@ impl TiApp {
             AgentEvent::TurnStart { session_id } => {
                 let run = self.session_runs.entry(session_id).or_default();
                 run.is_running = true;
+                run.optimistic_turn_owner = None;
             }
             AgentEvent::MessageAdded {
                 session_id,
@@ -16552,6 +17301,7 @@ impl TiApp {
                 run.notices
                     .push(("Session interrupted by user.".to_string(), false));
                 run.is_running = false;
+                run.optimistic_turn_owner = None;
                 run.cancel_token = None;
                 run.live_running_tool = None;
                 run.pending_question = None;
@@ -16579,6 +17329,7 @@ impl TiApp {
                     let run = self.session_runs.entry(session_id.clone()).or_default();
                     run.notices.push((notice, true));
                     run.is_running = false;
+                    run.optimistic_turn_owner = None;
                     run.cancel_token = None;
                     run.live_running_tool = None;
                     if run.pending_messages.is_empty() {
@@ -16586,6 +17337,7 @@ impl TiApp {
                     }
                 } else if let Some(run) = self.session_runs.get_mut(&session_id) {
                     run.is_running = false;
+                    run.optimistic_turn_owner = None;
                     run.cancel_token = None;
                     run.live_running_tool = None;
                     if run.pending_messages.is_empty() {
@@ -16620,6 +17372,7 @@ impl TiApp {
                 let run = self.session_runs.entry(session_id.clone()).or_default();
                 run.notices.push((message, true));
                 run.is_running = false;
+                run.optimistic_turn_owner = None;
                 run.cancel_token = None;
                 run.live_running_tool = None;
             }
@@ -16680,6 +17433,9 @@ impl TiApp {
             }
         } else if self.settings_tab == SettingsTab::Stats {
             self.refresh_stats_summary();
+        } else if self.settings_tab == SettingsTab::Bots {
+            // No window here to load the form; do it on the next UI tick.
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm { notice: None });
         }
         cx.notify();
     }
@@ -16692,6 +17448,11 @@ impl TiApp {
         };
         self.active_view = target;
         self.settings_feedback = None;
+        if self.bot_settings_open && !self.bot_settings_form_is_current() {
+            // `Settings → Bots` reused the shared form for another bot; reload it for the
+            // inline panel before anything can be saved from there.
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm { notice: None });
+        }
         cx.notify();
     }
 
@@ -29729,6 +30490,11 @@ impl TiApp {
                                                     .ghost()
                                                     .small()
                                                     .icon(IconName::ArrowUp)
+                                                    .disabled(
+                                                        self.active_session_id().is_some_and(|sid| {
+                                                            self.in_flight_sends.is_in_flight(sid)
+                                                        }),
+                                                    )
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.send_message(window, cx);
@@ -30526,6 +31292,8 @@ impl TiApp {
                 self.refresh_sessions();
                 if cancelling_active {
                     self.active_session = None;
+                    self.messages.clear();
+                    self.close_subagent_inspector();
                     if let Some(first) = self.sessions.first().cloned() {
                         self.select_session(first.id, window, cx);
                     } else {
@@ -33882,5 +34650,173 @@ mod shell_layout_tests {
         assert_eq!(macos_top_drag_inset(true, false), MACOS_TRAFFIC_LIGHT_INSET);
         assert_eq!(macos_top_drag_inset(true, true), 0.0);
         assert_eq!(macos_top_drag_inset(false, false), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::{
+        OptimisticSendOutcome, SessionRunState, apply_optimistic_user_messages,
+        hydrate_session_run_from_view, reconcile_optimistic_send_outcome, server_identity,
+    };
+    use crate::settings::{ServerConnectionConfig, ServerMode};
+    use horsie_core::{ApprovalRequest, Message, QuestionRequest};
+    use std::collections::HashMap;
+
+    fn question(id: &str) -> QuestionRequest {
+        serde_json::from_value(serde_json::json!({ "id": id, "prompt": "Pick one" }))
+            .expect("question request")
+    }
+
+    fn approval(id: &str) -> ApprovalRequest {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "session_id": "s1",
+            "tool_call_id": "tc1",
+            "tool_name": "bash",
+            "arguments": {},
+            "reason": "needs approval",
+            "source": "rule",
+        }))
+        .expect("approval request")
+    }
+
+    #[test]
+    fn hydrate_clears_stale_prompts_when_server_reports_none() {
+        let mut runs: HashMap<String, SessionRunState> = HashMap::new();
+        let run = runs.entry("s1".into()).or_default();
+        run.pending_question = Some(question("q-old"));
+        run.pending_approval = Some(approval("a-old"));
+        run.selected_question_options.insert("opt".into());
+        run.is_running = true;
+
+        hydrate_session_run_from_view(&mut runs, "s1", false, Vec::new(), None, None);
+
+        let run = &runs["s1"];
+        assert!(run.pending_question.is_none(), "stale question must be cleared");
+        assert!(run.pending_approval.is_none(), "stale approval must be cleared");
+        assert!(run.selected_question_options.is_empty());
+        assert!(!run.is_running);
+    }
+
+    #[test]
+    fn hydrate_sets_server_prompts_and_keeps_selection_for_same_question() {
+        let mut runs: HashMap<String, SessionRunState> = HashMap::new();
+        hydrate_session_run_from_view(
+            &mut runs,
+            "s1",
+            true,
+            Vec::new(),
+            Some(question("q1")),
+            Some(approval("a1")),
+        );
+        let run = runs.get_mut("s1").expect("run created");
+        assert!(run.is_running);
+        assert_eq!(run.pending_question.as_ref().map(|q| q.id.as_str()), Some("q1"));
+        assert_eq!(run.pending_approval.as_ref().map(|a| a.id.as_str()), Some("a1"));
+        run.selected_question_options.insert("opt".into());
+
+        hydrate_session_run_from_view(&mut runs, "s1", true, Vec::new(), Some(question("q1")), None);
+        assert!(runs["s1"].selected_question_options.contains("opt"));
+
+        hydrate_session_run_from_view(&mut runs, "s1", true, Vec::new(), Some(question("q2")), None);
+        assert!(runs["s1"].selected_question_options.is_empty());
+    }
+
+    #[test]
+    fn hydrate_skips_idle_unknown_sessions_and_keeps_unacked_optimistic_messages() {
+        let mut runs: HashMap<String, SessionRunState> = HashMap::new();
+        hydrate_session_run_from_view(&mut runs, "idle", false, Vec::new(), None, None);
+        assert!(!runs.contains_key("idle"));
+
+        let mut run = SessionRunState::default();
+        let msg = Message::user_text("hello");
+        let (_, _) = apply_optimistic_user_messages(&mut run, None, vec![msg.clone()]);
+        runs.insert("s1".into(), run);
+        // Server hasn't seen the POST yet: reports idle, nothing pending.
+        hydrate_session_run_from_view(&mut runs, "s1", false, Vec::new(), None, None);
+        assert!(
+            runs["s1"].is_running,
+            "an unacknowledged optimistic send keeps the run spinner on"
+        );
+    }
+
+    #[test]
+    fn failed_send_does_not_stop_a_turn_the_server_confirmed() {
+        let mut run = SessionRunState::default();
+        let msg = Message::user_text("first");
+        let (was_running, planned) = apply_optimistic_user_messages(&mut run, None, vec![msg.clone()]);
+        assert!(!was_running && !planned[0].1);
+        assert!(run.is_running);
+
+        // Server confirms a (different) turn before our POST fails, e.g. a bot wake.
+        run.optimistic_turn_owner = None; // what `AgentEvent::TurnStart` does
+
+        reconcile_optimistic_send_outcome(
+            &mut run,
+            None,
+            OptimisticSendOutcome::Failed {
+                msg_id: msg.id.clone(),
+                optimistic_queued: false,
+                was_running_before_send: false,
+                error: "boom".into(),
+            },
+        );
+        assert!(run.is_running, "rollback must not stop a server-confirmed turn");
+        assert_eq!(run.notices.len(), 1);
+    }
+
+    #[test]
+    fn failed_send_rolls_back_its_own_optimistic_running_state() {
+        let mut run = SessionRunState::default();
+        let msg = Message::user_text("first");
+        let mut timeline = Vec::new();
+        apply_optimistic_user_messages(&mut run, Some(&mut timeline), vec![msg.clone()]);
+        assert_eq!(timeline.len(), 1);
+        reconcile_optimistic_send_outcome(
+            &mut run,
+            Some(&mut timeline),
+            OptimisticSendOutcome::Failed {
+                msg_id: msg.id.clone(),
+                optimistic_queued: false,
+                was_running_before_send: false,
+                error: "boom".into(),
+            },
+        );
+        assert!(!run.is_running);
+        assert!(run.optimistic_turn_owner.is_none());
+        assert!(timeline.is_empty());
+    }
+
+    #[test]
+    fn server_identity_changes_only_when_target_server_changes() {
+        let local = ServerConnectionConfig {
+            mode: ServerMode::Local,
+            remote_url: "http://a:7421".into(),
+            ..ServerConnectionConfig::default()
+        };
+        let local_other_url = ServerConnectionConfig {
+            remote_url: "http://b:7421".into(),
+            ..local.clone()
+        };
+        assert_eq!(server_identity(&local), server_identity(&local_other_url));
+
+        let remote_a = ServerConnectionConfig {
+            mode: ServerMode::Remote,
+            remote_url: "http://A:7421/".into(),
+            ..ServerConnectionConfig::default()
+        };
+        let remote_a2 = ServerConnectionConfig {
+            remote_url: " http://a:7421 ".into(),
+            remote_token: Some("new-token".into()),
+            ..remote_a.clone()
+        };
+        let remote_b = ServerConnectionConfig {
+            remote_url: "http://b:7421".into(),
+            ..remote_a.clone()
+        };
+        assert_eq!(server_identity(&remote_a), server_identity(&remote_a2));
+        assert_ne!(server_identity(&remote_a), server_identity(&remote_b));
+        assert_ne!(server_identity(&local), server_identity(&remote_a));
     }
 }
