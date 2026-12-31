@@ -185,14 +185,28 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         Some(common::AgentTarget::Native(ref t)) if t.provider_id == "demo"
     ));
 
+    let permissions_url = format!("{base}/api/v1/spaces/{}/permissions", created_space.id);
+    // Computer control is macOS-only: elsewhere enabling it is refused (#HorsieDev/213),
+    // while disabling and the allow-list still work.
+    let enable_cc = cfg!(target_os = "macos");
+    if !enable_cc {
+        let refused = client
+            .put(&permissions_url)
+            .bearer_auth(&token)
+            .json(&spaces::UpdateSpacePermissionsRequest::new(
+                Some(true),
+                Some(vec!["Safari".to_string()]),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    }
     let perms: spaces::SpacePermissions = client
-        .put(format!(
-            "{base}/api/v1/spaces/{}/permissions",
-            created_space.id
-        ))
+        .put(&permissions_url)
         .bearer_auth(&token)
         .json(&spaces::UpdateSpacePermissionsRequest::new(
-            Some(true),
+            Some(enable_cc),
             Some(vec!["Safari".to_string()]),
         ))
         .send()
@@ -201,7 +215,7 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .json()
         .await
         .unwrap();
-    assert!(perms.computer_control_enabled);
+    assert_eq!(perms.computer_control_enabled, enable_cc);
     assert_eq!(perms.computer_control_allowed_apps, vec!["Safari"]);
 
     // --- Sessions ---
