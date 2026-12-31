@@ -1036,17 +1036,7 @@ impl ServerState {
         {
             return;
         }
-        let Some((msg, body, attachments)) = turn_messages.iter().rev().find_map(|m| {
-            if m.role != Role::Assistant {
-                return None;
-            }
-            let text = horsie_extensions::extract_visible_text(m);
-            let atts = horsie_extensions::extract_comms_attachments(m);
-            if horsie_extensions::is_silent_assistant_reply(&text) && atts.is_empty() {
-                return None;
-            }
-            Some((m, text, atts))
-        }) else {
+        let Some((msg, body, attachments)) = maintainer_reply_for_comms(turn_messages) else {
             return;
         };
         let space_map = self.store.comms_space_bot_map();
@@ -1069,7 +1059,9 @@ impl ServerState {
                 (fallback.clone(), fallback, icon)
             });
         if !attachments.is_empty() {
-            crate::routes::comms::persist_inline_session_attachments(&self.store, session_id, msg);
+            for m in turn_messages.iter().filter(|m| m.role == Role::Assistant) {
+                crate::routes::comms::persist_inline_session_attachments(&self.store, session_id, m);
+            }
         }
         let record = horsie_extensions::CommsFeedItemRecord {
             id: msg.id.clone(),
@@ -2029,6 +2021,10 @@ impl ServerState {
             }
         }
 
+        // Every attachment a session receives lands in its own attachments dir, the only one
+        // its runtime can read; untrusted client `source_path`s are dropped here.
+        let mut content = content;
+        self.store.localize_attachments(session_id, &mut content);
         let mut user_msg = Message::new(Role::User, content);
         user_msg.origin = origin.map(str::to_string);
         if let Some(custom_id) = message_id
@@ -5425,5 +5421,85 @@ mod wake_tests {
         assert!(turn_called_horsie_message_user(&[direct]));
         assert!(turn_called_horsie_message_user(&[mcp]));
         assert!(!turn_called_horsie_message_user(&[other]));
+    }
+}
+
+/// Picks the Comms reply for a maintainer turn: the last assistant message with visible text or
+/// attachments supplies the id and body, and the attachments of *every* assistant step in the
+/// turn are carried along (deduplicated by id, in order). A multi-tool turn that produced an
+/// image in an early step and wrote its summary in a later one would otherwise lose the image.
+fn maintainer_reply_for_comms(
+    turn_messages: &[Message],
+) -> Option<(&Message, String, Vec<horsie_extensions::CommsAttachmentRecord>)> {
+    let mut attachments: Vec<horsie_extensions::CommsAttachmentRecord> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut reply: Option<(&Message, String)> = None;
+    for m in turn_messages.iter().filter(|m| m.role == Role::Assistant) {
+        let text = horsie_extensions::extract_visible_text(m);
+        let atts = horsie_extensions::extract_comms_attachments(m);
+        let has_atts = !atts.is_empty();
+        for att in atts {
+            if seen.insert(att.id.clone()) {
+                attachments.push(att);
+            }
+        }
+        if !horsie_extensions::is_silent_assistant_reply(&text) || has_atts {
+            reply = Some((m, text));
+        }
+    }
+    let (msg, body) = reply?;
+    Some((msg, body, attachments))
+}
+
+#[cfg(test)]
+mod maintainer_reply_comms_tests {
+    use super::*;
+    use horsie_core::{ImageAttachment, ToolCall};
+
+    fn image(id: &str) -> ContentBlock {
+        ContentBlock::Image(ImageAttachment {
+            id: id.into(),
+            media_type: "image/png".into(),
+            data_base64: "aGk=".into(),
+            filename: Some(format!("{id}.png")),
+            source_path: None,
+        })
+    }
+
+    fn text(t: &str) -> ContentBlock {
+        ContentBlock::Text { text: t.into() }
+    }
+
+    // A-8: a multi-tool turn keeps attachments produced by earlier assistant steps.
+    #[test]
+    fn multi_step_turn_keeps_attachments_from_earlier_steps() {
+        let step1 = Message::new(
+            Role::Assistant,
+            vec![
+                image("chart-1"),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({}),
+                    provider_meta: Default::default(),
+                }),
+            ],
+        );
+        let tool = Message::new(Role::Tool, vec![image("tool-only")]);
+        let step2 = Message::new(Role::Assistant, vec![image("chart-2"), image("chart-1")]);
+        let summary = Message::new(Role::Assistant, vec![text("Here are both charts.")]);
+        let turn = vec![step1, tool, step2, summary.clone()];
+
+        let (msg, body, atts) = maintainer_reply_for_comms(&turn).expect("reply");
+        assert_eq!(msg.id, summary.id);
+        assert_eq!(body, "Here are both charts.");
+        let ids: Vec<_> = atts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["chart-1", "chart-2"], "deduped, ordered, tool results excluded");
+    }
+
+    #[test]
+    fn silent_turn_without_attachments_has_no_reply() {
+        let turn = vec![Message::new(Role::Assistant, vec![text("")])];
+        assert!(maintainer_reply_for_comms(&turn).is_none());
     }
 }

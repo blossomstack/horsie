@@ -720,6 +720,9 @@ fn estimated_base64_decoded_len(encoded: &str) -> i64 {
 
 /// Extracts image and file attachment metadata from a message's content blocks
 /// for display in the unified comms feed and live SSE events.
+///
+/// Pure: never touches the filesystem. `is_image` is true only for raster MIME types
+/// ([`horsie_core::RasterImageMime`]), matching the upload routes, so SVG is never inline.
 pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
     let mut out = Vec::new();
     for block in &msg.content {
@@ -728,19 +731,16 @@ pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
                 if img.id.trim().is_empty() {
                     continue;
                 }
-                let size_bytes = img
-                    .source_path
-                    .as_ref()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len() as i64)
-                    .unwrap_or_else(|| estimated_base64_decoded_len(&img.data_base64));
+                // Never stat `source_path`: it may be an untrusted client path, and this runs for
+                // every live and historical message (A-6).
+                let size_bytes = estimated_base64_decoded_len(&img.data_base64);
                 out.push(CommsAttachmentRecord {
                     id: img.id.clone(),
                     filename: img.filename.clone().unwrap_or_else(|| "image".to_string()),
                     mime_type: img.media_type.clone(),
                     size_bytes,
                     url: format!("/api/v1/comms/attachments/{}", img.id),
-                    is_image: true,
+                    is_image: horsie_core::is_raster_image_mime(&img.media_type),
                 });
             }
             ContentBlock::File(file) => {
@@ -753,7 +753,7 @@ pub fn extract_comms_attachments(msg: &Message) -> Vec<CommsAttachmentRecord> {
                     mime_type: file.media_type.clone(),
                     size_bytes: file.size_bytes as i64,
                     url: format!("/api/v1/comms/attachments/{}", file.id),
-                    is_image: file.media_type.to_ascii_lowercase().starts_with("image/"),
+                    is_image: horsie_core::is_raster_image_mime(&file.media_type),
                 });
             }
             _ => {}
@@ -1617,6 +1617,125 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn feed_item_for(msg: &Message, session_id: &str) -> CommsFeedItemRecord {
+        CommsFeedItemRecord {
+            id: msg.id.clone(),
+            source_kind: "user_to_maintainer".into(),
+            created_at: msg.created_at.to_rfc3339(),
+            sender_type: "user".into(),
+            sender_name: "You".into(),
+            sender_icon: None,
+            sender_space_id: None,
+            sender_space_name: None,
+            recipient_alias: "@X".into(),
+            recipient_space_id: None,
+            recipient_space_name: None,
+            recipient_session_id: Some(session_id.into()),
+            recipient_session_title: None,
+            subject: None,
+            body: "queued".into(),
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: extract_comms_attachments(msg),
+            routed_by: None,
+        }
+    }
+
+    // A-8: cancelling a queued message removes its Comms mirror; nothing else is touched.
+    #[test]
+    fn cancel_pending_message_removes_ghost_feed_item_scoped_to_session() {
+        let dir = TempDir::new("ti-comms-cancel");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let space = store.create_space("Queue").expect("space");
+        let bot = store
+            .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
+            .expect("bot");
+        let other = store.create_space("Other").expect("space");
+        let other_bot = store
+            .ensure_space_bot(&other.id, horsie_core::ThinkingLevel::Medium)
+            .expect("bot");
+
+        let queued = Message::new(Role::User, vec![ContentBlock::Text { text: "queued".into() }]);
+        store
+            .enqueue_pending_message_with_mode(&bot.session_id, &queued, false)
+            .expect("enqueue");
+        store
+            .insert_comms_feed_item(&feed_item_for(&queued, &bot.session_id))
+            .expect("mirror");
+        // A delivered message's feed item (no pending row) must survive a bogus cancel.
+        let delivered = Message::new(Role::User, vec![ContentBlock::Text { text: "done".into() }]);
+        store
+            .insert_comms_feed_item(&feed_item_for(&delivered, &bot.session_id))
+            .expect("mirror delivered");
+
+        // Wrong session: nothing removed.
+        assert!(!store
+            .cancel_pending_message(&other_bot.session_id, &queued.id)
+            .unwrap());
+        assert!(!store
+            .cancel_pending_message(&bot.session_id, &delivered.id)
+            .unwrap());
+        let ids = |store: &SessionStore| -> Vec<String> {
+            store
+                .list_comms_feed(None, None, 50)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect()
+        };
+        assert!(ids(&store).contains(&queued.id));
+        assert!(ids(&store).contains(&delivered.id));
+
+        assert!(store.cancel_pending_message(&bot.session_id, &queued.id).unwrap());
+        assert!(store.list_pending_messages(&bot.session_id).unwrap().is_empty());
+        let remaining = ids(&store);
+        assert!(!remaining.contains(&queued.id), "ghost feed item must be gone");
+        assert!(remaining.contains(&delivered.id));
+    }
+
+    // A-5 / A-6: extraction is pure and classifies SVG as non-image for both block kinds.
+    #[test]
+    fn extract_comms_attachments_is_pure_and_rejects_svg_as_image() {
+        let secret = std::env::temp_dir().join(format!("horsie-secret-{}", new_id()));
+        std::fs::write(&secret, vec![0u8; 4321]).unwrap();
+        let msg = Message::new(
+            Role::User,
+            vec![
+                ContentBlock::Image(horsie_core::ImageAttachment {
+                    id: "svg-img".into(),
+                    media_type: "image/svg+xml".into(),
+                    data_base64: "PHN2Zy8+".into(),
+                    filename: Some("a.svg".into()),
+                    source_path: Some(secret.clone()),
+                }),
+                ContentBlock::File(horsie_core::FileAttachment {
+                    id: "svg-file".into(),
+                    filename: "b.svg".into(),
+                    media_type: "image/svg+xml".into(),
+                    size_bytes: 6,
+                    source_path: None,
+                    text_content: Some("<svg/>".into()),
+                    data_base64: None,
+                }),
+                ContentBlock::Image(horsie_core::ImageAttachment {
+                    id: "png".into(),
+                    media_type: "image/png".into(),
+                    data_base64: "aGk=".into(),
+                    filename: None,
+                    source_path: None,
+                }),
+            ],
+        );
+        let atts = extract_comms_attachments(&msg);
+        let _ = std::fs::remove_file(&secret);
+        assert_eq!(atts.len(), 3);
+        assert!(!atts[0].is_image);
+        assert!(!atts[1].is_image);
+        assert!(atts[2].is_image);
+        assert_eq!(atts[0].size_bytes, 6, "size from inline payload, never from stat");
     }
 
     #[test]

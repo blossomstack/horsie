@@ -211,6 +211,13 @@ impl CommsFeedState {
         self.pending_attachments.len() != before
     }
 
+    /// Drops a feed item by id (e.g. the mirror of a queued message the user cancelled).
+    pub fn remove_item(&mut self, id: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| item.id != id);
+        self.items.len() != before
+    }
+
     /// Clear all pending attachments from the Comms composer.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_pending_attachments(&mut self) {
@@ -260,17 +267,7 @@ impl CommsFeedState {
 
 /// Returns `true` when a MIME type is a safe raster image format suitable for inline display.
 pub fn is_safe_raster_image_mime(mime_type: &str) -> bool {
-    matches!(
-        mime_type.trim().to_ascii_lowercase().as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "image/avif"
-            | "image/bmp"
-            | "image/heic"
-            | "image/heif"
-    )
+    horsie_core::is_raster_image_mime(mime_type)
 }
 
 /// Returns `true` when a `CommsAttachment` should be rendered as an inline image thumbnail.

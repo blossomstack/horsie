@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod approval;
+pub mod attachment;
 pub mod classifier;
 pub mod deep_link;
 pub mod error;
@@ -23,6 +24,10 @@ pub use agent::{
     SpacePolicyResolver,
 };
 pub use approval::ApprovalBroker;
+pub use attachment::{
+    AttachmentOwner, AttachmentRef, RasterImageMime, is_raster_image_mime,
+    sanitize_attachment_filename,
+};
 pub use classifier::{ClassifierResult, evaluate_with_classifier};
 pub use deep_link::{
     HORSIE_LINK_SCHEME, HorsieLink, IssueRef, LEGACY_TI_LINK_SCHEME, TI_LINK_SCHEME, TiLink,

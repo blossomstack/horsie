@@ -2035,6 +2035,21 @@ impl TiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Reclaim pastes staged by a previous run and legacy root-level `attachments/pasted-*`.
+        {
+            let data_dir = data_dir.clone();
+            runtime.spawn_blocking(move || {
+                let removed = crate::paste_staging::PasteStaging::new(&data_dir).sweep(
+                    &data_dir.join("attachments"),
+                    crate::paste_staging::STALE_STAGED_PASTE_AGE,
+                    crate::paste_staging::STALE_LEGACY_PASTE_AGE,
+                    std::time::SystemTime::now(),
+                );
+                if removed > 0 {
+                    tracing::info!(removed, "swept stale pasted images");
+                }
+            });
+        }
         // 3 lines tall by default, grows up to 8 lines
         let composer_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -9753,7 +9768,17 @@ impl TiApp {
     }
 
     fn remove_comms_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.comms.remove_pending_attachment(id);
+        let staged = self
+            .comms
+            .pending_attachments
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.source_path.clone());
+        if self.comms.remove_pending_attachment(id)
+            && let Some(path) = staged
+        {
+            crate::paste_staging::PasteStaging::new(&self.data_dir).discard(&path);
+        }
         cx.notify();
     }
 
@@ -9780,18 +9805,11 @@ impl TiApp {
                     ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
                 let id = horsie_core::new_id();
-                let filename = format!("pasted-{}.{ext}", &id[..8]);
-                let attachments_dir = self.data_dir.join("attachments");
-                let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
-                    let p = attachments_dir.join(&filename);
-                    if std::fs::write(&p, bytes).is_ok() {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let filename = crate::paste_staging::PasteStaging::pasted_filename(&id, ext);
+                // Staged outside the attachments tree, for the composer preview only; the bytes
+                // travel inline and the server stores its own copy per session.
+                let source_path = crate::paste_staging::PasteStaging::new(&self.data_dir)
+                    .stage(&id, &filename, bytes);
                 let fallback_bytes = if source_path.is_none() {
                     Some(bytes.to_vec())
                 } else {
@@ -10117,8 +10135,13 @@ impl TiApp {
                 );
             }
             Ok(resp) => {
+                // Delivered: the server holds its own copies, so staged pastes can go.
+                let staging = crate::paste_staging::PasteStaging::new(&self.data_dir);
                 for att in &pending {
                     self.comms.uploaded_attachment_ids.forget(&att.id);
+                    if let Some(path) = &att.source_path {
+                        staging.discard(path);
+                    }
                 }
                 self.comms.clear_ambiguity();
                 let mut delivered_items = Vec::with_capacity(resp.deliveries.len());
@@ -14984,7 +15007,18 @@ impl TiApp {
     }
 
     fn remove_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.pending_attachments.retain(|a| a.id() != id);
+        let staging = crate::paste_staging::PasteStaging::new(&self.data_dir);
+        self.pending_attachments.retain(|a| {
+            if a.id() != id {
+                return true;
+            }
+            if let PendingAttachment::Image(img) = a
+                && let Some(path) = &img.source_path
+            {
+                staging.discard(path);
+            }
+            false
+        });
         cx.notify();
     }
 
@@ -15011,18 +15045,11 @@ impl TiApp {
                     ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
                 let id = horsie_core::new_id();
-                let filename = format!("pasted-{}.{ext}", &id[..8]);
-                let attachments_dir = self.data_dir.join("attachments");
-                let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
-                    let p = attachments_dir.join(&filename);
-                    if std::fs::write(&p, bytes).is_ok() {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let filename = crate::paste_staging::PasteStaging::pasted_filename(&id, ext);
+                // Staged outside the attachments tree, for the composer preview only; the bytes
+                // travel inline and the server stores its own copy per session.
+                let source_path = crate::paste_staging::PasteStaging::new(&self.data_dir)
+                    .stage(&id, &filename, bytes);
                 let img_att = ImageAttachment {
                     id,
                     media_type: media_type.to_string(),
@@ -15447,6 +15474,8 @@ impl TiApp {
         if let Some(run) = self.session_runs.get_mut(session_id) {
             run.pending_messages.retain(|m| m.id != message_id);
         }
+        // The server deletes the Comms mirror of the cancelled message; drop it locally too.
+        self.comms.remove_item(message_id);
         cx.notify();
     }
 
@@ -31764,9 +31793,12 @@ impl TiApp {
             self.switch_space(space_id.clone(), window, cx);
         }
         let original_text = title.trim().to_string();
+        let staging = crate::paste_staging::PasteStaging::new(&self.data_dir);
+        let issue_images_dir = self.data_dir.join("issue-images");
         let image_paths: Vec<PathBuf> = images
             .into_iter()
             .filter_map(|img| img.source_path)
+            .filter_map(|path| staging.promote(&path, &issue_images_dir))
             .collect();
         if original_text.is_empty() && image_paths.is_empty() {
             self.open_issues_view(cx);

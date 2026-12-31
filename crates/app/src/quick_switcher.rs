@@ -936,18 +936,11 @@ impl QuickSwitcherWindow {
                     ImageFormat::Pnm => ("pnm", "image/x-portable-anymap"),
                 };
                 let id = horsie_core::new_id();
-                let filename = format!("pasted-{}.{ext}", &id[..8]);
-                let attachments_dir = self.data_dir.join("attachments");
-                let source_path = if std::fs::create_dir_all(&attachments_dir).is_ok() {
-                    let p = attachments_dir.join(&filename);
-                    if std::fs::write(&p, bytes).is_ok() {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let filename = crate::paste_staging::PasteStaging::pasted_filename(&id, ext);
+                // Staged outside the attachments tree, for the composer preview only; the bytes
+                // travel inline and the server stores its own copy per session.
+                let source_path = crate::paste_staging::PasteStaging::new(&self.data_dir)
+                    .stage(&id, &filename, bytes);
                 let img_att = ImageAttachment {
                     id,
                     media_type: media_type.to_string(),
@@ -969,13 +962,22 @@ impl QuickSwitcherWindow {
         compose_target_for_selection(&self.items, &self.filtered, self.selected)
     }
 
+    fn clear_pasted_images(&mut self) {
+        let staging = crate::paste_staging::PasteStaging::new(&self.data_dir);
+        for img in self.pasted_images.drain(..) {
+            if let Some(path) = img.source_path {
+                staging.discard(&path);
+            }
+        }
+    }
+
     fn enter_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let target = self.selected_compose_target();
         let Some(mode) = try_enter_compose(&mut self.compose_mode, &mut self.vim, target) else {
             return false;
         };
         let placeholder = mode.placeholder();
-        self.pasted_images.clear();
+        self.clear_pasted_images();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder(placeholder, window, cx);
@@ -987,7 +989,7 @@ impl QuickSwitcherWindow {
 
     fn exit_compose_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         exit_compose(&mut self.compose_mode, &mut self.vim);
-        self.pasted_images.clear();
+        self.clear_pasted_images();
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder(
@@ -1379,7 +1381,13 @@ impl Render for QuickSwitcherWindow {
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 if idx < this.pasted_images.len() {
-                                                                    this.pasted_images.remove(idx);
+                                                                    let removed = this.pasted_images.remove(idx);
+                                                                    if let Some(path) = removed.source_path {
+                                                                        crate::paste_staging::PasteStaging::new(
+                                                                            &this.data_dir,
+                                                                        )
+                                                                        .discard(&path);
+                                                                    }
                                                                     cx.notify();
                                                                 }
                                                             },

@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod agy;
 pub mod agy_auth;
+pub mod attachments;
 pub mod background_jobs;
 pub mod claude_code;
 pub mod claude_code_auth;
