@@ -40,31 +40,50 @@ function ts(value?: string): number | undefined {
 
 type Row =
   | { type: "item"; item: SwitcherItem }
-  | { type: "create"; title: string; spaceId: string; spaceName: string };
+  | {
+      type: "create";
+      title: string;
+      spaceId: string;
+      spaceName: string;
+      /** `+ title` rows may be created with Enter; implicit fallback rows are click-only. */
+      explicit: boolean;
+    };
+
+function rowKey(row: Row): string {
+  return row.type === "item" ? row.item.id : `create:${row.explicit ? "explicit" : "implicit"}`;
+}
 
 export function QuickSwitcher() {
   const { api, quickSwitcherOpen, setQuickSwitcherOpen, spaces, userSpaces, botsBySpace } =
     useAppStore();
   const { route, navigate } = useRouter();
   const [query, setQuery] = useState("");
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  // Selection is tracked by row key so rows arriving or reordering don't move the highlight.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [createSpaceId, setCreateSpaceId] = useState<string | null>(null);
   const [remote, setRemote] = useState<RemoteIndex>(EMPTY_INDEX);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  // Load sessions, issues, and pages each time the switcher opens.
+  // Read the current spaces at open time without re-running the load on every store refresh
+  // (the store replaces `userSpaces` on each turn/session/bot event).
+  const userSpacesRef = useRef(userSpaces);
+  userSpacesRef.current = userSpaces;
+
+  // Load sessions, issues, and pages once per open.
   useEffect(() => {
     if (!quickSwitcherOpen) {
       setQuery("");
-      setSelectedIndex(0);
+      setSelectedKey(null);
+      setCreateSpaceId(null);
       setError(null);
       return;
     }
     let cancelled = false;
     setLoading(true);
-    const spaceIds = userSpaces.map((s) => s.id);
+    const spaceIds = userSpacesRef.current.map((s) => s.id);
     void Promise.all([
       api.listSessions().then((r) => r.sessions).catch(() => [] as Session[]),
       Promise.all(
@@ -89,7 +108,7 @@ export function QuickSwitcher() {
     return () => {
       cancelled = true;
     };
-  }, [quickSwitcherOpen, api, userSpaces]);
+  }, [quickSwitcherOpen, api]);
 
   const spaceName = useCallback(
     (id: string) => spaces.find((s) => s.id === id)?.name ?? id,
@@ -174,8 +193,18 @@ export function QuickSwitcher() {
   // Quick-create target: the current space, else the first user space.
   const createSpace = useMemo(() => {
     const routeSpaceId = getRouteSpaceId(route);
-    return userSpaces.find((s) => s.id === routeSpaceId) ?? userSpaces[0];
-  }, [route, userSpaces]);
+    return (
+      userSpaces.find((s) => s.id === createSpaceId) ??
+      userSpaces.find((s) => s.id === routeSpaceId) ??
+      userSpaces[0]
+    );
+  }, [route, userSpaces, createSpaceId]);
+
+  const cycleCreateSpace = (dir: 1 | -1) => {
+    if (userSpaces.length < 2 || !createSpace) return;
+    const i = userSpaces.findIndex((s) => s.id === createSpace.id);
+    setCreateSpaceId(userSpaces[(i + dir + userSpaces.length) % userSpaces.length].id);
+  };
 
   const rows = useMemo<Row[]>(() => {
     const explicitTitle = parseQuickCreateIssue(query);
@@ -188,6 +217,7 @@ export function QuickSwitcher() {
         title,
         spaceId: createSpace.id,
         spaceName: createSpace.name,
+        explicit: explicitTitle !== null,
       };
       if (explicitTitle) out.unshift(row);
       else out.push(row);
@@ -196,8 +226,19 @@ export function QuickSwitcher() {
   }, [items, query, createSpace]);
 
   useEffect(() => {
-    setSelectedIndex(0);
+    setSelectedKey(null);
   }, [query]);
+
+  const selectedIndex = useMemo(() => {
+    if (rows.length === 0) return 0;
+    const idx = selectedKey === null ? -1 : rows.findIndex((r) => rowKey(r) === selectedKey);
+    return idx >= 0 ? idx : 0;
+  }, [rows, selectedKey]);
+
+  const selectIndex = (i: number) => {
+    const row = rows[i];
+    if (row) setSelectedKey(rowKey(row));
+  };
 
   useEffect(() => {
     const el = listRef.current?.querySelector<HTMLElement>(`[data-row-index="${selectedIndex}"]`);
@@ -234,13 +275,22 @@ export function QuickSwitcher() {
       setQuickSwitcherOpen(false);
     } else if (e.key === "ArrowDown" || (e.ctrlKey && e.key === "n")) {
       e.preventDefault();
-      setSelectedIndex((i) => (rows.length === 0 ? 0 : (i + 1) % rows.length));
+      if (rows.length > 0) selectIndex((selectedIndex + 1) % rows.length);
     } else if (e.key === "ArrowUp" || (e.ctrlKey && e.key === "p")) {
       e.preventDefault();
-      setSelectedIndex((i) => (rows.length === 0 ? 0 : (i - 1 + rows.length) % rows.length));
-    } else if (e.key === "Enter") {
+      if (rows.length > 0) selectIndex((selectedIndex - 1 + rows.length) % rows.length);
+    } else if (e.key === "Tab" && rows.some((r) => r.type === "create")) {
+      // Tab / Shift+Tab picks the space a new issue is created in.
       e.preventDefault();
-      if (!creating) void activate(rows[selectedIndex]);
+      cycleCreateSpace(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Enter") {
+      // Ignore Enter that commits an IME composition.
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      const row = rows[selectedIndex];
+      // Only `+ title` creates with Enter, so Enter on a query with no matches never files a stray issue.
+      if (!row || creating || (row.type === "create" && !row.explicit)) return;
+      void activate(row);
     }
   };
 
@@ -305,7 +355,7 @@ export function QuickSwitcher() {
           ) : (
             rows.map((row, idx) => {
               const active = idx === selectedIndex;
-              const key = row.type === "item" ? row.item.id : `create:${row.spaceId}`;
+              const key = rowKey(row);
               return (
                 <button
                   key={key}
@@ -313,7 +363,7 @@ export function QuickSwitcher() {
                   role="option"
                   aria-selected={active}
                   data-row-index={idx}
-                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onMouseEnter={() => selectIndex(idx)}
                   onClick={() => void activate(row)}
                   className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors cursor-pointer ${
                     active
@@ -330,7 +380,9 @@ export function QuickSwitcher() {
                         </span>
                       </span>
                       <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                        in {row.spaceName}
+                        in <span className="font-medium text-[var(--text-primary)]">{row.spaceName}</span>
+                        {userSpaces.length > 1 && " · Tab to change"}
+                        {!row.explicit && " · click to create"}
                       </span>
                     </>
                   ) : (

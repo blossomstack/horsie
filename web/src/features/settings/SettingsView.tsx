@@ -9,6 +9,7 @@ import { ExternalAgentsTab } from "./ExternalAgentsTab";
 import { GeneralTab } from "./GeneralTab";
 import { ProvidersTab } from "./ProvidersTab";
 import { resolveSettingsTab, SETTINGS_TAB_META } from "./settingsLogic";
+import { confirmDiscard, SettingsDirtyProvider, useAnySettingsDirty } from "./dirtyState";
 import { BTN_SECONDARY, InlineBanner } from "./shared";
 import { SpacesTab } from "./SpacesTab";
 import { StatsTab } from "./StatsTab";
@@ -17,9 +18,22 @@ import { StatsTab } from "./StatsTab";
  * Full-width two-column Settings view. `Esc` or `← Back` returns to the view that was open
  * before Settings.
  */
-export function SettingsView({ spaceId, tab }: { spaceId?: string; tab?: SettingsTabId }) {
+export function SettingsView(props: { spaceId?: string; tab?: SettingsTabId }) {
+  return (
+    <SettingsDirtyProvider>
+      <SettingsViewInner {...props} />
+    </SettingsDirtyProvider>
+  );
+}
+
+function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsTabId }) {
   const { api, quickSwitcherOpen, setupWizardOpen, setSetupWizardOpen } = useAppStore();
-  const { navigate, exitSettings } = useRouter();
+  const { navigate, exitSettings: rawExitSettings } = useRouter();
+  const anyDirty = useAnySettingsDirty();
+  // Leaving Settings (Esc / Back) or switching tabs unmounts the forms, so confirm first.
+  const exitSettings = useCallback(() => {
+    if (confirmDiscard(anyDirty)) rawExitSettings();
+  }, [anyDirty, rawExitSettings]);
   const activeTab = resolveSettingsTab(tab, spaceId);
 
   const [settings, setSettings] = useState<FullSettings | null>(null);
@@ -70,6 +84,7 @@ export function SettingsView({ spaceId, tab }: { spaceId?: string; tab?: Setting
   }, [exitSettings, quickSwitcherOpen, setupWizardOpen]);
 
   const selectTab = (next: SettingsTabId) => {
+    if (next === activeTab || !confirmDiscard(anyDirty)) return;
     navigate({ kind: "settings", spaceId, tab: next }, { replace: true });
   };
 

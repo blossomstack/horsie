@@ -21,6 +21,7 @@ import {
   type StartSignInResponse,
 } from "../../api/settings";
 import { useAppStore } from "../../state";
+import { useReportDirty } from "./dirtyState";
 import {
   EXTERNAL_RUNTIMES,
   mergeModels,
@@ -83,6 +84,7 @@ export function ExternalAgentsTab({
 
   const baseline = normalizeExternalAgents(settings.externalAgents);
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
+  useReportDirty(dirty);
 
   const onSave = async () => {
     setSaving(true);
@@ -372,12 +374,13 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
               type="button"
               className={BTN_SECONDARY}
               disabled={busy}
-              onClick={() =>
+              onClick={() => {
+                if (!window.confirm(`Sign out of ${label}? Turns using it will fail until you sign in again.`)) return;
                 void wrap(async () => {
                   await ops.signOut();
                   await refresh();
-                })
-              }
+                });
+              }}
             >
               <LogOut className="h-3.5 w-3.5" /> Sign out
             </button>

@@ -8,6 +8,7 @@ import {
   type SecretPolicy,
 } from "../../api/settings";
 import { useAppStore } from "../../state";
+import { useReportDirty } from "./dirtyState";
 import { buildAdvancedUpdate, createAdvancedDraft, type AdvancedDraft } from "./settingsLogic";
 import {
   FieldLabel,
@@ -53,7 +54,6 @@ function ProviderModelFields({
           {providers.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name}
-              {p.configured ? "" : " (not configured)"}
             </option>
           ))}
           {providerId && !providers.some((p) => p.id === providerId) && (
@@ -110,6 +110,7 @@ export function AdvancedTab({
 
   const baseline = createAdvancedDraft(settings);
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
+  useReportDirty(dirty);
 
   const onSave = async () => {
     setError(null);

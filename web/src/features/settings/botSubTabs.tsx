@@ -18,6 +18,7 @@ import {
   Upload,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
+import { confirmDiscard, useReportDirty } from "./dirtyState";
 import remarkGfm from "remark-gfm";
 import type { AgentTarget, Bot, ProviderInfo, ThinkingLevel } from "../../api";
 import {
@@ -96,6 +97,41 @@ export function createBotGeneralDraft(bot: Bot): BotGeneralDraft {
   };
 }
 
+function sameTarget(a?: AgentTarget, b?: AgentTarget): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+export function isBotGeneralDraftDirty(draft: BotGeneralDraft, bot: Bot): boolean {
+  if (draft.botId !== bot.id) return false;
+  return (
+    draft.name.trim() !== bot.name ||
+    draft.icon !== bot.icon ||
+    !sameTarget(draft.target, bot.target) ||
+    draft.thinkingLevel !== bot.thinkingLevel ||
+    draft.autoCompactThreshold !== bot.autoCompactThreshold
+  );
+}
+
+/**
+ * Applies a server-side bot update (avatar, pause/resume, refresh) to a draft without losing
+ * edits: fields the user hasn't touched (still equal to `prev`) take the new value, edited
+ * fields are kept.
+ */
+export function rebaseBotGeneralDraft(draft: BotGeneralDraft, prev: Bot, next: Bot): BotGeneralDraft {
+  if (draft.botId !== next.id) return createBotGeneralDraft(next);
+  return {
+    botId: next.id,
+    name: draft.name === prev.name ? next.name : draft.name,
+    icon: draft.icon === prev.icon ? next.icon : draft.icon,
+    target: sameTarget(draft.target, prev.target) ? next.target : draft.target,
+    thinkingLevel: draft.thinkingLevel === prev.thinkingLevel ? next.thinkingLevel : draft.thinkingLevel,
+    autoCompactThreshold:
+      draft.autoCompactThreshold === prev.autoCompactThreshold
+        ? next.autoCompactThreshold
+        : draft.autoCompactThreshold,
+  };
+}
+
 export function BotGeneralSubTab({
   bot,
   draft,
@@ -123,12 +159,8 @@ export function BotGeneralSubTab({
   // Guard: never render mismatched draft for a different botId
   const scopedDraft = draft.botId === bot.id ? draft : createBotGeneralDraft(bot);
 
-  const dirty =
-    scopedDraft.name.trim() !== bot.name ||
-    scopedDraft.icon !== bot.icon ||
-    JSON.stringify(scopedDraft.target ?? null) !== JSON.stringify(bot.target ?? null) ||
-    scopedDraft.thinkingLevel !== bot.thinkingLevel ||
-    scopedDraft.autoCompactThreshold !== bot.autoCompactThreshold;
+  // Dirty state is reported by BotsTab, which owns the draft across sub-tab switches.
+  const dirty = isBotGeneralDraftDirty(scopedDraft, bot);
 
   const handleSave = async () => {
     if (saving) return;
@@ -455,6 +487,7 @@ export function BotInstructionsSubTab({ bot }: { bot: Bot }) {
   }, [api, bot.id]);
 
   const dirty = draft !== loaded;
+  useReportDirty(dirty);
 
   const handleSave = async () => {
     if (saving) return;
@@ -653,6 +686,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
 
   const tree = useMemo(() => buildMemoryTree(files), [files]);
   const dirty = selectedPath !== null && draftContent !== loadedContent;
+  useReportDirty(dirty);
 
   const handleSave = async () => {
     if (!selectedPath || saving) return;
@@ -674,6 +708,8 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
   const handleCreateFile = async () => {
     let p = newPath.trim().replace(/^\/+/, "");
     if (!p) return;
+    // Creating a file selects it, which would drop the open file's unsaved draft.
+    if (!confirmDiscard(dirty)) return;
     if (!p.endsWith(".md")) p = `${p}.md`;
     setSaving(true);
     setError(null);
@@ -691,6 +727,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
   };
 
   const handleDeleteFile = async (path: string) => {
+    if (!window.confirm(`Delete memory file “${path}”? This cannot be undone.`)) return;
     setSaving(true);
     setError(null);
     try {
@@ -734,7 +771,10 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
         <button
           key={node.path}
           type="button"
-          onClick={() => setSelectedPath(node.path)}
+          onClick={() => {
+            if (node.path === selectedPath || !confirmDiscard(dirty)) return;
+            setSelectedPath(node.path);
+          }}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
           className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[12px] transition-colors cursor-pointer ${
             active
@@ -1187,6 +1227,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
     (severity !== loaded.immediateMinSeverity ||
       digestSecs !== loaded.digestIntervalSecs ||
       JSON.stringify(mutedTypes) !== JSON.stringify(loaded.mutedEventTypes));
+  useReportDirty(dirty);
 
   const handleSave = async () => {
     if (saving) return;
@@ -1328,7 +1369,15 @@ function formatScheduleKind(task: ScheduledTask): string {
     case "Interval":
       return `Every ${task.kind.value.intervalSecs}s`;
     case "Cron":
-      return `Cron: ${task.kind.value.expr} (${task.kind.value.timezone})`;
+      return `Cron: ${task.kind.value.expr} (${task.kind.value.timezone.toLowerCase() === "utc" ? "UTC" : "server time"})`;
+  }
+}
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "an unknown timezone";
+  } catch {
+    return "an unknown timezone";
   }
 }
 
@@ -1412,6 +1461,9 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
   };
 
   const handleCancel = async (taskId: string) => {
+    const task = schedules.find((s) => s.id === taskId);
+    const what = task?.label || task?.prompt.slice(0, 60) || "this schedule";
+    if (!window.confirm(`Cancel “${what}”? It will stop running and be removed.`)) return;
     setBusy(true);
     setError(null);
     try {
@@ -1483,13 +1535,16 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
                     className={`${INPUT_CLASS} font-mono`}
                   />
                 </FieldLabel>
-                <FieldLabel label="Timezone">
+                <FieldLabel
+                  label="Timezone"
+                  hint={`The server evaluates cron in its own clock or UTC; your browser is on ${browserTimeZone()}.`}
+                >
                   <select
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value as "local" | "utc")}
                     className={SELECT_CLASS}
                   >
-                    <option value="local">Local</option>
+                    <option value="local">Server local time</option>
                     <option value="utc">UTC</option>
                   </select>
                 </FieldLabel>

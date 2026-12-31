@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, FolderOpen, Monitor, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import type { AgentTarget, ProviderInfo, Space, ThinkingLevel } from "../../api";
 import {
@@ -6,6 +6,7 @@ import {
   type FullSettings,
 } from "../../api/settings";
 import { useAppStore } from "../../state";
+import { confirmDiscard, useReportDirty } from "./dirtyState";
 import {
   BTN_DANGER,
   BTN_PRIMARY,
@@ -74,8 +75,24 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
+  // The space the form was last synced from. The app store refreshes `spaces` (new objects) on
+  // every turn/session/bot event, so only overwrite the form when the selected space id changes
+  // or when the form still matches what it was last synced from (i.e. no unsaved edits).
+  const syncedSpaceRef = useRef<Space | undefined>(undefined);
   useEffect(() => {
     if (!selectedSpace) return;
+    const prev = syncedSpaceRef.current;
+    const sameSpace = prev?.id === selectedSpace.id;
+    const formMatchesPrev =
+      prev !== undefined &&
+      name === prev.name &&
+      JSON.stringify(tags) === JSON.stringify(prev.tags ?? []) &&
+      JSON.stringify(defaultTarget ?? null) === JSON.stringify(prev.defaultTarget ?? null) &&
+      defaultThinking === (prev.defaultThinkingLevel ?? "") &&
+      ccEnabled === prev.computerControlEnabled &&
+      JSON.stringify(ccAllowedApps) === JSON.stringify(prev.computerControlAllowedApps ?? []);
+    syncedSpaceRef.current = selectedSpace;
+    if (sameSpace && !formMatchesPrev) return; // keep unsaved edits
     setFormSpaceId(selectedSpace.id);
     setName(selectedSpace.name);
     setTags(selectedSpace.tags ?? []);
@@ -83,9 +100,12 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
     setDefaultThinking(selectedSpace.defaultThinkingLevel ?? "");
     setCcEnabled(selectedSpace.computerControlEnabled);
     setCcAllowedApps(selectedSpace.computerControlAllowedApps ?? []);
-    setConfirmDelete(false);
-    setError(null);
-    setSavedMsg(null);
+    if (!sameSpace) {
+      setConfirmDelete(false);
+      setError(null);
+      setSavedMsg(null);
+    }
+    // Form values are read here, not tracked: only a new `selectedSpace` should trigger a sync.
   }, [selectedSpace]);
 
   const dirty = useMemo(() => {
@@ -99,6 +119,7 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
       JSON.stringify(ccAllowedApps) !== JSON.stringify(selectedSpace.computerControlAllowedApps ?? [])
     );
   }, [selectedSpace, formSpaceId, name, tags, defaultTarget, defaultThinking, ccEnabled, ccAllowedApps]);
+  useReportDirty(dirty);
 
   const handleRevert = () => {
     if (!selectedSpace) return;
@@ -270,7 +291,10 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
             <button
               key={s.id}
               type="button"
-              onClick={() => setSelectedSpaceId(s.id)}
+              onClick={() => {
+                if (s.id !== selectedSpaceId && !confirmDiscard(dirty)) return;
+                setSelectedSpaceId(s.id);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                 active
                   ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"

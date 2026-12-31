@@ -203,7 +203,7 @@ function makeFetch(patches: unknown[]) {
     if (url.endsWith("/api/v1/sessions")) return json({ sessions: [] });
     if (url.includes("/api/v1/user-inbox")) return json({ openCount: 0, items: [] });
     if (url.endsWith("/api/v1/providers")) {
-      return json({ providers: [{ id: "anthropic", name: "Anthropic", models: [], configured: true }] });
+      return json({ providers: [{ id: "anthropic", name: "Anthropic", models: [] }] });
     }
     if (url.endsWith("/api/v1/settings")) {
       if (init?.method === "PATCH") {

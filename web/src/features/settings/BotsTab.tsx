@@ -13,8 +13,11 @@ import {
   BotPluginsMcpSubTab,
   BotSchedulesSubTab,
   createBotGeneralDraft,
+  isBotGeneralDraftDirty,
+  rebaseBotGeneralDraft,
   type BotGeneralDraft,
 } from "./botSubTabs";
+import { confirmDiscard, SettingsDirtyProvider, useReportDirty } from "./dirtyState";
 import { BTN_SECONDARY, InlineBanner, SettingsPageHeader, StatusBadge } from "./shared";
 
 export const BOT_SUB_TABS = [
@@ -56,6 +59,8 @@ export function BotsTab({
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<BotSubTabId>("general");
   const [draft, setDraft] = useState<BotGeneralDraft | null>(null);
+  // Unsaved edits inside the mounted sub-tab (instructions, memory, inbox, …).
+  const [panelDirty, setPanelDirty] = useState(false);
 
   const spaceNames = useMemo(
     () => Object.fromEntries(spaces.map((s) => [s.id, s.name])),
@@ -98,10 +103,20 @@ export function BotsTab({
     if (selected && draft?.botId !== selected.id) setDraft(createBotGeneralDraft(selected));
   }, [selected, draft]);
 
+  const generalDirty = Boolean(selected && draft && isBotGeneralDraftDirty(draft, selected));
+  useReportDirty(generalDirty);
+
+  // Avatar / pause / resume return a fresh bot: update the list but keep fields the user edited.
   const onBotUpdated = (next: Bot) => {
-    setBots((prev) => prev.map((b) => (b.id === next.id ? next : b)));
-    setDraft(createBotGeneralDraft(next));
+    const prev = bots.find((b) => b.id === next.id);
+    setBots((list) => list.map((b) => (b.id === next.id ? next : b)));
+    setDraft((d) => (d && prev ? rebaseBotGeneralDraft(d, prev, next) : createBotGeneralDraft(next)));
     void refreshAll().catch(() => {});
+  };
+
+  const selectSubTab = (next: BotSubTabId) => {
+    if (next === subTab || !confirmDiscard(panelDirty)) return;
+    setSubTab(next);
   };
 
   return (
@@ -136,6 +151,8 @@ export function BotsTab({
                 type="button"
                 aria-current={active ? "true" : undefined}
                 onClick={() => {
+                  if (bot.id === selectedBotId) return;
+                  if (!confirmDiscard(panelDirty || generalDirty)) return;
                   setSelectedBotId(bot.id);
                   setSubTab("general");
                 }}
@@ -175,7 +192,7 @@ export function BotsTab({
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    onClick={() => setSubTab(t.id)}
+                    onClick={() => selectSubTab(t.id)}
                     className={`-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-[12.5px] font-medium transition-colors cursor-pointer ${
                       active
                         ? "border-[var(--accent)] text-[var(--text-primary)]"
@@ -188,7 +205,8 @@ export function BotsTab({
               })}
             </div>
 
-            <div role="tabpanel" key={`${selected.id}:${subTab}`}>
+            <SettingsDirtyProvider key={`${selected.id}:${subTab}`} onDirtyChange={setPanelDirty}>
+            <div role="tabpanel">
               {subTab === "general" && (
                 <BotGeneralSubTab
                   bot={selected}
@@ -205,6 +223,7 @@ export function BotsTab({
               {subTab === "inbox" && <BotInboxSubTab bot={selected} />}
               {subTab === "schedules" && <BotSchedulesSubTab bot={selected} />}
             </div>
+            </SettingsDirtyProvider>
           </div>
         )}
         {!loading && sorted.length === 0 && !error && (

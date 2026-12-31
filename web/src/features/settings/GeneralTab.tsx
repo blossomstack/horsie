@@ -7,6 +7,7 @@ import {
   type UpdateSettingsRequest,
 } from "../../api/settings";
 import { useAppStore, useTheme, type ThemePreference } from "../../state";
+import { useReportDirty } from "./dirtyState";
 import {
   BTN_SECONDARY,
   FieldLabel,
@@ -73,6 +74,7 @@ export function GeneralTab({
     thinkingLevel !== settings.thinkingLevel ||
     permissionMode !== settings.permissionMode ||
     rootBotAutonomy !== (settings.rootBotAutonomy === "full" ? "full" : "confirm");
+  useReportDirty(dirty);
 
   const handleRevert = () => {
     setDefaultTarget(settings.defaultTarget);

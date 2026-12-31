@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { KeyRound, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, X } from "lucide-react";
 import {
   addProviderModel,
@@ -13,6 +13,7 @@ import {
   type UpdateProviderConfigRequest,
 } from "../../api/settings";
 import { useAppStore } from "../../state";
+import { useReportDirty } from "./dirtyState";
 import {
   BTN_DANGER,
   BTN_PRIMARY,
@@ -44,6 +45,29 @@ export function createProviderDraft(p: ProviderConfig): ProviderDraft {
     projectId: p.projectId ?? "",
     location: p.location ?? "",
     includeThoughts: p.includeThoughts ?? false,
+  };
+}
+
+/**
+ * Applies a provider refresh (e.g. after adding/removing a model) without losing edits: fields
+ * still equal to the previous server value take the new one; typed values, including an unsaved
+ * API key, are kept.
+ */
+export function rebaseProviderDraft(
+  draft: ProviderDraft,
+  prev: ProviderConfig,
+  next: ProviderConfig,
+): ProviderDraft {
+  const base = createProviderDraft(prev);
+  const fresh = createProviderDraft(next);
+  return {
+    name: draft.name === base.name ? fresh.name : draft.name,
+    baseUrl: draft.baseUrl === base.baseUrl ? fresh.baseUrl : draft.baseUrl,
+    apiKey: draft.apiKey,
+    projectId: draft.projectId === base.projectId ? fresh.projectId : draft.projectId,
+    location: draft.location === base.location ? fresh.location : draft.location,
+    includeThoughts:
+      draft.includeThoughts === base.includeThoughts ? fresh.includeThoughts : draft.includeThoughts,
   };
 }
 
@@ -164,11 +188,15 @@ function ProviderCard({
   const [newModel, setNewModel] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
 
+  const prevProviderRef = useRef(provider);
   useEffect(() => {
-    setDraft(createProviderDraft(provider));
+    const prev = prevProviderRef.current;
+    prevProviderRef.current = provider;
+    if (prev !== provider) setDraft((d) => rebaseProviderDraft(d, prev, provider));
   }, [provider]);
 
   const update = buildProviderUpdate(provider, draft);
+  useReportDirty(update !== null);
   const idp = `provider-${provider.id}`;
 
   const run = async <T,>(kind: typeof busy, fn: () => Promise<T>): Promise<T | undefined> => {
@@ -192,6 +220,8 @@ function ProviderCard({
     setNotice(null);
     try {
       const next = await updateProviderConfig(api, provider.id, update);
+      prevProviderRef.current = next; // saved: start fresh from the server's values
+      setDraft(createProviderDraft(next));
       onUpdated(next);
       setNotice("Saved");
     } catch (e) {
