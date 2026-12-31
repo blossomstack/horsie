@@ -7,6 +7,8 @@
 
 An open-source, local-first multi-space AI agent workbench built in Rust with [GPUI](https://gpui.rs) — plus a native iOS companion app — by [BlossomStack](https://horsie.dev).
 
+![Horsie desktop app: spaces rail, space sidebar, and a coding session](docs/images/hero.png)
+
 Horsie is free and [MIT-licensed](LICENSE). Your sessions, memory, workspaces, and API keys stay local on your machine under `~/.horsie`.
 
 > **iOS Companion:** Free; source not yet public; not available yet.
