@@ -160,6 +160,7 @@ See [docs/providers.md](docs/providers.md) for setup details, local servers (Oll
 - [Getting Started](docs/getting-started.md) — Setup Wizard, 3-column Desktop UI, first Space workflow, and opt-in Phone / Remote Access.
 - [Installing Horsie](docs/install.md) — Downloads, SHA-256 verification, macOS Gatekeeper, updating, and uninstalling.
 - [Headless Server](docs/server.md) — Running `horsie-server` on Linux/macOS, CLI flags, bearer auth, `GET /api/v1/health`, and the browser Web UI (sign-in, shortcuts, bundling, dev workflow, E2E).
+- [Windows Security](docs/windows-security.md) — Which Git Bash Horsie trusts (Program Files or `git-bash-path`), what the Windows gate blocks, and the remaining risk.
 - [Providers & Runtimes](docs/providers.md) — Anthropic, OpenAI/Ollama/oMLX/llama.cpp, Vertex, Demo, and external CLIs (`claude_code`, `agy`, `pi`).
 - [Troubleshooting](docs/troubleshooting.md) — Gatekeeper, CLI/provider auth, remote listener errors, and `~/.horsie/` data & logs.
 - [Self-Development](docs/self-development.md) — Isolated test instances and safe local restart workflows.

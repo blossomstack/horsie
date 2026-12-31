@@ -1798,6 +1798,40 @@ fn evaluate_regular_session_bash_inner(
             }
         }
 
+        // Windows (N5): after `cd "$X"` the cwd is unknown, so a read of a cwd-relative path,
+        // a `\`-rooted one (cwd drive) or a `C:name` (cwd) could be anywhere, including another
+        // bot's `bin/`: it needs approval.
+        if cfg!(windows) && stmt_unknown_cwd && !is_mutating {
+            let cwd_dependent = |w: &str| {
+                let b = w.as_bytes();
+                let drive_absolute = b.len() >= 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && matches!(b[2], b'\\' | b'/');
+                !(w.is_empty()
+                    || w.starts_with('-')
+                    || w.starts_with('/')
+                    || w.starts_with('~')
+                    || w.starts_with(r"\\")
+                    || drive_absolute)
+            };
+            let reads_relative = match &analyzed_stages {
+                None => true,
+                Some(stages) => stages.iter().any(|st| {
+                    let args = st.parsed.words.iter().skip_while(|w| parse_var_assignment(w).is_some()).skip(1);
+                    args.map(|w| w.text.as_str())
+                        .chain(st.parsed.redirs.iter().filter(|r| !r.is_fd_dup).map(|r| r.target.as_str()))
+                        .any(cwd_dependent)
+                }),
+            };
+            if reads_relative {
+                return GateDecision::RequireApproval(
+                    "Cannot verify the working directory after an ambiguous `cd` (`cd \"$X\"`, `cd -`, `popd`), so reading cwd-relative, `\\`-rooted or `C:name` paths requires explicit user approval."
+                        .to_string(),
+                );
+            }
+        }
+
         if !is_mutating {
             continue;
         }
@@ -6664,36 +6698,54 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o700, "pre_tool_use.sh must be created with mode 0700");
 
-            // Simulate a post-curl failure (curl succeeds, but `tail` exits 1):
-            // the EXIT trap must force exit code 2 (fail-closed), never 1 (fail-open).
+            // The script runs the curl it was built with (#HorsieDev/214 F4), so each stub is
+            // baked in with `build_hook_script(.., Some(stub))`. Only a clean `200` allows;
+            // anything else (an error code, a malformed response, curl dying) exits 2, never 1.
             let stub_bin = dir.join("stub-bin");
             std::fs::create_dir_all(&stub_bin).unwrap();
-            write_file_with_mode(
-                &stub_bin.join("curl"),
-                b"#!/bin/sh\nprintf 'ok\\n200'\nexit 0\n",
-                0o700,
-            )
-            .unwrap();
-            write_file_with_mode(&stub_bin.join("tail"), b"#!/bin/sh\nexit 1\n", 0o700).unwrap();
-
-            let mut child = tokio::process::Command::new(&script_path)
-                .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn script with failing tail");
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(b"{}").await.unwrap();
-                drop(stdin);
+            for (name, body, expected) in [
+                ("allow", "printf 'ok\\n200'\nexit 0", 0),
+                ("deny", "printf 'denied by gate\\n403'\nexit 0", 2),
+                ("malformed", "printf 'garbage-without-a-status-line'\nexit 0", 2),
+                ("killed", "kill -9 $$", 2),
+                ("exit-1", "exit 1", 2),
+            ] {
+                let stub = stub_bin.join(format!("curl-{name}"));
+                write_file_with_mode(
+                    &stub,
+                    format!("#!/bin/sh\ncat >/dev/null\n{body}\n").as_bytes(),
+                    0o700,
+                )
+                .unwrap();
+                let script = build_hook_script(
+                    "http://127.0.0.1:9/hook/pre-tool-use",
+                    "test-token",
+                    Some(&stub),
+                );
+                let stub_script = stub_bin.join(format!("hook-{name}.sh"));
+                write_file_with_mode(&stub_script, script.as_bytes(), 0o700).unwrap();
+                let mut child = tokio::process::Command::new(&stub_script)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn hook script");
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(b"{}").await.unwrap();
+                    drop(stdin);
+                }
+                let out = child.wait_with_output().await.expect("wait script");
+                assert_eq!(
+                    out.status.code(),
+                    Some(expected),
+                    "curl stub `{name}` must exit {expected} (fail-closed), got {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if name == "deny" {
+                    assert!(String::from_utf8_lossy(&out.stderr).contains("denied by gate"));
+                }
             }
-            let out = child.wait_with_output().await.expect("wait script");
-            assert_eq!(
-                out.status.code(),
-                Some(2),
-                "post-curl failure must still exit 2 (fail-closed), got {:?}",
-                out.status.code()
-            );
         }
 
         drop(plugin_dir);
