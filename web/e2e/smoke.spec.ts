@@ -113,7 +113,9 @@ test("web UI smoke walkthrough", async ({ page }, testInfo) => {
     const body = `Status update from e2e ${suffix}`;
     await box.fill(`@API ${body}`);
     await box.press("Enter");
-    await expect(main.getByText(body)).toBeVisible();
+    // Exact match: while sending, the (disabled) composer still holds "@API <body>".
+    await expect(main.getByText(body, { exact: true })).toBeVisible();
+    await expect(box).toHaveValue("");
     await snap("comms");
   });
 
