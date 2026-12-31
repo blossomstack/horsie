@@ -1,6 +1,7 @@
 use crate::error::ServerError;
 use axum::extract::{Request, State};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::http::{HeaderMap, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub const SERVER_TOKEN_FILENAME: &str = "server.token";
+pub const SESSION_COOKIE_NAME: &str = "horsie_session";
 
 /// Resolved authentication policy for `ti-server`.
 #[derive(Debug, Clone)]
@@ -83,11 +85,50 @@ impl AuthConfig {
             token_file: Some(token_path),
         })
     }
+
+    /// Returns `true` when `candidate` matches the configured token using constant-time equality.
+    /// When auth is disabled (`self.token` is `None`), always returns `true`.
+    pub fn verify_token(&self, candidate: &str) -> bool {
+        let Some(expected) = self.token.as_deref() else {
+            return true;
+        };
+        constant_time_eq(candidate.as_bytes(), expected.as_bytes())
+    }
+
+    /// Returns `true` if the request carries valid credentials (or if auth is disabled).
+    pub fn is_request_authenticated(&self, headers: &HeaderMap, query: Option<&str>) -> bool {
+        let Some(expected) = self.token.as_deref() else {
+            return true;
+        };
+        match extract_token_from_headers(headers, query) {
+            Some(ref tok) => constant_time_eq(tok.as_bytes(), expected.as_bytes()),
+            None => false,
+        }
+    }
 }
 
-/// Extracts bearer token from `Authorization: Bearer <token>` header or `?token=<token>` query param.
-fn extract_token(req: &Request) -> Option<String> {
-    if let Some(header_val) = req.headers().get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+/// Returns `true` if the request arrived over HTTPS (directly or via `X-Forwarded-Proto: https`).
+pub fn is_https_request(headers: &HeaderMap, uri: &Uri) -> bool {
+    if uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = proto.split(',').next() {
+            if first.trim().eq_ignore_ascii_case("https") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts bearer token from `Authorization: Bearer <token>`, `Cookie: horsie_session=<token>`,
+/// or `?token=<token>` query param.
+pub(crate) fn extract_token_from_headers(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(header_val) = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok()) {
         if let Some(bearer) = header_val
             .strip_prefix("Bearer ")
             .or_else(|| header_val.strip_prefix("bearer "))
@@ -99,7 +140,22 @@ fn extract_token(req: &Request) -> Option<String> {
         }
     }
 
-    if let Some(query) = req.uri().query() {
+    for cookie_header in headers.get_all(COOKIE) {
+        if let Ok(raw) = cookie_header.to_str() {
+            for pair in raw.split(';') {
+                if let Some((k, v)) = pair.trim().split_once('=') {
+                    if k.trim() == SESSION_COOKIE_NAME {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(query) = query {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k == "token" && !v.is_empty() {
@@ -112,8 +168,12 @@ fn extract_token(req: &Request) -> Option<String> {
     None
 }
 
+fn extract_token(req: &Request) -> Option<String> {
+    extract_token_from_headers(req.headers(), req.uri().query())
+}
+
 /// Constant-time-ish byte equality check to avoid trivial timing leaks.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

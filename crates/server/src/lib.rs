@@ -22,6 +22,7 @@ pub mod ti_secrets_tool;
 pub mod ti_tools;
 pub mod ti_user_inbox_tool;
 pub mod titles;
+pub mod web_ui;
 
 use crate::auth::AuthConfig;
 use crate::routes::build_router;

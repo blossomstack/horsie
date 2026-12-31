@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod bots;
 pub mod comms;
 pub mod events;
@@ -13,18 +14,31 @@ pub mod spaces;
 pub mod user_inbox;
 
 use crate::auth::{AuthConfig, bearer_auth_middleware};
+use crate::error::ServerError;
 use crate::runtime::ServerState;
+use crate::web_ui;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::handler::Handler;
 use axum::middleware;
-use axum::routing::{delete, get, post, put};
+use axum::response::IntoResponse;
+use axum::routing::{any, delete, get, post, put};
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+async fn api_not_found() -> impl IntoResponse {
+    ServerError::not_found("API endpoint not found")
+}
+
 pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
-    let api_v1 = Router::new()
+    let public_api_v1 = Router::new()
+        .route("/auth/status", get(auth::get_auth_status))
+        .route("/auth/session", post(auth::create_auth_session))
+        .route("/auth/logout", post(auth::clear_auth_session))
+        .with_state(auth.clone());
+
+    let protected_api_v1 = Router::new()
         // 1. Health & Server Info
         .route("/health", get(health::get_health))
         // 2. Spaces & Stats
@@ -358,11 +372,18 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/secrets/policies/{alias}",
             put(secrets::upsert_secret_policy).delete(secrets::delete_secret_policy),
         )
-        .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware));
+        .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware))
+        .with_state(state);
+
+    let api_v1 = public_api_v1
+        .merge(protected_api_v1)
+        .fallback(api_not_found);
 
     Router::new()
         .nest("/api/v1", api_v1)
-        .with_state(state)
+        .route("/api", any(api_not_found))
+        .route("/api/{*path}", any(api_not_found))
+        .fallback(web_ui::serve_web_ui)
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
