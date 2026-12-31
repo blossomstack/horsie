@@ -191,6 +191,13 @@ export function removePendingMessage(
   );
 }
 
+export function sanitizeHeaderFilename(filename: string): string {
+  // Fetch Headers require ISO-8859-1 (ByteString); restrict to printable ASCII
+  // so Unicode filenames (e.g. macOS screenshots, CJK, emoji) never throw TypeError.
+  const sanitized = filename.replace(/[^\x20-\x7E]/g, "_").trim();
+  return sanitized || "attachment";
+}
+
 export function uploadSessionAttachment(
   client: HorsieApiClient,
   sessionId: string,
@@ -205,7 +212,7 @@ export function uploadSessionAttachment(
       method: "POST",
       headers: {
         "Content-Type": contentType,
-        "X-Filename": filename,
+        "X-Filename": sanitizeHeaderFilename(filename),
       },
       body: file,
       signal,

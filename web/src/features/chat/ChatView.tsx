@@ -96,7 +96,11 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
       return undefined;
     }
     if (mode === "maintainer" && spaceId) {
-      return activeSpaceView?.bots[0]?.bot ?? botsBySpace[spaceId];
+      const spaceBot =
+        activeSpaceView?.activeSpaceId === spaceId
+          ? activeSpaceView.bots[0]?.bot
+          : undefined;
+      return spaceBot ?? botsBySpace[spaceId];
     }
     return undefined;
   }, [mode, spaceId, activeSpaceView, rootSpace, botsBySpace]);
@@ -131,10 +135,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   // Controls & panels state
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(
-    activeBot?.thinkingLevel ?? activeSpaceView?.settings.defaultThinkingLevel ?? "Medium",
+    activeBot?.thinkingLevel ?? activeSpaceView?.settings?.defaultThinkingLevel ?? "Medium",
   );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    activeSpaceView?.settings.permissionMode ?? "Ask",
+    activeSpaceView?.settings?.permissionMode ?? "Ask",
   );
   const [externalRuntimes, setExternalRuntimes] = useState<RuntimeProbeInfo[]>([]);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
@@ -147,17 +151,20 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
   const [showJumpToLatest, setShowJumpToLatest] = useState<boolean>(false);
 
   // Refs for race-free async operations
+  const activeSessionIdRef = useRef<string | null>(resolvedSessionId);
+  activeSessionIdRef.current = resolvedSessionId;
   const loadGenRef = useRef<number>(0);
-  const sendingRef = useRef<boolean>(false);
+  const refreshControllersRef = useRef<Set<AbortController>>(new Set());
+  const sendingSessionsRef = useRef<Set<string>>(new Set());
   const attachmentsRef = useRef<PendingAttachment[]>(attachments);
   attachmentsRef.current = attachments;
 
   // Sync permission mode from space settings
   useEffect(() => {
-    if (activeSpaceView?.settings.permissionMode) {
+    if (activeSpaceView?.settings?.permissionMode) {
       setPermissionMode(activeSpaceView.settings.permissionMode);
     }
-  }, [activeSpaceView?.settings.permissionMode]);
+  }, [activeSpaceView?.settings?.permissionMode]);
 
   useEffect(() => {
     if (activeBot?.thinkingLevel) {
@@ -193,6 +200,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
   useEffect(() => {
     setDraft(resolvedSessionId ? readDraft(resolvedSessionId) : "");
     setSendError(null);
+    setIsSending(
+      resolvedSessionId ? sendingSessionsRef.current.has(resolvedSessionId) : false,
+    );
+    setLoadingOlder(false);
     setAttachments((prev) => {
       for (const att of prev) {
         if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
@@ -213,10 +224,22 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     [resolvedSessionId],
   );
 
-  // Load session view with abort & generation guard
+  // Load session view with abort, generation, and active-session guards
   const refreshSession = useCallback(
     async (sid: string, options?: { silent?: boolean; signal?: AbortSignal }) => {
+      if (activeSessionIdRef.current !== sid) return;
       const gen = ++loadGenRef.current;
+      const controller = new AbortController();
+      refreshControllersRef.current.add(controller);
+      const onExternalAbort = () => controller.abort();
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          controller.abort();
+        } else {
+          options.signal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
       if (!options?.silent) {
         setInitialLoading(true);
       }
@@ -224,17 +247,25 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
       try {
         const view = await fetchSessionView(api, sid, {
           limit: PAGE_LIMIT,
-          signal: options?.signal,
+          signal: controller.signal,
         });
-        if (options?.signal?.aborted) return;
-        setTranscript((prev) => reconcileSessionView(prev, view, gen));
+        if (controller.signal.aborted || activeSessionIdRef.current !== sid) return;
+        setTranscript((prev) =>
+          prev.sessionId === sid ? reconcileSessionView(prev, view, gen) : prev,
+        );
       } catch (err) {
-        if (options?.signal?.aborted) return;
+        if (controller.signal.aborted || activeSessionIdRef.current !== sid) return;
         if (!options?.silent) {
           setLoadError(err instanceof Error ? err.message : "Failed to load session");
         }
       } finally {
-        if (!options?.signal?.aborted && !options?.silent) {
+        refreshControllersRef.current.delete(controller);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+        if (
+          !controller.signal.aborted &&
+          !options?.silent &&
+          activeSessionIdRef.current === sid
+        ) {
           setInitialLoading(false);
         }
       }
@@ -244,6 +275,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   useEffect(() => {
     if (!resolvedSessionId) {
+      for (const ctrl of refreshControllersRef.current) {
+        ctrl.abort();
+      }
+      refreshControllersRef.current.clear();
       setTranscript(createInitialTranscriptState(null));
       setInitialLoading(false);
       setLoadError(null);
@@ -262,6 +297,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
     return () => {
       controller.abort();
+      for (const ctrl of refreshControllersRef.current) {
+        ctrl.abort();
+      }
+      refreshControllersRef.current.clear();
     };
   }, [resolvedSessionId, refreshSession]);
 
@@ -335,21 +374,23 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   // Load earlier messages (pagination)
   const handleLoadEarlier = useCallback(async () => {
-    if (!resolvedSessionId || !transcript.oldestMessageId || loadingOlder) return;
+    const targetSessionId = resolvedSessionId;
+    if (!targetSessionId || !transcript.oldestMessageId || loadingOlder) return;
     const el = scrollContainerRef.current;
     const prevScrollHeight = el?.scrollHeight ?? 0;
     const prevScrollTop = el?.scrollTop ?? 0;
 
     setLoadingOlder(true);
     try {
-      const olderView = await fetchSessionView(api, resolvedSessionId, {
+      const olderView = await fetchSessionView(api, targetSessionId, {
         limit: PAGE_LIMIT,
         beforeId: transcript.oldestMessageId,
       });
+      if (activeSessionIdRef.current !== targetSessionId) return;
       setTranscript((prev) => prependOlderMessages(prev, olderView));
       // Preserve viewport position after prepending older messages
       requestAnimationFrame(() => {
-        if (el) {
+        if (el && activeSessionIdRef.current === targetSessionId) {
           const delta = el.scrollHeight - prevScrollHeight;
           el.scrollTop = prevScrollTop + delta;
         }
@@ -357,7 +398,9 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     } catch {
       // Ignore transient pagination error
     } finally {
-      setLoadingOlder(false);
+      if (activeSessionIdRef.current === targetSessionId) {
+        setLoadingOlder(false);
+      }
     }
   }, [api, loadingOlder, resolvedSessionId, transcript.oldestMessageId]);
 
@@ -416,12 +459,13 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   // Send message with upload-on-send, duplicate-send guard, timeout, and full error recovery
   const handleSend = useCallback(async () => {
-    if (!resolvedSessionId || sendingRef.current) return;
+    const targetSessionId = resolvedSessionId;
+    if (!targetSessionId || sendingSessionsRef.current.has(targetSessionId)) return;
     const trimmed = draft.trim();
     const currentAttachments = attachmentsRef.current;
     if (!trimmed && currentAttachments.length === 0) return;
 
-    sendingRef.current = true;
+    sendingSessionsRef.current.add(targetSessionId);
     setIsSending(true);
     setSendError(null);
 
@@ -439,7 +483,7 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
             const [res, base64] = await Promise.all([
               uploadSessionAttachment(
                 api,
-                resolvedSessionId,
+                targetSessionId,
                 att.file,
                 att.filename,
                 controller.signal,
@@ -490,14 +534,16 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
         content: blocks,
         createdAt: new Date().toISOString(),
       };
-      if (!transcript.isRunning) {
-        setTranscript((prev) => addOptimisticUserMessage(prev, optimisticMsg));
+      if (!transcript.isRunning && activeSessionIdRef.current === targetSessionId) {
+        setTranscript((prev) =>
+          prev.sessionId === targetSessionId ? addOptimisticUserMessage(prev, optimisticMsg) : prev,
+        );
         isNearBottomRef.current = true;
       }
 
       const response = await sendSessionMessage(
         api,
-        resolvedSessionId,
+        targetSessionId,
         {
           text: trimmed,
           thinkingLevel,
@@ -507,60 +553,84 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
         controller.signal,
       );
 
-      // Success! Clear draft & attachments
-      setDraft("");
-      clearDraft(resolvedSessionId);
-      setAttachments((prev) => {
-        for (const att of prev) {
-          if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
-        }
-        return [];
-      });
+      // Always clear the target session's persisted draft on success
+      clearDraft(targetSessionId);
 
-      if (response.queued) {
-        // Refresh silently so pendingMessages strip shows the queued chip immediately
-        void refreshSession(resolvedSessionId, { silent: true });
+      // Only mutate live UI state if we are still viewing the same session
+      if (activeSessionIdRef.current === targetSessionId) {
+        setDraft("");
+        setAttachments((prev) => {
+          for (const att of prev) {
+            if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+          }
+          return [];
+        });
+
+        if (response.queued) {
+          // Refresh silently so pendingMessages strip shows the queued chip immediately
+          void refreshSession(targetSessionId, { silent: true });
+        }
       }
     } catch (err) {
-      // Roll back optimistic message and preserve draft + attachments!
-      setTranscript((prev) => rollbackOptimisticMessage(prev, clientMessageId));
-      const isTimeout = err instanceof Error && err.name === "AbortError";
-      setSendError(
-        isTimeout
-          ? "Sending timed out after 30s. Your draft is preserved — please retry."
-          : err instanceof Error
-            ? err.message
-            : "Failed to send message. Your draft is preserved.",
-      );
+      // Only roll back & show error if we are still viewing the same session
+      if (activeSessionIdRef.current === targetSessionId) {
+        setTranscript((prev) =>
+          prev.sessionId === targetSessionId
+            ? rollbackOptimisticMessage(prev, clientMessageId)
+            : prev,
+        );
+        const isTimeout = err instanceof Error && err.name === "AbortError";
+        setSendError(
+          isTimeout
+            ? "Sending timed out after 30s. Your draft is preserved — please retry."
+            : err instanceof Error
+              ? err.message
+              : "Failed to send message. Your draft is preserved.",
+        );
+      }
     } finally {
       clearTimeout(timeoutId);
-      sendingRef.current = false;
-      setIsSending(false);
+      sendingSessionsRef.current.delete(targetSessionId);
+      if (activeSessionIdRef.current === targetSessionId) {
+        setIsSending(false);
+      }
     }
   }, [api, draft, refreshSession, resolvedSessionId, thinkingLevel, transcript.isRunning]);
 
   // Interrupt current turn
   const handleStop = useCallback(async () => {
-    if (!resolvedSessionId) return;
+    const targetSessionId = resolvedSessionId;
+    if (!targetSessionId) return;
     try {
-      await interruptSession(api, resolvedSessionId);
+      await interruptSession(api, targetSessionId);
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : "Failed to stop turn");
+      if (activeSessionIdRef.current === targetSessionId) {
+        setSendError(err instanceof Error ? err.message : "Failed to stop turn");
+      }
     }
   }, [api, resolvedSessionId]);
 
   // Cancel queued pending message
   const handleCancelPending = useCallback(
     async (messageId: string) => {
-      if (!resolvedSessionId) return;
+      const targetSessionId = resolvedSessionId;
+      if (!targetSessionId) return;
       try {
-        await removePendingMessage(api, resolvedSessionId, messageId);
-        setTranscript((prev) => ({
-          ...prev,
-          pendingMessages: prev.pendingMessages.filter((m) => m.id !== messageId),
-        }));
+        await removePendingMessage(api, targetSessionId, messageId);
+        if (activeSessionIdRef.current === targetSessionId) {
+          setTranscript((prev) =>
+            prev.sessionId === targetSessionId
+              ? {
+                  ...prev,
+                  pendingMessages: prev.pendingMessages.filter((m) => m.id !== messageId),
+                }
+              : prev,
+          );
+        }
       } catch (err) {
-        setSendError(err instanceof Error ? err.message : "Failed to cancel queued message");
+        if (activeSessionIdRef.current === targetSessionId) {
+          setSendError(err instanceof Error ? err.message : "Failed to cancel queued message");
+        }
       }
     },
     [api, resolvedSessionId],
@@ -590,9 +660,14 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
   // Header controls handlers
   const handleRenameTitle = useCallback(
     async (nextTitle: string) => {
-      if (!resolvedSessionId) return;
-      const updated = await api.updateSession(resolvedSessionId, { title: nextTitle });
-      setTranscript((prev) => ({ ...prev, session: updated }));
+      const targetSessionId = resolvedSessionId;
+      if (!targetSessionId) return;
+      const updated = await api.updateSession(targetSessionId, { title: nextTitle });
+      if (activeSessionIdRef.current === targetSessionId) {
+        setTranscript((prev) =>
+          prev.sessionId === targetSessionId ? { ...prev, session: updated } : prev,
+        );
+      }
       if (resolvedSpaceId) {
         void refreshSpaceView(resolvedSpaceId).catch(() => {});
       }
@@ -602,12 +677,17 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   const handleChangeTarget = useCallback(
     async (target: AgentTarget) => {
-      if (!resolvedSessionId) return;
+      const targetSessionId = resolvedSessionId;
+      if (!targetSessionId) return;
       if (activeBot) {
         await updateBotTarget(api, activeBot.id, { target });
       }
-      const updated = await api.updateSession(resolvedSessionId, { target });
-      setTranscript((prev) => ({ ...prev, session: updated }));
+      const updated = await api.updateSession(targetSessionId, { target });
+      if (activeSessionIdRef.current === targetSessionId) {
+        setTranscript((prev) =>
+          prev.sessionId === targetSessionId ? { ...prev, session: updated } : prev,
+        );
+      }
     },
     [activeBot, api, resolvedSessionId],
   );

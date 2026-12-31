@@ -1,14 +1,20 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  ApprovalRequest,
-  Message,
-  QuestionRequest,
-  Session,
-  SessionViewResponse,
+import {
+  HorsieApiClient,
+  HorsieEventStream,
+  type ApprovalRequest,
+  type Message,
+  type QuestionRequest,
+  type Session,
+  type SessionViewResponse,
 } from "../../api";
+import { sanitizeHeaderFilename } from "../../api/chat";
+import { AppStoreProvider, RouterProvider, useRouter } from "../../state";
+import { ChatView } from "./ChatView";
 import { Composer } from "./Composer";
 import { ApprovalCard, AskUserCard } from "./InteractivePrompts";
+import { MarkdownContent } from "./MarkdownContent";
 import {
   addOptimisticUserMessage,
   applySseEvent,
@@ -403,5 +409,327 @@ describe("Composer unified Send <-> Stop UI", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
     expect(onSend).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("MarkdownContent internal links & URL sanitization", () => {
+  function RouteObserver() {
+    const { route } = useRouter();
+    return <div data-testid="current-route">{JSON.stringify(route)}</div>;
+  }
+
+  it("preserves horsie:// page & issue links for in-app navigation while stripping javascript: URLs", () => {
+    window.history.replaceState(null, "", "/hq");
+
+    render(
+      <RouterProvider>
+        <RouteObserver />
+        <MarkdownContent
+          spaceId="sp-1"
+          text={[
+            "Open [Design Page](horsie://page/abc)",
+            "and [#HorsieDev/42](horsie://issue/HorsieDev/42)",
+            "and [Unsafe](javascript:alert(1)).",
+          ].join(" ")}
+        />
+      </RouterProvider>,
+    );
+
+    const pageLink = screen.getByRole("link", { name: /design page/i });
+    expect(pageLink).toHaveAttribute("href", "horsie://page/abc");
+    fireEvent.click(pageLink);
+    expect(screen.getByTestId("current-route")).toHaveTextContent(
+      JSON.stringify({ kind: "page", pageId: "abc", spaceId: "sp-1" }),
+    );
+
+    const issueLink = screen.getByRole("link", { name: /#HorsieDev\/42/i });
+    expect(issueLink).toHaveAttribute("href", "horsie://issue/HorsieDev/42");
+    fireEvent.click(issueLink);
+    expect(screen.getByTestId("current-route")).toHaveTextContent(
+      JSON.stringify({ kind: "issues", spaceId: "sp-1", issueId: "42" }),
+    );
+
+    const unsafeEl = screen.getByText("Unsafe").closest("a");
+    expect(unsafeEl).not.toBeNull();
+    expect(unsafeEl?.getAttribute("href") ?? "").toBe("");
+  });
+});
+
+describe("Header filename sanitization & pagination hasMoreMessages", () => {
+  it("sanitizes Unicode filenames to ASCII-safe header values", () => {
+    const safe = sanitizeHeaderFilename("截圖 2026–04–16 — 日本語 🚀.png");
+    expect(safe).toMatch(/^[\x20-\x7E]+$/);
+    expect(safe.endsWith(".png")).toBe(true);
+    expect(() => new Headers({ "X-Filename": safe })).not.toThrow();
+    expect(sanitizeHeaderFilename("   ")).toBe("attachment");
+  });
+
+  it("only preserves prev.hasMoreMessages when leading older messages exist", () => {
+    const sess = makeSession();
+    const m1 = makeMessage("m1", "User", "First", "2026-01-01T00:00:01Z");
+    const m2 = makeMessage("m2", "User", "Optimistic trailing", "2026-01-01T00:00:05Z");
+
+    let state = reconcileSessionView(
+      createInitialTranscriptState("sess-1"),
+      makeView(sess, [m1], { hasMoreMessages: false }),
+      1,
+    );
+    state = addOptimisticUserMessage(state, m2);
+    expect(state.messages).toHaveLength(2);
+
+    // Server snapshot has only m1 (length 1 < prev length 2), with hasMoreMessages: true.
+    // Because there are NO leading older messages, view.hasMoreMessages (true) must win.
+    state = reconcileSessionView(state, makeView(sess, [m1], { hasMoreMessages: true }), 2);
+    expect(state.hasMoreMessages).toBe(true);
+  });
+});
+
+describe("ChatView cross-session race isolation", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function jsonResponse(data: unknown, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    if (typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.scrollTo !== "function") {
+      HTMLElement.prototype.scrollTo = () => {};
+    }
+  });
+
+  it("ignores a late Session A refresh after switching to Session B", async () => {
+    const sessA = makeSession({ id: "sess-a", title: "Session A" });
+    const sessB = makeSession({ id: "sess-b", title: "Session B" });
+    const msgA = makeMessage("ma-1", "Assistant", "Secret message from Session A", "2026-01-01T00:00:01Z");
+    const msgB = makeMessage("mb-1", "Assistant", "Hello from Session B", "2026-01-01T00:00:02Z");
+
+    const viewADeferred = deferred<Response>();
+
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/status")) return jsonResponse({ authRequired: false, authenticated: true });
+      if (url.endsWith("/api/v1/spaces")) return jsonResponse({ spaces: [] });
+      if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [] });
+      if (url.endsWith("/api/v1/sessions")) return jsonResponse({ sessions: [sessA, sessB] });
+      if (url.includes("/api/v1/user-inbox")) return jsonResponse({ openCount: 0, items: [] });
+      if (url.endsWith("/api/v1/external-agents/probe")) return jsonResponse({ runtimes: [] });
+      if (url.includes("/api/v1/sessions/sess-a/view")) {
+        // Deliberately ignore AbortSignal to verify activeSessionIdRef guard
+        return viewADeferred.promise;
+      }
+      if (url.includes("/api/v1/sessions/sess-b/view")) {
+        return jsonResponse(makeView(sessB, [msgB]));
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const client = new HorsieApiClient({ baseUrl: "", fetchImpl: mockFetch });
+    const eventStream = new HorsieEventStream({ url: "/api/v1/events" });
+    vi.spyOn(eventStream, "start").mockImplementation(() => {});
+    vi.spyOn(eventStream, "stop").mockImplementation(() => {});
+
+    const { rerender } = render(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-a" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+
+    // Wait for Session A view fetch to be in-flight
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.stringContaining("/api/v1/sessions/sess-a/view"),
+        expect.anything(),
+      );
+    });
+
+    // Switch to Session B before Session A's view resolves
+    rerender(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-b" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+
+    // Session B transcript loads
+    expect(await screen.findByText("Hello from Session B")).toBeInTheDocument();
+
+    // Now Session A's stale view resolves late
+    await act(async () => {
+      viewADeferred.resolve(jsonResponse(makeView(sessA, [msgA])));
+      await Promise.resolve();
+    });
+
+    // Session B's transcript MUST remain intact and NOT show Session A's message
+    expect(screen.getByText("Hello from Session B")).toBeInTheDocument();
+    expect(screen.queryByText("Secret message from Session A")).not.toBeInTheDocument();
+  });
+
+  it("isolates Session B composer & transcript when a Session A send settles after switching", async () => {
+    const sessA = makeSession({ id: "sess-a", title: "Session A" });
+    const sessB = makeSession({ id: "sess-b", title: "Session B" });
+    const msgB = makeMessage("mb-1", "Assistant", "Session B content", "2026-01-01T00:00:02Z");
+
+    writeDraft("sess-b", "Important Session B draft");
+
+    const sendADeferred = deferred<Response>();
+
+    const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/status")) return jsonResponse({ authRequired: false, authenticated: true });
+      if (url.endsWith("/api/v1/spaces")) return jsonResponse({ spaces: [] });
+      if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [] });
+      if (url.endsWith("/api/v1/sessions")) return jsonResponse({ sessions: [sessA, sessB] });
+      if (url.includes("/api/v1/user-inbox")) return jsonResponse({ openCount: 0, items: [] });
+      if (url.endsWith("/api/v1/external-agents/probe")) return jsonResponse({ runtimes: [] });
+      if (url.includes("/api/v1/sessions/sess-a/view")) return jsonResponse(makeView(sessA, []));
+      if (url.includes("/api/v1/sessions/sess-b/view")) return jsonResponse(makeView(sessB, [msgB]));
+      if (url.includes("/api/v1/sessions/sess-a/messages") && init?.method === "POST") {
+        return sendADeferred.promise;
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const client = new HorsieApiClient({ baseUrl: "", fetchImpl: mockFetch });
+    const eventStream = new HorsieEventStream({ url: "/api/v1/events" });
+    vi.spyOn(eventStream, "start").mockImplementation(() => {});
+    vi.spyOn(eventStream, "stop").mockImplementation(() => {});
+
+    const { rerender } = render(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-a" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+
+    const composer = await screen.findByLabelText(/message composer/i);
+    fireEvent.change(composer, { target: { value: "Draft for Session A" } });
+    expect(readDraft("sess-a")).toBe("Draft for Session A");
+
+    // Start sending in Session A
+    fireEvent.click(screen.getByRole("button", { name: /send message/i }));
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.stringContaining("/api/v1/sessions/sess-a/messages"),
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    // Switch to Session B while Session A send is still in flight
+    rerender(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-b" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+
+    expect(await screen.findByText("Session B content")).toBeInTheDocument();
+    expect((screen.getByLabelText(/message composer/i) as HTMLTextAreaElement).value).toBe(
+      "Important Session B draft",
+    );
+
+    // Session A send succeeds late
+    await act(async () => {
+      sendADeferred.resolve(
+        jsonResponse({ sessionId: "sess-a", messageId: "msg-a-1", queued: false }),
+      );
+      await Promise.resolve();
+    });
+
+    // Session A's own localStorage draft WAS cleared, while Session B's live draft is untouched!
+    expect(readDraft("sess-a")).toBe("");
+    expect((screen.getByLabelText(/message composer/i) as HTMLTextAreaElement).value).toBe(
+      "Important Session B draft",
+    );
+    expect(readDraft("sess-b")).toBe("Important Session B draft");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("does not leak Session A send errors into Session B when switched mid-send", async () => {
+    const sessA = makeSession({ id: "sess-a", title: "Session A" });
+    const sessB = makeSession({ id: "sess-b", title: "Session B" });
+    const msgB = makeMessage("mb-1", "Assistant", "Session B healthy", "2026-01-01T00:00:02Z");
+
+    writeDraft("sess-b", "Session B draft");
+    const sendADeferred = deferred<Response>();
+
+    const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/status")) return jsonResponse({ authRequired: false, authenticated: true });
+      if (url.endsWith("/api/v1/spaces")) return jsonResponse({ spaces: [] });
+      if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [] });
+      if (url.endsWith("/api/v1/sessions")) return jsonResponse({ sessions: [sessA, sessB] });
+      if (url.includes("/api/v1/user-inbox")) return jsonResponse({ openCount: 0, items: [] });
+      if (url.endsWith("/api/v1/external-agents/probe")) return jsonResponse({ runtimes: [] });
+      if (url.includes("/api/v1/sessions/sess-a/view")) return jsonResponse(makeView(sessA, []));
+      if (url.includes("/api/v1/sessions/sess-b/view")) return jsonResponse(makeView(sessB, [msgB]));
+      if (url.includes("/api/v1/sessions/sess-a/messages") && init?.method === "POST") {
+        return sendADeferred.promise;
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const client = new HorsieApiClient({ baseUrl: "", fetchImpl: mockFetch });
+    const eventStream = new HorsieEventStream({ url: "/api/v1/events" });
+    vi.spyOn(eventStream, "start").mockImplementation(() => {});
+    vi.spyOn(eventStream, "stop").mockImplementation(() => {});
+
+    const { rerender } = render(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-a" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+
+    const composer = await screen.findByLabelText(/message composer/i);
+    fireEvent.change(composer, { target: { value: "Will fail in Session A" } });
+    fireEvent.click(screen.getByRole("button", { name: /send message/i }));
+
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.stringContaining("/api/v1/sessions/sess-a/messages"),
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    // Switch to Session B
+    rerender(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-b" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+    expect(await screen.findByText("Session B healthy")).toBeInTheDocument();
+
+    // Session A send fails late
+    await act(async () => {
+      sendADeferred.reject(new Error("Backend 500 for Session A"));
+      await Promise.resolve();
+    });
+
+    // No error banner in Session B, Session B draft intact, Session A draft preserved in localStorage
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect((screen.getByLabelText(/message composer/i) as HTMLTextAreaElement).value).toBe(
+      "Session B draft",
+    );
+    expect(readDraft("sess-a")).toBe("Will fail in Session A");
   });
 });

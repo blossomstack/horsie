@@ -239,6 +239,7 @@ export function reconcileSessionView(
 
   let mergedMessages: Message[];
   let remainingOptimistic: string[];
+  let preservedLeadingOlder = false;
 
   if (!isSameSession) {
     mergedMessages = dedupeMessages(view.messages);
@@ -268,6 +269,7 @@ export function reconcileSessionView(
       return Number.isFinite(msgTime) && Number.isFinite(firstViewTime) && msgTime < firstViewTime;
     });
 
+    preservedLeadingOlder = leadingOlder.length > 0;
     mergedMessages = dedupeMessages([...leadingOlder, ...view.messages, ...trailingLive]);
     remainingOptimistic = prev.optimisticMessageIds.filter((id) => !viewIds.has(id));
   }
@@ -287,7 +289,7 @@ export function reconcileSessionView(
     session: view.session,
     messages: mergedMessages,
     optimisticMessageIds: remainingOptimistic,
-    hasMoreMessages: isSameSession && prev.messages.length > view.messages.length
+    hasMoreMessages: preservedLeadingOlder
       ? prev.hasMoreMessages
       : view.hasMoreMessages,
     oldestMessageId:

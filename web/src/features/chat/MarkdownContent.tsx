@@ -1,8 +1,15 @@
 import { Check, Copy, ExternalLink, FileText } from "lucide-react";
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useRouter } from "../../state";
+
+export function markdownUrlTransform(url: string): string {
+  if (/^(?:horsie|ti):\/\//.test(url)) {
+    return url;
+  }
+  return defaultUrlTransform(url);
+}
 
 interface MarkdownContentProps {
   text: string;
@@ -217,6 +224,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     <div className={`horsie-markdown min-w-0 break-words text-[13.5px] leading-[1.6] ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={markdownUrlTransform}
         components={{
           p({ children }) {
             return <p className="my-2 first:mt-0 last:mb-0">{children}</p>;
