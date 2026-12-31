@@ -102,9 +102,10 @@ jobs:
             set -euo pipefail
             dunst > /tmp/dunst.log 2>&1 &
             for _ in $(seq 50); do
-              dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-                org.freedesktop.DBus.NameHasOwner string:org.freedesktop.Notifications \
-                | grep -q "boolean true" && break
+              owned=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+                string:org.freedesktop.Notifications || true)
+              [[ $owned == *"boolean true"* ]] && break
               sleep 0.2
             done
             dbus-send --session --print-reply --dest=org.freedesktop.Notifications \

@@ -480,7 +480,7 @@ fn encode_click_tag(user_info: &[(String, String)]) -> String {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
 fn decode_click_tag(tag: &str) -> NotificationClickTarget {
     let pairs: Vec<(String, String)> = serde_json::from_str::<serde_json::Value>(tag)
         .ok()
@@ -526,8 +526,10 @@ mod desktop {
 /// The notifications we have on screen on Linux (#HorsieDev/216), keyed by our tag
 /// ([`encode_click_tag`]): the server's id for each, so a repeat is sent with that
 /// `replaces_id`, the `userInfo` a click on that id opens, and, per session, the order they
-/// were shown in, so the oldest can be closed once a session has more than `cap`. Pure
-/// bookkeeping (no D-Bus), so it is unit-tested on every OS.
+/// were shown in, so the oldest can be closed once a session has more than `cap`, and the
+/// oldest overall once more than `max_total` are live (servers that keep notifications in a
+/// tray may never report them closed, so the map stays bounded). Pure bookkeeping (no D-Bus),
+/// so it is unit-tested on every OS.
 #[cfg(any(target_os = "linux", test))]
 mod live {
     use std::collections::{HashMap, VecDeque};
@@ -535,6 +537,7 @@ mod live {
     struct Entry {
         id: u32,
         group: String,
+        seq: u64,
         user_info: Vec<(String, String)>,
     }
 
@@ -543,18 +546,30 @@ mod live {
         tag_by_id: HashMap<u32, String>,
         /// Tags per group (session, else space), oldest first.
         order: HashMap<String, VecDeque<String>>,
+        next_seq: u64,
         cap: Option<usize>,
+        max_total: usize,
     }
 
     impl LiveNotifications {
-        /// `cap`: the most live notifications per group; `None` keeps them all.
-        pub fn new(cap: Option<usize>) -> Self {
+        /// `cap`: the most live notifications per group (`None`: no per-group cap);
+        /// `max_total`: the most overall.
+        pub fn new(cap: Option<usize>, max_total: usize) -> Self {
             Self {
                 by_tag: HashMap::new(),
                 tag_by_id: HashMap::new(),
                 order: HashMap::new(),
+                next_seq: 0,
                 cap: cap.map(|c| c.max(1)),
+                max_total: max_total.max(1),
             }
+        }
+
+        /// The notification server went away or was replaced: its ids mean nothing now.
+        pub fn clear(&mut self) {
+            self.by_tag.clear();
+            self.tag_by_id.clear();
+            self.order.clear();
         }
 
         /// The id to send as `replaces_id` for `tag` (0, a new notification, if none is live).
@@ -580,11 +595,13 @@ mod live {
             self.tag_by_id.insert(id, tag.clone());
             let queue = self.order.entry(group.clone()).or_default();
             queue.push_back(tag.clone());
+            self.next_seq += 1;
             self.by_tag.insert(
                 tag,
                 Entry {
                     id,
                     group: group.clone(),
+                    seq: self.next_seq,
                     user_info,
                 },
             );
@@ -599,6 +616,19 @@ mod live {
                     if let Some(entry) = self.forget(&oldest) {
                         evicted.push(entry.id);
                     }
+                }
+            }
+            while self.by_tag.len() > self.max_total {
+                let Some(oldest) = self
+                    .by_tag
+                    .iter()
+                    .min_by_key(|(_, e)| e.seq)
+                    .map(|(t, _)| t.clone())
+                else {
+                    break;
+                };
+                if let Some(entry) = self.forget(&oldest) {
+                    evicted.push(entry.id);
                 }
             }
             evicted
@@ -648,12 +678,15 @@ mod live {
 /// replaces. Here one background thread owns one session-bus connection: repeats replace via
 /// `replaces_id` ([`live::LiveNotifications`]), each session keeps at most
 /// [`linux::MAX_LIVE_PER_SESSION`] on screen, and a single `ActionInvoked`/`NotificationClosed`
-/// listener routes clicks to the click channel, which GPUI's main thread reads. No session bus:
-/// logged once and everything is a no-op. No notification daemon: logged once, sends fail.
+/// listener routes clicks to the click channel, which GPUI's main thread reads. Only signals
+/// from the current owner of `org.freedesktop.Notifications` count, and the id map is dropped
+/// when that owner changes (daemon restart). No session bus: logged once, everything is a
+/// no-op. No notification daemon: logged once, and `deliver` reports `Ok(false)`.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::live::LiveNotifications;
     use super::{FormattedNotification, NotificationClickTarget, encode_click_tag};
+    use futures::FutureExt as _;
     use futures::StreamExt as _;
     use futures::channel::mpsc as futures_mpsc;
     use std::collections::HashMap;
@@ -666,15 +699,19 @@ mod linux {
     const BUS_NAME: &str = "org.freedesktop.Notifications";
     const OBJECT_PATH: &str = "/org/freedesktop/Notifications";
     const INTERFACE: &str = "org.freedesktop.Notifications";
+    const DBUS_NAME: &str = "org.freedesktop.DBus";
+    const DBUS_PATH: &str = "/org/freedesktop/DBus";
     /// The action a click on the notification body invokes.
     const DEFAULT_ACTION: &str = "default";
     const APP_NAME: &str = "Horsie";
     /// Most notifications on screen per session; showing one more closes the oldest.
     pub const MAX_LIVE_PER_SESSION: Option<usize> = Some(3);
+    /// Most notifications on screen overall.
+    pub const MAX_LIVE_TOTAL: usize = 32;
 
     static SHOW_TX: OnceLock<mpsc::UnboundedSender<FormattedNotification>> = OnceLock::new();
-    /// Cleared when there is no session bus, so callers can report "not available".
-    static AVAILABLE: AtomicBool = AtomicBool::new(true);
+    /// Whether the last `Notify` reached a notification server (optimistic until one fails).
+    static DAEMON_OK: AtomicBool = AtomicBool::new(true);
 
     pub fn init() -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
         let (click_tx, click_rx) = futures_mpsc::unbounded();
@@ -692,41 +729,39 @@ mod linux {
                 {
                     Ok(runtime) => runtime,
                     Err(err) => {
-                        AVAILABLE.store(false, Ordering::Relaxed);
                         tracing::warn!(error = %err, "desktop notifications off: no runtime");
                         return;
                     }
                 };
                 runtime.block_on(run(show_rx, click_tx));
-                AVAILABLE.store(false, Ordering::Relaxed);
             });
         if let Err(err) = spawned {
-            AVAILABLE.store(false, Ordering::Relaxed);
             tracing::warn!(error = %err, "desktop notifications off: no thread");
         }
         click_rx
     }
 
-    /// Queues the notification for the notifications thread. `Ok(false)` when there is no
-    /// session bus; a missing notification daemon is logged by that thread.
+    /// Queues the notification for the notifications thread. `Ok(false)` when that thread is
+    /// gone (no session bus) or the last notification found no notification daemon.
     pub fn deliver(formatted: &FormattedNotification) -> Result<bool, String> {
-        if !AVAILABLE.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
         let Some(tx) = SHOW_TX.get() else {
             return Ok(false);
         };
-        Ok(tx.send(formatted.clone()).is_ok())
+        Ok(tx.send(formatted.clone()).is_ok() && DAEMON_OK.load(Ordering::Relaxed))
+    }
+
+    enum Wake {
+        Show(Option<FormattedNotification>),
+        Signal(bool),
     }
 
     async fn run(
         mut show_rx: mpsc::UnboundedReceiver<FormattedNotification>,
         click_tx: futures_mpsc::UnboundedSender<NotificationClickTarget>,
     ) {
-        let (mut notifier, mut signals) = match Notifier::connect(MAX_LIVE_PER_SESSION).await {
-            Ok(connected) => connected,
+        let mut notifier = match Notifier::connect(MAX_LIVE_PER_SESSION, MAX_LIVE_TOTAL).await {
+            Ok(notifier) => notifier,
             Err(err) => {
-                AVAILABLE.store(false, Ordering::Relaxed);
                 tracing::warn!(error = %err, "desktop notifications off: no D-Bus session bus");
                 return;
             }
@@ -736,10 +771,16 @@ mod linux {
         );
         let mut warned = false;
         loop {
-            tokio::select! {
-                formatted = show_rx.recv() => {
-                    let Some(formatted) = formatted else { break };
-                    if let Err(err) = notifier.show(&formatted).await {
+            let wake = tokio::select! {
+                formatted = show_rx.recv() => Wake::Show(formatted),
+                alive = notifier.next_signal() => Wake::Signal(alive),
+            };
+            match wake {
+                Wake::Show(None) => break,
+                Wake::Show(Some(formatted)) => match notifier.show(&formatted).await {
+                    Ok(_) => DAEMON_OK.store(true, Ordering::Relaxed),
+                    Err(err) => {
+                        DAEMON_OK.store(false, Ordering::Relaxed);
                         if warned {
                             tracing::debug!(error = %err, "desktop notification not shown");
                         } else {
@@ -750,19 +791,15 @@ mod linux {
                             );
                         }
                     }
-                }
-                msg = signals.next() => match msg {
-                    Some(Ok(msg)) => {
-                        if let Some(target) = notifier.on_signal(&msg) {
-                            let _ = click_tx.unbounded_send(target);
-                        }
-                    }
-                    Some(Err(err)) => tracing::debug!(error = %err, "notification signal"),
-                    None => {
-                        tracing::warn!("desktop notifications: D-Bus connection closed");
-                        break;
-                    }
                 },
+                Wake::Signal(true) => {}
+                Wake::Signal(false) => {
+                    tracing::warn!("desktop notifications: D-Bus connection closed");
+                    break;
+                }
+            }
+            for target in notifier.take_clicks() {
+                let _ = click_tx.unbounded_send(target);
             }
         }
     }
@@ -771,12 +808,19 @@ mod linux {
     pub struct Notifier {
         conn: Connection,
         live: LiveNotifications,
+        /// `ActionInvoked` / `NotificationClosed` from anyone; filtered on `owner`.
+        signals: MessageStream,
+        /// `NameOwnerChanged` for the notification server's name.
+        owner_changes: MessageStream,
+        /// The unique name of the notification server, once known.
+        owner: Option<String>,
+        clicks: Vec<NotificationClickTarget>,
     }
 
     impl Notifier {
-        /// Connects and subscribes to the server's signals. The match rule doesn't name the
-        /// sender, so it works before a D-Bus-activated daemon has started.
-        pub async fn connect(cap: Option<usize>) -> zbus::Result<(Self, MessageStream)> {
+        /// Connects and subscribes to the server's signals. The rules don't name the server's
+        /// unique name, so they work before a D-Bus-activated daemon has started.
+        pub async fn connect(cap: Option<usize>, max_total: usize) -> zbus::Result<Self> {
             let conn = Connection::session().await?;
             let rule = MatchRule::builder()
                 .msg_type(MessageType::Signal)
@@ -784,13 +828,57 @@ mod linux {
                 .path(OBJECT_PATH)
                 .build()?;
             let signals = MessageStream::for_match_rule(rule, &conn, None).await?;
-            Ok((
-                Self {
-                    conn,
-                    live: LiveNotifications::new(cap),
-                },
+            let rule = MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .sender(DBUS_NAME)
+                .interface(DBUS_NAME)
+                .member("NameOwnerChanged")
+                .arg(0, BUS_NAME)
+                .build()?;
+            let owner_changes = MessageStream::for_match_rule(rule, &conn, None).await?;
+            let owner = name_owner(&conn).await;
+            Ok(Self {
+                conn,
+                live: LiveNotifications::new(cap, max_total),
                 signals,
-            ))
+                owner_changes,
+                owner,
+                clicks: Vec::new(),
+            })
+        }
+
+        /// Waits for and handles the next signal. `false` once the connection is gone.
+        pub async fn next_signal(&mut self) -> bool {
+            let (msg, owner_change) = tokio::select! {
+                msg = self.signals.next() => (msg, false),
+                msg = self.owner_changes.next() => (msg, true),
+            };
+            match msg {
+                Some(Ok(msg)) if owner_change => self.on_owner_changed(&msg),
+                Some(Ok(msg)) => self.on_signal(&msg),
+                Some(Err(err)) => tracing::debug!(error = %err, "notification signal"),
+                None => return false,
+            }
+            true
+        }
+
+        /// Click targets seen since the last call.
+        pub fn take_clicks(&mut self) -> Vec<NotificationClickTarget> {
+            std::mem::take(&mut self.clicks)
+        }
+
+        /// Handles the signals that are already queued, without waiting.
+        fn handle_queued_signals(&mut self) {
+            while let Some(Some(msg)) = self.owner_changes.next().now_or_never() {
+                if let Ok(msg) = msg {
+                    self.on_owner_changed(&msg);
+                }
+            }
+            while let Some(Some(msg)) = self.signals.next().now_or_never() {
+                if let Ok(msg) = msg {
+                    self.on_signal(&msg);
+                }
+            }
         }
 
         /// Shows `formatted`, replacing the live one with the same tag. Returns the server's id.
@@ -819,6 +907,13 @@ mod linux {
                 .await?
                 .body()
                 .deserialize()?;
+            if self.owner.is_none() {
+                self.owner = name_owner(&self.conn).await;
+            }
+            // Whatever the server sent before this reply is queued by now, e.g. the close of
+            // the id it has just reused for this notification. Handle it first so it can't
+            // forget the new one.
+            self.handle_queued_signals();
             let group = formatted.thread_id.clone().unwrap_or_default();
             for old in self
                 .live
@@ -845,20 +940,44 @@ mod linux {
             }
         }
 
-        /// Handles a server signal. Returns the click target when one of ours was clicked.
-        pub fn on_signal(&mut self, msg: &Message) -> Option<NotificationClickTarget> {
+        /// A click on one of ours queues its target; a close forgets it. Any peer on the bus
+        /// can send these signals, so only the notification server's count.
+        fn on_signal(&mut self, msg: &Message) {
             let header = msg.header();
-            match header.member()?.as_str() {
-                "ActionInvoked" => {
-                    let (id, _action): (u32, String) = msg.body().deserialize().ok()?;
-                    self.live.user_info(id).map(super::parse_click_target)
+            let from_server = header
+                .sender()
+                .is_some_and(|s| self.owner.as_deref() == Some(s.as_str()));
+            if !from_server {
+                return;
+            }
+            match header.member().map(|m| m.as_str()) {
+                Some("ActionInvoked") => {
+                    if let Ok((id, _action)) = msg.body().deserialize::<(u32, String)>()
+                        && let Some(info) = self.live.user_info(id)
+                    {
+                        self.clicks.push(super::parse_click_target(info));
+                    }
                 }
-                "NotificationClosed" => {
-                    let (id, _reason): (u32, u32) = msg.body().deserialize().ok()?;
-                    self.live.closed(id);
-                    None
+                Some("NotificationClosed") => {
+                    if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
+                        self.live.closed(id);
+                    }
                 }
-                _ => None,
+                _ => {}
+            }
+        }
+
+        /// The notification server started, quit or was replaced: the old ids are void.
+        fn on_owner_changed(&mut self, msg: &Message) {
+            let Ok((_name, _old, new)) = msg.body().deserialize::<(String, String, String)>()
+            else {
+                return;
+            };
+            let new = (!new.is_empty()).then_some(new);
+            if new != self.owner {
+                tracing::debug!(owner = ?new, "notification server changed");
+                self.live.clear();
+                self.owner = new;
             }
         }
 
@@ -866,6 +985,22 @@ mod linux {
         pub fn live_count(&self) -> usize {
             self.live.len()
         }
+    }
+
+    /// The unique name owning `org.freedesktop.Notifications`, if a server is running.
+    async fn name_owner(conn: &Connection) -> Option<String> {
+        conn.call_method(
+            Some(DBUS_NAME),
+            DBUS_PATH,
+            Some(DBUS_NAME),
+            "GetNameOwner",
+            &(BUS_NAME,),
+        )
+        .await
+        .ok()?
+        .body()
+        .deserialize::<String>()
+        .ok()
     }
 }
 
@@ -1146,7 +1281,7 @@ mod tests {
     /// `replaces_id`, so it replaces instead of stacking; other tags get new notifications.
     #[test]
     fn live_notifications_replace_by_tag() {
-        let mut live = live::LiveNotifications::new(None);
+        let mut live = live::LiveNotifications::new(None, 8);
         assert_eq!(show(&mut live, "s1", "session_failed", 7), (0, vec![]));
         assert_eq!(show(&mut live, "s1", "session_failed", 7), (7, vec![]));
         assert_eq!(live.len(), 1);
@@ -1163,7 +1298,7 @@ mod tests {
 
     #[test]
     fn live_notifications_forget_closed_and_follow_new_server_ids() {
-        let mut live = live::LiveNotifications::new(None);
+        let mut live = live::LiveNotifications::new(None, 8);
         show(&mut live, "s1", "session_failed", 7);
 
         // Dismissed: the next repeat is a new notification.
@@ -1191,7 +1326,7 @@ mod tests {
 
     #[test]
     fn live_notifications_cap_closes_oldest_per_session() {
-        let mut live = live::LiveNotifications::new(Some(2));
+        let mut live = live::LiveNotifications::new(Some(2), 8);
         assert_eq!(show(&mut live, "s1", "a", 1), (0, vec![]));
         assert_eq!(show(&mut live, "s1", "b", 2), (0, vec![]));
         assert_eq!(show(&mut live, "s2", "a", 3), (0, vec![]));
@@ -1206,15 +1341,35 @@ mod tests {
         assert_eq!(live.len(), 3);
 
         // A cap of 0 still keeps the newest.
-        let mut one = live::LiveNotifications::new(Some(0));
+        let mut one = live::LiveNotifications::new(Some(0), 8);
         show(&mut one, "s1", "a", 1);
         assert_eq!(show(&mut one, "s1", "b", 2), (0, vec![1]));
         assert_eq!(one.len(), 1);
     }
 
+    /// Servers that keep notifications in a tray may never report them closed, so the map is
+    /// bounded overall too, and a new server (daemon restart) voids every id.
+    #[test]
+    fn live_notifications_total_cap_and_clear() {
+        let mut live = live::LiveNotifications::new(None, 3);
+        show(&mut live, "s1", "a", 1);
+        show(&mut live, "s2", "a", 2);
+        show(&mut live, "s3", "a", 3);
+        // Replacing s1's makes it the newest, so s2's is the oldest overall.
+        assert_eq!(show(&mut live, "s1", "a", 1), (1, vec![]));
+        assert_eq!(show(&mut live, "s4", "a", 4), (0, vec![2]));
+        assert_eq!(live.len(), 3);
+
+        live.clear();
+        assert_eq!(live.len(), 0);
+        assert!(live.user_info(1).is_none());
+        assert_eq!(show(&mut live, "s1", "a", 1), (0, vec![]));
+    }
+
     /// Against a real session bus (#HorsieDev/216). Run by desktop-cross.yml under
     /// `dbus-run-session`: first with no notification daemon (`HORSIE_NOTIFY_IT=no-daemon`),
-    /// then with `dunst` (`HORSIE_NOTIFY_IT=daemon`).
+    /// then with `dunst` (`HORSIE_NOTIFY_IT=daemon`), which `dunstctl` drives to click and
+    /// close a notification.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a D-Bus session; run by desktop-cross.yml"]
@@ -1225,7 +1380,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (mut notifier, mut signals) = linux::Notifier::connect(Some(2))
+            let mut notifier = linux::Notifier::connect(Some(2), 8)
                 .await
                 .expect("session bus");
             let failed = format_notification(&sample_payload("session_failed", "S: x", "one"));
@@ -1244,51 +1399,46 @@ mod tests {
                     let second = notifier.show(&again).await.expect("replace");
                     eprintln!("same tag: first id {first}, second id {second}");
                     assert_eq!(first, second, "the server replaced the first notification");
-                    let other = notifier.show(&finished).await.expect("notify");
-                    eprintln!("other tag: id {other}");
-                    assert_ne!(other, first);
-                    assert_eq!(notifier.live_count(), 2);
+                    assert_eq!(notifier.live_count(), 1);
 
-                    // The one signal listener: a click on `first` opens its session, and a
-                    // close of `other` forgets it. Sent from a second connection as the server
-                    // would (the match rule doesn't filter on the sender).
-                    let server = zbus::Connection::session().await.expect("session bus");
-                    server
-                        .emit_signal(
-                            None::<&str>,
-                            "/org/freedesktop/Notifications",
-                            "org.freedesktop.Notifications",
-                            "ActionInvoked",
-                            &(first, "default"),
-                        )
-                        .await
-                        .expect("emit ActionInvoked");
-                    server
-                        .emit_signal(
-                            None::<&str>,
-                            "/org/freedesktop/Notifications",
-                            "org.freedesktop.Notifications",
-                            "NotificationClosed",
-                            &(other, 2u32),
-                        )
-                        .await
-                        .expect("emit NotificationClosed");
-                    let mut clicked = None;
-                    let deadline = std::time::Duration::from_secs(10);
-                    tokio::time::timeout(deadline, async {
-                        use futures::StreamExt as _;
-                        while notifier.live_count() != 1 || clicked.is_none() {
-                            let msg = signals.next().await.expect("signal").expect("message");
-                            if let Some(target) = notifier.on_signal(&msg) {
-                                clicked = Some(target);
-                            }
+                    // Another peer's fake click is ignored; the server's own click (via
+                    // dunstctl) opens the session, and its close forgets the notification.
+                    let peer = zbus::Connection::session().await.expect("session bus");
+                    peer.emit_signal(
+                        None::<&str>,
+                        "/org/freedesktop/Notifications",
+                        "org.freedesktop.Notifications",
+                        "ActionInvoked",
+                        &(first, "default"),
+                    )
+                    .await
+                    .expect("emit ActionInvoked");
+                    for args in [&["action", "0"][..], &["close"][..]] {
+                        let status = tokio::process::Command::new("dunstctl")
+                            .args(args)
+                            .status()
+                            .await
+                            .expect("dunstctl");
+                        assert!(status.success(), "dunstctl {args:?}: {status}");
+                    }
+                    let mut clicks = Vec::new();
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while notifier.live_count() != 0 {
+                            assert!(notifier.next_signal().await, "connection closed");
+                            clicks.extend(notifier.take_clicks());
                         }
                     })
                     .await
-                    .expect("click and close signals within 10 s");
-                    let clicked = clicked.expect("clicked");
-                    assert_eq!(clicked.session_id.as_deref(), Some("sess-42"));
-                    assert_eq!(clicked.event_type.as_deref(), Some("session_failed"));
+                    .expect("click and close from the server within 10 s");
+                    eprintln!("clicks: {clicks:?}");
+                    assert_eq!(clicks.len(), 1, "only the server's click counts");
+                    assert_eq!(clicks[0].session_id.as_deref(), Some("sess-42"));
+                    assert_eq!(clicks[0].event_type.as_deref(), Some("session_failed"));
+
+                    let other = notifier.show(&finished).await.expect("notify");
+                    eprintln!("other tag: id {other}");
+                    assert_ne!(other, first);
+                    assert_eq!(notifier.live_count(), 1);
                 }
                 other => panic!("set HORSIE_NOTIFY_IT to no-daemon or daemon, not {other:?}"),
             }
