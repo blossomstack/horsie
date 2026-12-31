@@ -256,6 +256,7 @@ pub fn render_bot_avatar(
             img(path)
                 .w_full()
                 .h_full()
+                .rounded_full()
                 .object_fit(ObjectFit::Cover),
         )
         .into_any_element()

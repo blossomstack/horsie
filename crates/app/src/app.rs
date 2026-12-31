@@ -12510,7 +12510,8 @@ impl TiApp {
                                                     img(path)
                                                         .max_w(px(260.0))
                                                         .max_h(px(180.0))
-                                                        .object_fit(ObjectFit::Cover),
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .rounded_md(),
                                                 )
                                                 .into_any_element()
                                         } else {
@@ -12767,7 +12768,8 @@ impl TiApp {
                                                 img(p_show)
                                                     .w(px(64.0))
                                                     .h(px(64.0))
-                                                    .object_fit(ObjectFit::Cover),
+                                                    .object_fit(ObjectFit::Cover)
+                                                    .rounded_md(),
                                             )
                                             .child(
                                                 div()
@@ -27701,7 +27703,8 @@ impl TiApp {
                                                         .child(
                                                             img(path.clone())
                                                                 .w(px(120.0))
-                                                                .h(px(90.0)),
+                                                                .h(px(90.0))
+                                                                .rounded_md(),
                                                         )
                                                 })),
                                         ),
@@ -28708,7 +28711,8 @@ impl TiApp {
                                                                 img(path.clone())
                                                                     .w(px(140.0))
                                                                     .h(px(100.0))
-                                                                    .object_fit(ObjectFit::Cover),
+                                                                    .object_fit(ObjectFit::Cover)
+                                                                    .rounded_md(),
                                                             )
                                                             .into_any_element()
                                                     } else {
@@ -30245,7 +30249,8 @@ impl TiApp {
                                                                 img(p_show)
                                                                     .w(px(64.0))
                                                                     .h(px(64.0))
-                                                                    .object_fit(ObjectFit::Cover),
+                                                                    .object_fit(ObjectFit::Cover)
+                                                                    .rounded_md(),
                                                             )
                                                             .child(
                                                                 div()
