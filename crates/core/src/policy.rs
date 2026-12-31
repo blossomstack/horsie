@@ -646,6 +646,21 @@ fn evaluate_bash(call: &ToolCall, working_dir: &Path) -> RuleOutcome {
         return RuleOutcome::Deny(reason);
     }
 
+    // Windows: cmd, PowerShell and other launchers run command lines this policy can't parse
+    // (`cmd //c "rd /s /q C:\"`), so any mention needs the user (#HorsieDev/214).
+    if cfg!(windows) {
+        let words = crate::native_path::backslash_kept_words(raw_cmd);
+        if let Some(shell) = words
+            .iter()
+            .flat_map(|w| w.split_whitespace())
+            .find(|t| crate::native_path::is_windows_unparsed_shell(t))
+        {
+            return RuleOutcome::AskUser(format!(
+                "'{shell}' runs commands Horsie's policy can't check; it needs your approval"
+            ));
+        }
+    }
+
     // 2. If the command uses pipes, subshells, redirection, semicolons, or `||`,
     // never fast-allow — route to the LLM classifier.
     // Simple `&&` chains are allowed ONLY if every sub-command is individually safe.
@@ -923,10 +938,9 @@ fn is_windows_catastrophic_rm_target(target: &str) -> bool {
         .filter(|c| matches!(c, Component::Normal(_)))
         .count();
     let is_root = native.is_absolute() && normal == 0;
-    let is_home = home_dir().is_some_and(|h| {
-        crate::native_path::windows_case_key(&h.to_string_lossy())
-            == crate::native_path::windows_case_key(&native.to_string_lossy())
-    });
+    // Both sides canonical (8.3 names, trailing separators, case).
+    let is_home = home_dir()
+        .is_some_and(|h| canonicalize_best_effort(&h) == canonicalize_best_effort(&native));
     is_root || is_home
 }
 
@@ -1862,10 +1876,26 @@ fn is_allowlisted_bot_bin_script(
     // If `candidate` is written directly under `bin_dir` (or `canon_bin_dir`), also walk its
     // lexical components before canonicalization so an internal symlinked subdir inside `bin/`
     // (e.g. `bin/link -> bin/ops`) cannot bypass symlink rejection.
-    if let Ok(raw_rel) = candidate
-        .strip_prefix(&bin_dir)
-        .or_else(|_| candidate.strip_prefix(&canon_bin_dir))
-    {
+    let raw_rel: Option<PathBuf> = if cfg!(windows) {
+        // Windows spellings differ in case, separators, 8.3 names and trailing dots, so find
+        // the ancestor of `candidate` that IS `bin/` rather than comparing prefixes as text.
+        let target = crate::native_path::comparable(&canon_bin_dir);
+        candidate.ancestors().skip(1).find_map(|a| {
+            let ca = dunce::canonicalize(a).ok()?;
+            if crate::native_path::comparable(&ca) == target {
+                candidate.strip_prefix(a).ok().map(Path::to_path_buf)
+            } else {
+                None
+            }
+        })
+    } else {
+        candidate
+            .strip_prefix(&bin_dir)
+            .or_else(|_| candidate.strip_prefix(&canon_bin_dir))
+            .ok()
+            .map(Path::to_path_buf)
+    };
+    if let Some(raw_rel) = raw_rel {
         let mut raw_walk = bin_dir.clone();
         for comp in raw_rel.components() {
             let Component::Normal(seg) = comp else {

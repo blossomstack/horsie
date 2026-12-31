@@ -46,7 +46,7 @@ use horsie_core::policy::{
 };
 use horsie_core::native_path::{
     fs_guided_backslash_reading, is_unresolvable, is_windows_unparsed_shell, program_basename,
-    windows_backslash_readings, word_has_separator, word_is_absolute,
+    shell_words, windows_backslash_readings, word_has_separator, word_is_absolute,
 };
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
@@ -432,7 +432,7 @@ fn windows_unparsed_shell_block(program: &str) -> GateDecision {
 /// treated as being in command position, since their options can take arguments.
 const COMMAND_WRAPPERS: &[&str] = &[
     "env", "nohup", "exec", "command", "builtin", "nice", "timeout", "xargs", "sudo", "start",
-    "winpty", "watch", "stdbuf", "setsid", "time", "parallel",
+    "winpty", "watch", "stdbuf", "setsid", "time", "parallel", "flock", "script", "su", "doas",
 ];
 
 /// Windows: the first word of `stage` (tracked variables expanded) that would run an unparsed
@@ -3372,8 +3372,13 @@ fn classify_and_track_stage(
             if has_subst {
                 return StageOutcome::Cd(CdAction::PushdUnknown);
             }
-            if let Some(&target) = args.iter().find(|a| !a.starts_with('-')) {
-                if target.contains(CMD_SUBST_PLACEHOLDER) {
+            if let Some(pos) = args.iter().position(|a| !a.starts_with('-')) {
+                let target = args[pos];
+                // Windows: an unquoted-backslash target is ambiguous (see `cd`).
+                let target_has_win_alt = slice
+                    .get(cmd_idx + 1 + pos)
+                    .is_some_and(|w| w.win_alt.is_some());
+                if target.contains(CMD_SUBST_PLACEHOLDER) || target_has_win_alt {
                     return StageOutcome::Cd(CdAction::PushdUnknown);
                 }
                 return StageOutcome::Cd(CdAction::Pushd(target.to_string()));
@@ -5529,7 +5534,7 @@ fn extract_path_candidates_with_vars(
     if cfg!(windows) {
         // A quoted string with spaces is data, not one path (the split above covers its parts),
         // unless it is an absolute path (`'C:\Users\John Smith\...'`).
-        for word in windows_quote_aware_words(raw_cmd)
+        for word in shell_words(raw_cmd, false)
             .into_iter()
             .filter(|w| !w.contains(char::is_whitespace) || word_is_absolute(w))
         {
@@ -5620,54 +5625,6 @@ const WINDOWS_PATH_ENV_VARS: &[&str] = &[
     "PUBLIC", "ALLUSERSPROFILE", "OneDrive", "HOMEDRIVE", "HOMEPATH", "SYSTEMDRIVE",
     "SystemDrive", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir",
 ];
-
-/// Windows: words of `raw` split with bash quoting rules (backslashes stay literal inside single
-/// quotes and before ordinary characters in double quotes), so `'C:\Users\me\.horsie\x'` stays
-/// one path. The Unix extractor's quote stripping drops every backslash.
-fn windows_quote_aware_words(raw: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut chars = raw.chars().peekable();
-    let flush = |cur: &mut String, words: &mut Vec<String>| {
-        if !cur.is_empty() {
-            words.push(std::mem::take(cur));
-        }
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                for n in chars.by_ref() {
-                    if n == '\'' {
-                        break;
-                    }
-                    cur.push(n);
-                }
-            }
-            '"' => {
-                while let Some(n) = chars.next() {
-                    match n {
-                        '"' => break,
-                        '\\' if matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) => {
-                            cur.push(chars.next().unwrap_or('\\'));
-                        }
-                        other => cur.push(other),
-                    }
-                }
-            }
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            }
-            c if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '=') => {
-                flush(&mut cur, &mut words);
-            }
-            other => cur.push(other),
-        }
-    }
-    flush(&mut cur, &mut words);
-    words
-}
 
 fn looks_like_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str) -> bool {
     if cfg!(windows) && (word_has_separator(tok) || word_is_absolute(tok)) {

@@ -177,6 +177,12 @@ pub fn fold_windows_component(seg: &str) -> Option<String> {
     if seg == "." || seg == ".." {
         return Some(seg.to_string());
     }
+    // A glob/brace pattern is folded only after bash expands it, so it can't be folded here:
+    // `[s:]paces` must stay a pattern that matches `spaces`. If folding would change it, the
+    // expansion can't be predicted.
+    if seg.contains(['*', '?', '[', '{', '(']) {
+        return (!seg.contains(':') && !seg.ends_with(['.', ' '])).then(|| seg.to_string());
+    }
     let base = seg.split(':').next().unwrap_or(seg);
     let trimmed = base.trim_end_matches(['.', ' ']);
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -304,27 +310,55 @@ pub fn comparable(path: &Path) -> PathBuf {
 /// read the way a native `C:\x` path pasted unquoted looks rather than the way bash parses it.
 /// The gate checks these as extra path candidates (#HorsieDev/214).
 pub fn backslash_kept_words(raw: &str) -> Vec<String> {
+    shell_words(raw, true)
+}
+
+/// Splits shell text into words with bash quoting rules: single quotes are literal, double
+/// quotes only unescape `\"`, `\\`, `\$` and `` \` ``, and words end at whitespace and
+/// `; | & < > ( ) ` =`. An unquoted `\x` becomes `x` (bash), or stays `\x` with
+/// `keep_unquoted_backslashes` (how a pasted native `C:\x` path looks). The one splitter for both
+/// readings the Windows gate checks (#HorsieDev/214).
+pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
-    let mut chars = raw.chars();
-    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, '\'' | '"') => quote = Some(c),
-            (None, '\\') => {
-                cur.push('\\');
+        match c {
+            '\'' => {
+                for n in chars.by_ref() {
+                    if n == '\'' {
+                        break;
+                    }
+                    cur.push(n);
+                }
+            }
+            '"' => {
+                while let Some(n) = chars.next() {
+                    match n {
+                        '"' => break,
+                        '\\' if matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) => {
+                            cur.push(chars.next().unwrap_or('\\'));
+                        }
+                        other => cur.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                if keep_unquoted_backslashes {
+                    cur.push('\\');
+                }
                 if let Some(n) = chars.next() {
                     cur.push(n);
                 }
             }
-            (None, c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`') => {
+            c if c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '=') =>
+            {
                 if !cur.is_empty() {
                     words.push(std::mem::take(&mut cur));
                 }
             }
-            (None, c) => cur.push(c),
+            other => cur.push(other),
         }
     }
     if !cur.is_empty() {
@@ -380,20 +414,25 @@ pub fn windows_backslash_readings(raw_cmd: &str) -> Vec<String> {
 /// drive-prefixed words (`C:`, which includes drive-relative ones).
 pub fn word_is_absolute(word: &str) -> bool {
     if cfg!(windows) {
-        word.starts_with(['/', '\\']) || is_drive_prefix(word)
+        word.starts_with(['/', '\\']) || is_drive_word(word)
     } else {
         word.starts_with('/')
     }
 }
 
 /// `true` if `word` contains a path separator. Unix: `/`. Windows also accepts `\` and a drive
-/// prefix.
+/// (`C:` alone or followed by a separator; `s:a:b:` is a sed script, not a drive path).
 pub fn word_has_separator(word: &str) -> bool {
     if cfg!(windows) {
-        word.contains(['/', '\\']) || is_drive_prefix(word)
+        word.contains(['/', '\\']) || is_drive_word(word)
     } else {
         word.contains('/')
     }
+}
+
+/// `X:`, `X:\...` or `X:/...`.
+fn is_drive_word(word: &str) -> bool {
+    is_drive_prefix(word) && matches!(word.as_bytes().get(2), None | Some(b'\\' | b'/'))
 }
 
 /// The program name of a command word, as the policy matches it. Unix: the text after the last
@@ -417,6 +456,9 @@ pub fn program_basename(word: &str) -> std::borrow::Cow<'_, str> {
 pub const WINDOWS_UNPARSED_SHELLS: &[&str] = &[
     "cmd", "powershell", "pwsh", "powershell_ise", "wsl", "wscript", "cscript", "mshta",
     "rundll32", "regsvr32",
+    // Launchers that run a command line the gate would have to parse.
+    "forfiles", "schtasks", "wmic", "runas", "mintty", "cygstart", "msiexec", "explorer",
+    "conhost",
 ];
 
 /// `true` on Windows when `word` names one of [`WINDOWS_UNPARSED_SHELLS`].
@@ -552,6 +594,10 @@ mod tests {
         assert_eq!(fold_windows_component("..").as_deref(), Some(".."));
         assert_eq!(fold_windows_component("...").as_deref(), None);
         assert_eq!(fold_windows_component(":x").as_deref(), None);
+        assert_eq!(fold_windows_component("sp*s").as_deref(), Some("sp*s"));
+        assert_eq!(fold_windows_component("[s:]paces").as_deref(), None);
+        assert_eq!(fold_windows_component("{spaces,a:b}").as_deref(), None);
+        assert_eq!(fold_windows_component("bot*.").as_deref(), None);
         assert_eq!(windows_case_key(r"C:\Users\ME"), r"c:\users\me");
     }
 
@@ -575,8 +621,9 @@ mod tests {
         if !cfg!(windows) {
             return;
         }
-        assert!(word_is_absolute("C:/x") && word_is_absolute(r"\x") && word_is_absolute("C:x"));
-        assert!(word_has_separator(r"a\b") && word_has_separator("C:x"));
+        assert!(word_is_absolute("C:/x") && word_is_absolute(r"\x") && word_is_absolute("C:"));
+        assert!(word_has_separator(r"a\b") && word_has_separator(r"C:\"));
+        assert!(!word_has_separator("s:foo:bar:") && !word_is_absolute("u:g"));
         assert_eq!(program_basename(r"C:\Windows\System32\CMD.EXE"), "cmd");
         assert_eq!(program_basename("/usr/bin/ln"), "ln");
         assert!(is_windows_unparsed_shell("PowerShell.exe") && is_windows_unparsed_shell("pwsh"));

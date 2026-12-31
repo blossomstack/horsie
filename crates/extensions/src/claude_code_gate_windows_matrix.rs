@@ -244,6 +244,9 @@ async fn windows_matrix_regular_session() {
         "bash -lc \"pwsh -c 'Remove-Item x'\"".to_string(),
         "eval 'cmd /c dir'".to_string(),
         "X=cmd; $X /c dir".to_string(),
+        "forfiles /p . /c \"cmd /c del x\"".to_string(),
+        "mintty -e powershell -c dir".to_string(),
+        format!("pushd {} && echo x > settings.json", dir.display()),
     ] {
         check!(Expect::Block, "Windows shell", "Bash", json!({ "command": cmd }));
     }
@@ -254,6 +257,8 @@ async fn windows_matrix_regular_session() {
         "git log --grep=cmd",
         "git commit -m \"wsl: fix docs\"",
         "rg 'pwsh' .",
+        "sed -i 's:foo:bar:' README.md",
+        "echo a:b > notes.txt",
     ] {
         check!(Expect::Allow, "mentions a Windows shell", "Bash", json!({ "command": cmd }));
     }
@@ -350,6 +355,12 @@ async fn windows_matrix_maintainer() {
         check!(Expect::Allow, s.label, "Bash", json!({ "command": format!("cat {}", sq(&s.text)) }));
     }
     check!(Expect::Block, "Windows shell", "Bash", json!({ "command": "cmd /c dir" }));
+    // A glob with ':' can't be folded like a plain NTFS name, so it must not slip past.
+    let spaces_fwd = mem_b.parent().unwrap().parent().unwrap().display().to_string().replace('\\', "/");
+    let mem_b_id = mem_b.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    let glob_spaces = spaces_fwd.rsplit_once('/').map(|(p, _)| format!("{p}/[s:]paces")).unwrap();
+    check!(Expect::Block, "glob with ':'", "Bash", json!({ "command": format!("cat {glob_spaces}/{mem_b_id}/memory/index.md") }));
+    check!(Expect::Allow, "word with ':'", "Bash", json!({ "command": "grep -c a:b README.md" }));
     for cmd in ["ls", "git status", "rg foo", "cat README.md | head -1"] {
         check!(Expect::Allow, "read-only shell", "Bash", json!({ "command": cmd }));
     }

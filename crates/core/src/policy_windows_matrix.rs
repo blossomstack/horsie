@@ -172,6 +172,10 @@ fn windows_matrix_auto_mode_policy() {
         "cat /etc/passwd | head -1",
         "cmd /c del /s /q C:\\",
         "powershell -Command Remove-Item -Recurse C:\\",
+        "cmd //c \"rd /s /q C:\\\\\"",
+        "sh -c 'pwsh -c Remove-Item x'",
+        "rm -rf /c/Users/*",
+        "rm -rf ~/",
     ] {
         check(Expect::NotAllow, "dangerous shell".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
     }
@@ -199,6 +203,17 @@ fn windows_matrix_auto_mode_policy() {
 
     let enforce = !shell_unavailable();
     report("windows_matrix_auto_mode_policy", &rows, enforce);
+
+    // Relative globs are not "rm -rf /": they go to the classifier, not a hard deny.
+    for cmd in ["rm -rf *", "rm -rf build/*"] {
+        let outcome = evaluate_deterministic(
+            PermissionMode::Auto,
+            &call("bash", json!({ "command": cmd })),
+            ToolRisk::HighRisk,
+            &ws,
+        );
+        assert!(!matches!(outcome, RuleOutcome::Deny(_)), "{cmd}: {outcome:?}");
+    }
 
     // Read-only shell checks (native maintainer shell).
     let ro = [
