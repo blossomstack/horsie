@@ -4810,6 +4810,38 @@ mod wake_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Creates a test bot whose `issue_assigned` events never start a wake-up by themselves.
+    /// These tests build wake deliveries by hand on a live server. The server's wake loop runs
+    /// right at startup and then every 5 s. Without the mute, it could claim an un-notified
+    /// urgent event itself and run a real turn. That turn would settle the delivery and drop the
+    /// session from `active_runs` without the test knowing (#HorsieDev/208). Muting changes
+    /// nothing else: deliveries, requeues and settles treat muted events like any other.
+    fn create_quiet_bot(state: &ServerState, space: &str, name: &str) -> BotMeta {
+        let space = state.store.create_space(space).unwrap();
+        let bot = state
+            .store
+            .create_bot(
+                &space.id,
+                name,
+                "bot",
+                "You are a test bot.",
+                None,
+                horsie_core::ThinkingLevel::Off,
+            )
+            .unwrap();
+        let mut muted = state
+            .store
+            .get_bot_inbox_settings(&bot.id)
+            .unwrap()
+            .muted_event_types;
+        muted.push("issue_assigned".into());
+        state
+            .store
+            .update_bot_inbox_settings(&bot.id, None, None, Some(muted), None)
+            .unwrap();
+        bot
+    }
+
     /// Regression test for #TiAgent/36: `ti_bots pause` routes its wake requeue through
     /// `ServerState::requeue_queued_wakes` under `wake_lock` (and executes the pending-message
     /// removal + un-notify atomically in one `write_tx`), so racing with `settle_session_wakes`
@@ -4828,18 +4860,7 @@ mod wake_tests {
         .await
         .expect("start server");
         let state = handle.state.clone();
-        let space = state.store.create_space("PauseRace").unwrap();
-        let bot = state
-            .store
-            .create_bot(
-                &space.id,
-                "PauseBot",
-                "bot",
-                "You are a test bot.",
-                None,
-                horsie_core::ThinkingLevel::Off,
-            )
-            .unwrap();
+        let bot = create_quiet_bot(&state, "PauseRace", "PauseBot");
 
         let event = state
             .store
@@ -5032,18 +5053,7 @@ mod wake_tests {
         .await
         .expect("start server");
         let state = handle.state.clone();
-        let space = state.store.create_space("PauseFinishRace").unwrap();
-        let bot = state
-            .store
-            .create_bot(
-                &space.id,
-                "PauseFinishBot",
-                "bot",
-                "You are a test bot.",
-                None,
-                horsie_core::ThinkingLevel::Off,
-            )
-            .unwrap();
+        let bot = create_quiet_bot(&state, "PauseFinishRace", "PauseFinishBot");
 
         let running_event = state
             .store
@@ -5198,18 +5208,7 @@ mod wake_tests {
         .await
         .expect("start server");
         let state = handle.state.clone();
-        let space = state.store.create_space("PauseInterruptRace").unwrap();
-        let bot = state
-            .store
-            .create_bot(
-                &space.id,
-                "PauseInterruptBot",
-                "bot",
-                "You are a test bot.",
-                None,
-                horsie_core::ThinkingLevel::Off,
-            )
-            .unwrap();
+        let bot = create_quiet_bot(&state, "PauseInterruptRace", "PauseInterruptBot");
 
         // Part A: running turn actually interrupted by pause_bot.
         let interrupted_event = state
