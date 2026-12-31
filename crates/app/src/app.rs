@@ -101,7 +101,8 @@ use horsie_api::sessions::{
     CreateSessionRequest, ForkSessionRequest, SendMessageRequest, UpdateSessionRequest,
 };
 use horsie_api::settings::{
-    ProviderConfig, ProviderInfo, ProviderKind, Settings as ApiSettings,
+    AnthropicAuthStyle, AnthropicThinkingMode, CustomProviderKind, ProviderConfig, ProviderInfo,
+    ProviderKind, Settings as ApiSettings,
     UpdateProviderConfigRequest, UpdateSettingsRequest,
 };
 use horsie_server::convert::{
@@ -225,6 +226,7 @@ fn provider_config_or_default(configs: &[ProviderConfig], id: &str) -> ProviderC
             "vertex" => ProviderKind::Vertex,
             "openai" => ProviderKind::OpenAi,
             "anthropic" => ProviderKind::Anthropic,
+            _ if id.starts_with("anthropic-custom-") => ProviderKind::CustomAnthropic,
             _ => ProviderKind::CustomOpenAi,
         };
         ProviderConfig::new(
@@ -239,8 +241,21 @@ fn provider_config_or_default(configs: &[ProviderConfig], id: &str) -> ProviderC
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
     })
+}
+
+/// An added (removable) OpenAI- or Anthropic-compatible endpoint.
+fn is_custom_provider_kind(kind: &ProviderKind) -> bool {
+    matches!(kind, ProviderKind::CustomOpenAi | ProviderKind::CustomAnthropic)
+}
+
+/// An `UpdateProviderConfigRequest` that changes nothing.
+fn empty_provider_update() -> UpdateProviderConfigRequest {
+    UpdateProviderConfigRequest::new(None, None, None, None, None, None, None, None, None, None)
 }
 
 /// Whether the user has set this provider up (shown in Settings, offered in model pickers).
@@ -256,7 +271,9 @@ fn is_provider_configured(cfg: &ProviderConfig) -> bool {
             .is_some_and(|p| !p.trim().is_empty()),
         ProviderKind::OpenAi => cfg.api_key_set || custom_url("https://api.openai.com/v1"),
         ProviderKind::Anthropic => cfg.api_key_set || custom_url("https://api.anthropic.com"),
-        ProviderKind::CustomOpenAi => !cfg.base_url.trim().is_empty(),
+        ProviderKind::CustomOpenAi | ProviderKind::CustomAnthropic => {
+            !cfg.base_url.trim().is_empty()
+        }
     }
 }
 
@@ -2363,7 +2380,7 @@ impl TiApp {
 
         let custom_openai: Vec<CustomOpenAiEntry> = provider_configs
             .iter()
-            .filter(|c| c.kind == ProviderKind::CustomOpenAi)
+            .filter(|c| is_custom_provider_kind(&c.kind))
             .map(|c| Self::build_custom_openai_entry(c.clone(), window, cx))
             .collect();
         let vertex_cfg = provider_config_or_default(&provider_configs, "vertex");
@@ -4133,22 +4150,36 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) -> CustomOpenAiEntry {
         let id = cfg.id.clone();
+        let anthropic = cfg.kind == ProviderKind::CustomAnthropic;
+        let (name_hint, url_hint) = if anthropic {
+            (
+                "Provider Name (e.g. Kimi, GLM, DeepSeek, LiteLLM)",
+                "Base URL without /v1 (e.g. https://api.moonshot.ai/anthropic)",
+            )
+        } else {
+            (
+                "Provider Name (e.g. Ollama, OpenRouter, oMLX)",
+                "Base URL (e.g. http://localhost:11434/v1)",
+            )
+        };
 
         let name_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder("Provider Name (e.g. Ollama, OpenRouter, oMLX)");
+            let mut st = InputState::new(window, cx).placeholder(name_hint);
             st.set_value(cfg.name.clone(), window, cx);
             st
         });
         let base_url_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder("Base URL (e.g. http://localhost:11434/v1)");
+            let mut st = InputState::new(window, cx).placeholder(url_hint);
             st.set_value(cfg.base_url.clone(), window, cx);
             st
         });
         let api_key_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx)
-                .placeholder("API Key (optional for local servers)")
+                .placeholder(if anthropic {
+                    "API Key (optional for local proxies)"
+                } else {
+                    "API Key (optional for local servers)"
+                })
                 .masked(true);
             st.set_value(api_key_input_value(cfg.api_key_set), window, cx);
             st
@@ -4234,7 +4265,8 @@ impl TiApp {
 
     fn replace_provider_models(&mut self, provider_id: &str, models: Vec<String>) {
         let pid = provider_id.to_string();
-        let req = UpdateProviderConfigRequest::new(None, None, None, None, None, None, Some(models));
+        let mut req = empty_provider_update();
+        req.models = Some(models);
         self.apply_provider_change(|c| async move { c.update_provider_config(&pid, &req).await });
     }
 
@@ -5148,13 +5180,32 @@ impl TiApp {
         self.sync_model_select(window, cx);
     }
 
-    fn add_custom_openai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Applies an Anthropic-compatible provider option (auth style, thinking, caching) at once.
+    fn update_custom_provider_option(
+        &mut self,
+        provider_id: &str,
+        req: UpdateProviderConfigRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = provider_id.to_string();
+        self.apply_provider_change(|c| async move { c.update_provider_config(&pid, &req).await });
+        self.sync_model_select(window, cx);
+        cx.notify();
+    }
+
+    fn add_custom_openai_provider(
+        &mut self,
+        kind: Option<CustomProviderKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.server_client.clone() else {
             self.settings_feedback = Some("Not connected to a ti-server.".to_string());
             cx.notify();
             return;
         };
-        let cfg = match self.runtime.block_on(client.create_custom_provider(None)) {
+        let cfg = match self.runtime.block_on(client.create_custom_provider(None, kind)) {
             Ok(cfg) => cfg,
             Err(err) => {
                 self.settings_feedback = Some(format!("Failed to add provider: {err}"));
@@ -14813,7 +14864,9 @@ impl TiApp {
                     api_key: Option<String>,
                     project_id: Option<String>,
                     location: Option<String>| {
-            UpdateProviderConfigRequest::new(name, base_url, api_key, project_id, location, None, None)
+            UpdateProviderConfigRequest::new(
+                name, base_url, api_key, project_id, location, None, None, None, None, None,
+            )
         };
 
         let v = self.provider_config("vertex");
@@ -15011,8 +15064,13 @@ impl TiApp {
             return;
         }
 
+        let models_path = if entry.config.kind == ProviderKind::CustomAnthropic {
+            "/v1/models"
+        } else {
+            "/models"
+        };
         entry.test_status = Some((
-            format!("Testing {}/models…", base_url.trim_end_matches('/')),
+            format!("Testing {}{models_path}…", base_url.trim_end_matches('/')),
             false,
         ));
         cx.notify();
@@ -19149,11 +19207,17 @@ impl TiApp {
         .filter_map(|(hidden, id, name, desc)| hidden.then_some((id, name, desc)))
         .collect();
 
-        let custom_openai_cards: Vec<_> = self
-            .custom_openai
-            .iter()
-            .map(|entry| self.render_custom_openai_settings(entry, cx).into_any_element())
-            .collect();
+        // OpenAI-compatible endpoints sit under OpenAI, Anthropic-compatible ones under Anthropic.
+        let mut custom_openai_cards = Vec::new();
+        let mut custom_anthropic_cards = Vec::new();
+        for entry in &self.custom_openai {
+            let card = self.render_custom_openai_settings(entry, cx).into_any_element();
+            if entry.config.kind == ProviderKind::CustomAnthropic {
+                custom_anthropic_cards.push(card);
+            } else {
+                custom_openai_cards.push(card);
+            }
+        }
 
         div()
             .w_full()
@@ -19178,6 +19242,7 @@ impl TiApp {
             .when(show_anthropic, |el| {
                 el.child(self.render_anthropic_settings(anthropic_configured, cx))
             })
+            .children(custom_anthropic_cards)
             .child(settings_section_card(
                 "Add Native Provider",
                 None,
@@ -19205,10 +19270,24 @@ impl TiApp {
                                 .icon(IconName::Plus)
                                 .label("OpenAI Compatible · Add another endpoint")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_custom_openai_provider(window, cx);
+                                    this.add_custom_openai_provider(None, window, cx);
                                 })),
                         )
                     })
+                    .child(
+                        Button::new("add-custom-anthropic-provider-btn")
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Anthropic Compatible · Kimi, GLM, DeepSeek, proxies")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_custom_openai_provider(
+                                    Some(CustomProviderKind::Anthropic),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
                     .into_any_element(),
                 &theme,
             ))
@@ -20693,6 +20772,141 @@ impl TiApp {
         )
     }
 
+    /// Auth header, thinking shape and prompt caching for an Anthropic-compatible endpoint.
+    /// Each choice is saved right away.
+    fn render_custom_anthropic_options(
+        &self,
+        cfg: &ProviderConfig,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let auth = cfg.auth_style.clone().unwrap_or(AnthropicAuthStyle::ApiKey);
+        let thinking = cfg.thinking_mode.clone().unwrap_or(AnthropicThinkingMode::Off);
+        let caching = cfg.prompt_caching.unwrap_or(false);
+
+        let choice = |key: &str,
+                      label: &'static str,
+                      selected: bool,
+                      req: UpdateProviderConfigRequest,
+                      cx: &mut Context<Self>| {
+            let pid = cfg.id.clone();
+            Button::new(SharedString::from(format!("{key}-{}", cfg.id)))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !selected {
+                        this.update_custom_provider_option(&pid, req.clone(), window, cx);
+                    }
+                }))
+        };
+        let with = |f: &dyn Fn(&mut UpdateProviderConfigRequest)| {
+            let mut req = empty_provider_update();
+            f(&mut req);
+            req
+        };
+        let row = |label: &'static str, hint: &'static str, buttons: Vec<Button>| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_xs().text_color(theme.foreground).child(label))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        ),
+                )
+                .child(div().flex_shrink_0().flex().gap_1().children(buttons))
+        };
+
+        let auth_buttons = vec![
+            choice(
+                "anthropic-auth-key",
+                "x-api-key",
+                auth == AnthropicAuthStyle::ApiKey,
+                with(&|r| r.auth_style = Some(AnthropicAuthStyle::ApiKey)),
+                cx,
+            ),
+            choice(
+                "anthropic-auth-bearer",
+                "Bearer",
+                auth == AnthropicAuthStyle::Bearer,
+                with(&|r| r.auth_style = Some(AnthropicAuthStyle::Bearer)),
+                cx,
+            ),
+        ];
+        let thinking_buttons = vec![
+            choice(
+                "anthropic-thinking-off",
+                "Off",
+                thinking == AnthropicThinkingMode::Off,
+                with(&|r| r.thinking_mode = Some(AnthropicThinkingMode::Off)),
+                cx,
+            ),
+            choice(
+                "anthropic-thinking-budget",
+                "Budget",
+                thinking == AnthropicThinkingMode::Budget,
+                with(&|r| r.thinking_mode = Some(AnthropicThinkingMode::Budget)),
+                cx,
+            ),
+            choice(
+                "anthropic-thinking-adaptive",
+                "Adaptive",
+                thinking == AnthropicThinkingMode::Adaptive,
+                with(&|r| r.thinking_mode = Some(AnthropicThinkingMode::Adaptive)),
+                cx,
+            ),
+        ];
+        let caching_buttons = vec![
+            choice(
+                "anthropic-caching-off",
+                "Off",
+                !caching,
+                with(&|r| r.prompt_caching = Some(false)),
+                cx,
+            ),
+            choice(
+                "anthropic-caching-on",
+                "On",
+                caching,
+                with(&|r| r.prompt_caching = Some(true)),
+                cx,
+            ),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(row(
+                "Auth header",
+                "How the API key is sent",
+                auth_buttons,
+            ))
+            .child(row(
+                "Extended thinking",
+                "Budget: thinking.budget_tokens · Adaptive: current Claude models",
+                thinking_buttons,
+            ))
+            .child(row(
+                "Prompt caching",
+                "Send cache_control breakpoints",
+                caching_buttons,
+            ))
+    }
+
     fn render_custom_openai_settings(
         &self,
         entry: &CustomOpenAiEntry,
@@ -20712,6 +20926,11 @@ impl TiApp {
             }
         };
         let name_for_delete = display_name.clone();
+        let is_anthropic = cfg.kind == ProviderKind::CustomAnthropic;
+        let anthropic_options = is_anthropic.then(|| {
+            self.render_custom_anthropic_options(&cfg, cx)
+                .into_any_element()
+        });
 
         GroupBox::new().outline().child(
             div()
@@ -20762,7 +20981,11 @@ impl TiApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child("Custom OpenAI-compatible endpoint"),
+                                                .child(if is_anthropic {
+                                                    "Anthropic-compatible endpoint (Messages API)"
+                                                } else {
+                                                    "Custom OpenAI-compatible endpoint"
+                                                }),
                                         ),
                                 ),
                         )
@@ -20864,6 +21087,7 @@ impl TiApp {
                                 .child(Input::new(&entry.api_key_input).small().mask_toggle()),
                         ),
                 )
+                .children(anthropic_options)
                 .child(
                     div()
                         .px_3()
@@ -20888,8 +21112,13 @@ impl TiApp {
                                         .text_color(theme.muted_foreground)
                                         .truncate()
                                         .child(if entry.discovered_models.is_empty() {
-                                            "Verify endpoint & pull models from GET /models"
-                                                .to_string()
+                                            if is_anthropic {
+                                                "Verify endpoint & pull models from GET /v1/models (or add them below)"
+                                                    .to_string()
+                                            } else {
+                                                "Verify endpoint & pull models from GET /models"
+                                                    .to_string()
+                                            }
                                         } else {
                                             format!(
                                                 "{} remote model{} loaded from endpoint",
@@ -31563,7 +31792,7 @@ impl TiApp {
 
         let customs: Vec<ProviderConfig> = configs
             .iter()
-            .filter(|c| c.kind == ProviderKind::CustomOpenAi)
+            .filter(|c| is_custom_provider_kind(&c.kind))
             .cloned()
             .collect();
         self.custom_openai
