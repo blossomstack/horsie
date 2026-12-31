@@ -103,12 +103,20 @@ describe("commsUtils — shouldShowRecipient & clamping", () => {
     );
   });
 
-  it("keeps agent→agent and user→agent recipients", () => {
+  it("keeps agent→agent recipients", () => {
     expect(
       shouldShowRecipient(sampleFeedItem({ senderType: "bot", recipientAlias: "@Marketing" })),
     ).toBe(true);
+  });
+
+  it("hides the user's own target unless Horsie auto-routed it", () => {
     expect(
       shouldShowRecipient(sampleFeedItem({ senderType: "user", recipientAlias: "@Engineering" })),
+    ).toBe(false);
+    expect(
+      shouldShowRecipient(
+        sampleFeedItem({ senderType: "user", recipientAlias: "@Engineering", routedBy: "auto" }),
+      ),
     ).toBe(true);
   });
 

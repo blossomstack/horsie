@@ -126,19 +126,16 @@ export function isUserSender(item: CommsFeedItem): boolean {
  * Returns whether the `→ @recipient` routing target should be shown in a Comms bubble header.
  *
  * Omits redundant `→ @You` (case-insensitive, with or without leading `@`) on non-user bubbles
- * and empty recipients on any bubble. Keeps agent→agent routing (`Marketing → @Engineering`)
- * and user→agent targets (`→ @Engineering, @Marketing`).
+ * and empty recipients on any bubble. Keeps agent→agent routing (`Marketing → @Engineering`).
+ * The user's own bubbles show no target (their @mentions already name it), except when Horsie
+ * auto-routed the message: the user picked no target then, so the bubble shows where it went.
  */
 export function shouldShowRecipient(item: CommsFeedItem): boolean {
   const raw = item.recipientAlias.trim();
   if (!raw) return false;
-  if (!isUserSender(item)) {
-    const normalized = raw.replace(/^@+/, "").trim().toLowerCase();
-    if (!normalized || normalized === "you") {
-      return false;
-    }
-  }
-  return true;
+  if (isUserSender(item)) return isAutoRoutedItem(item);
+  const normalized = raw.replace(/^@+/, "").trim().toLowerCase();
+  return Boolean(normalized) && normalized !== "you";
 }
 
 export function recipientPillLabel(item: CommsFeedItem): string {

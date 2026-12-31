@@ -298,3 +298,61 @@ describe("CommsMessageBubble — page links", () => {
     expect(navigateMock).toHaveBeenCalledWith({ kind: "page", pageId: "pg-7", spaceId: "sp-eng" });
   });
 });
+
+describe("CommsMessageBubble — sender/target labels", () => {
+  function renderBubble(item: CommsFeedItem) {
+    return render(
+      <CommsMessageBubble
+        item={item}
+        botsBySpace={{}}
+        expanded={false}
+        onToggleExpand={() => {}}
+        onSelectThread={() => {}}
+        onJumpToSpace={() => {}}
+        onOpenImage={() => {}}
+      />,
+    );
+  }
+
+  it("hides the You → target line on the user's own messages but keeps it accessible", () => {
+    renderBubble(
+      makeItem("m-user", {
+        sourceKind: "user_to_maintainer",
+        senderType: "user",
+        senderName: "",
+        senderSpaceId: undefined,
+        recipientAlias: "@Engineering",
+        recipientSpaceId: "sp-eng",
+        body: "@Engineering ship it",
+      }),
+    );
+    const bubble = screen.getByRole("group", { name: "Your message to @Engineering" });
+    expect(bubble).toHaveTextContent("@Engineering ship it");
+    expect(screen.queryByText("You")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "@Engineering" })).not.toBeInTheDocument();
+  });
+
+  it("shows where Horsie auto-routed a user message", () => {
+    renderBubble(
+      makeItem("m-auto", {
+        sourceKind: "user_to_maintainer",
+        senderType: "user",
+        senderName: "",
+        senderSpaceId: undefined,
+        recipientAlias: "@Engineering",
+        recipientSpaceId: "sp-eng",
+        routedBy: "auto",
+        body: "can someone fix the build?",
+      }),
+    );
+    expect(screen.getByRole("group", { name: "Your message to @Engineering" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "@Engineering" })).toBeInTheDocument();
+    expect(screen.queryByText("You")).not.toBeInTheDocument();
+  });
+
+  it("keeps the sender and target label on agent messages", () => {
+    renderBubble(makeItem("m-agent", { recipientAlias: "@Marketing", recipientSpaceId: "sp-mkt" }));
+    expect(screen.getByText("Engineering")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "@Marketing" })).toBeInTheDocument();
+  });
+});
