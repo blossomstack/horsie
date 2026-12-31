@@ -88,6 +88,9 @@ pub fn parse_command_line(input: &str) -> Result<AppCommand, String> {
                 text: text.to_string(),
             })
         }
+        "inbox" | "b" | "for-me" => Ok(AppCommand::ShowInbox {
+            space: rest.map(str::to_string),
+        }),
         "stop" | "interrupt" => Ok(AppCommand::Interrupt),
         "refresh" | "r" => Ok(AppCommand::Refresh),
         "quit" | "q" | "exit" => Ok(AppCommand::Quit),
@@ -235,6 +238,8 @@ async fn bootstrap_state(client: &TiClient, state: &mut AppState) -> Result<()> 
         }
     }
 
+    refresh_user_inbox(client, state).await;
+
     if let Some(first_id) = state.spaces.first().map(|s| s.id.clone())
         && let Err(err) = execute_command(
             client,
@@ -251,9 +256,18 @@ async fn bootstrap_state(client: &TiClient, state: &mut AppState) -> Result<()> 
     Ok(())
 }
 
+async fn refresh_user_inbox(client: &TiClient, state: &mut AppState) {
+    match client.list_user_inbox(Some("all"), None).await {
+        Ok(resp) => state.apply_user_inbox(resp.items, resp.open_count),
+        Err(err) if is_not_found(&err) => state.inbox_unavailable = true,
+        Err(_) => {}
+    }
+}
+
 async fn handle_sse_followup(client: &TiClient, state: &mut AppState, follow_up: SseFollowUp) {
     match follow_up {
         SseFollowUp::None => {}
+        SseFollowUp::RefreshUserInbox => refresh_user_inbox(client, state).await,
         SseFollowUp::RefreshSpaces => {
             if let Ok(spaces) = client.list_spaces().await {
                 state.apply_spaces(spaces);
@@ -711,6 +725,49 @@ pub async fn execute_command(
             }
         }
 
+        AppCommand::ShowInbox { space } => {
+            if let Some(q) = space {
+                let sid = resolve_or_refresh_space(client, state, &q).await?;
+                state.active_space_id = Some(sid);
+                state.inbox_space_only = true;
+            }
+            refresh_user_inbox(client, state).await;
+            state.active_view = ViewKind::Inbox;
+            state.selected_index = 0;
+            let msg = format!("Inbox · {} open", state.user_inbox_open_count);
+            state.set_notice(msg.clone());
+            Ok(msg)
+        }
+
+        AppCommand::ResolveInboxItem {
+            item_id,
+            status,
+            note,
+        } => {
+            let status = status.trim().to_lowercase();
+            if !matches!(status.as_str(), "done" | "dismissed") {
+                anyhow::bail!("status must be 'done' or 'dismissed'");
+            }
+            let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let item = client
+                .resolve_user_inbox_item(&item_id, &status, note.as_deref())
+                .await?;
+            let title = item.title.clone();
+            state.upsert_user_inbox_item(item);
+            let msg = format!("Marked {status}: {title}");
+            state.set_notice(msg.clone());
+            Ok(msg)
+        }
+
+        AppCommand::ReopenInboxItem { item_id } => {
+            let item = client.reopen_user_inbox_item(&item_id).await?;
+            let title = item.title.clone();
+            state.upsert_user_inbox_item(item);
+            let msg = format!("Reopened: {title}");
+            state.set_notice(msg.clone());
+            Ok(msg)
+        }
+
         AppCommand::Interrupt => {
             let session_id = state
                 .active_session_id
@@ -755,6 +812,7 @@ pub async fn execute_command(
             {
                 state.active_issue_detail = Some(detail);
             }
+            refresh_user_inbox(client, state).await;
             if state.active_view == ViewKind::PageViewer
                 && let Some(page_id) = state.active_page.as_ref().map(|p| p.id.clone())
                 && let Ok(page) = client.get_page(&page_id).await
@@ -777,6 +835,93 @@ pub async fn execute_command(
 
         AppCommand::Quit => Ok("quitting".to_string()),
     }
+}
+
+/// Inbox-view key handling. Returns `Some(result)` when the key was consumed
+/// (`result` being an optional command to execute), or `None` to fall through.
+fn handle_inbox_key(state: &mut AppState, key: KeyEvent) -> Option<Option<AppCommand>> {
+    let items = state.filtered_inbox_items();
+    let len = items.len();
+    let selected = items
+        .get(state.selected_index)
+        .map(|i| (i.id.clone(), i.status.clone(), i.session_id.clone()));
+    drop(items);
+
+    let is_open = |s: &horsie_api::user_inbox::UserInboxStatus| {
+        matches!(s, horsie_api::user_inbox::UserInboxStatus::Open)
+    };
+
+    let result = match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if len > 0 {
+                state.selected_index = (state.selected_index + 1).min(len - 1);
+            }
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.selected_index = state.selected_index.saturating_sub(1);
+            None
+        }
+        KeyCode::Char('f') => {
+            state.inbox_filter = state.inbox_filter.next();
+            state.selected_index = 0;
+            state.set_notice(format!("Inbox filter: {}", state.inbox_filter.label()));
+            None
+        }
+        KeyCode::Char('a') => {
+            state.inbox_space_only = !state.inbox_space_only;
+            state.selected_index = 0;
+            let scope = if state.inbox_space_only {
+                state
+                    .active_space()
+                    .map(|s| format!("space {}", s.name))
+                    .unwrap_or_else(|| "active space".to_string())
+            } else {
+                "all spaces".to_string()
+            };
+            state.set_notice(format!("Inbox scope: {scope}"));
+            None
+        }
+        KeyCode::Char('d') | KeyCode::Char('x') => match selected {
+            Some((id, status, _)) if is_open(&status) => Some(AppCommand::ResolveInboxItem {
+                item_id: id,
+                status: if key.code == KeyCode::Char('d') { "done" } else { "dismissed" }
+                    .to_string(),
+                note: None,
+            }),
+            Some(_) => {
+                state.set_notice("Item already resolved — press 'o' to reopen");
+                None
+            }
+            None => None,
+        },
+        KeyCode::Char('n') => match selected {
+            Some((id, status, _)) if is_open(&status) => {
+                state.inbox_note_target_id = Some(id);
+                state.input_mode = InputMode::InboxNotePrompt;
+                state.clear_input();
+                None
+            }
+            _ => None,
+        },
+        KeyCode::Char('o') => match selected {
+            Some((id, status, _)) if !is_open(&status) => {
+                Some(AppCommand::ReopenInboxItem { item_id: id })
+            }
+            _ => None,
+        },
+        KeyCode::Enter => match selected {
+            Some((_, _, Some(session_id))) => Some(AppCommand::OpenSession { session_id }),
+            Some(_) => {
+                state.set_notice("No linked session for this item");
+                None
+            }
+            None => None,
+        },
+        KeyCode::Esc => Some(AppCommand::OpenMaintainer { space: None }),
+        _ => return None,
+    };
+    Some(result)
 }
 
 async fn resolve_or_refresh_space(
@@ -852,6 +997,22 @@ async fn handle_key_event(
                         state.set_notice("Answer submitted");
                     }
                 }
+            }
+            None
+        }
+        InputMode::InboxNotePrompt => {
+            if let Some(submitted) = handle_text_edit_key(state, key, false)
+                && let Some(item_id) = state.inbox_note_target_id.take()
+            {
+                let note = submitted.trim().to_string();
+                return Some(AppCommand::ResolveInboxItem {
+                    item_id,
+                    status: "done".to_string(),
+                    note: (!note.is_empty()).then_some(note),
+                });
+            }
+            if state.input_mode == InputMode::Normal {
+                state.inbox_note_target_id = None;
             }
             None
         }
@@ -1168,6 +1329,13 @@ async fn handle_normal_key(
         }
     }
 
+    if state.active_view == ViewKind::Inbox
+        && !ctrl
+        && let Some(cmd) = handle_inbox_key(state, key)
+    {
+        return cmd;
+    }
+
     if state.active_view == ViewKind::PagesList
         && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
         && !ctrl
@@ -1206,6 +1374,7 @@ async fn handle_normal_key(
         KeyCode::Char('g') if !ctrl => return Some(AppCommand::ShowSpaces),
         KeyCode::Char('m') if !ctrl => return Some(AppCommand::OpenMaintainer { space: None }),
         KeyCode::Char('p') if !ctrl => return Some(AppCommand::ShowPages { space: None }),
+        KeyCode::Char('b') if !ctrl => return Some(AppCommand::ShowInbox { space: None }),
         KeyCode::Char('r') if !ctrl => return Some(AppCommand::Refresh),
         _ => {}
     }
@@ -1342,7 +1511,7 @@ async fn handle_normal_key(
                 _ => {}
             }
         }
-        ViewKind::PageViewer => {}
+        ViewKind::PageViewer | ViewKind::Inbox => {}
         ViewKind::MaintainerSession | ViewKind::RegularSession => match key.code {
             KeyCode::Enter | KeyCode::Char('c') | KeyCode::Tab => {
                 state.input_mode = InputMode::Compose;

@@ -1,5 +1,5 @@
 use crate::protocol::{
-    IssueSnapshot, SessionSnapshot, SpaceSnapshot, StateSnapshot, ViewKind,
+    IssueSnapshot, SessionSnapshot, SpaceSnapshot, StateSnapshot, UserInboxSnapshot, ViewKind,
 };
 use chrono::Utc;
 use std::collections::HashMap;
@@ -16,6 +16,7 @@ use horsie_api::sessions::{
     SessionViewResponse, TextBlock,
 };
 use horsie_api::spaces::{Space, SpaceViewResponse};
+use horsie_api::user_inbox::{UserInboxItem, UserInboxStatus, UserInboxUrgency};
 use horsie_client::ConnectionState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +90,40 @@ pub struct CachedSpace {
     pub pages_loaded: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboxFilter {
+    #[default]
+    Open,
+    Resolved,
+    All,
+}
+
+impl InboxFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Open => Self::Resolved,
+            Self::Resolved => Self::All,
+            Self::All => Self::Open,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Resolved => "Resolved",
+            Self::All => "All",
+        }
+    }
+
+    pub fn matches(self, status: &UserInboxStatus) -> bool {
+        match self {
+            Self::Open => matches!(status, UserInboxStatus::Open),
+            Self::Resolved => matches!(status, UserInboxStatus::Done | UserInboxStatus::Dismissed),
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
@@ -98,6 +133,7 @@ pub enum InputMode {
     NewIssuePrompt,
     QuestionPrompt,
     PageTextPrompt,
+    InboxNotePrompt,
 }
 
 /// Follow-up work requested by the SSE reducer (executed asynchronously by the runtime).
@@ -108,6 +144,7 @@ pub enum SseFollowUp {
     RefreshSpace(String),
     RefreshIssues(String),
     RefreshPages(String),
+    RefreshUserInbox,
     RefreshActiveSession,
 }
 
@@ -160,6 +197,14 @@ pub struct AppState {
     pub page_text_target_block_id: Option<String>,
     pub page_text_is_note: bool,
 
+    // User Inbox ("For Me") state
+    pub user_inbox_items: Vec<UserInboxItem>,
+    pub user_inbox_open_count: u64,
+    pub inbox_filter: InboxFilter,
+    pub inbox_space_only: bool,
+    pub inbox_unavailable: bool,
+    pub inbox_note_target_id: Option<String>,
+
     pub input_mode: InputMode,
     pub input_buffer: String,
     /// Character index (not byte index) within `input_buffer`.
@@ -210,6 +255,12 @@ impl AppState {
             page_scroll: 0,
             page_text_target_block_id: None,
             page_text_is_note: false,
+            user_inbox_items: Vec::new(),
+            user_inbox_open_count: 0,
+            inbox_filter: InboxFilter::Open,
+            inbox_space_only: false,
+            inbox_unavailable: false,
+            inbox_note_target_id: None,
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             input_cursor: 0,
@@ -999,6 +1050,10 @@ impl AppState {
                 }
                 SseFollowUp::None
             }
+            ServerEvent::UserInboxUpdated(ev) => {
+                self.user_inbox_open_count = ev.open_count;
+                SseFollowUp::RefreshUserInbox
+            }
             _ => SseFollowUp::None,
         };
 
@@ -1080,6 +1135,24 @@ impl AppState {
             })
             .collect();
 
+        let user_inbox = self
+            .filtered_inbox_items()
+            .into_iter()
+            .map(|item| UserInboxSnapshot {
+                id: item.id.clone(),
+                space_id: item.space_id.clone(),
+                space_name: item.space_name.clone(),
+                session_id: item.session_id.clone(),
+                title: item.title.clone(),
+                summary: item.summary.clone(),
+                kind: item.kind.clone(),
+                urgency: item.urgency.clone(),
+                status: item.status.clone(),
+                link: item.link.clone(),
+                updated_at: item.updated_at.clone(),
+            })
+            .collect();
+
         let active_space_name = self.active_space().map(|s| s.name.clone());
         let active_session_title = self.active_session.as_ref().map(|s| s.title.clone());
 
@@ -1097,8 +1170,72 @@ impl AppState {
             spaces,
             sessions,
             issues,
+            user_inbox_open_count: self.user_inbox_open_count,
+            user_inbox,
             updated_at: self.updated_at.clone(),
         }
+    }
+
+    pub fn apply_user_inbox(&mut self, items: Vec<UserInboxItem>, open_count: u64) {
+        self.user_inbox_items = items;
+        self.user_inbox_open_count = open_count;
+        self.inbox_unavailable = false;
+        if self.active_view == ViewKind::Inbox {
+            let max_idx = self.filtered_inbox_items().len().saturating_sub(1);
+            self.selected_index = self.selected_index.min(max_idx);
+        }
+        self.touch();
+    }
+
+    pub fn upsert_user_inbox_item(&mut self, updated: UserInboxItem) {
+        if let Some(slot) = self
+            .user_inbox_items
+            .iter_mut()
+            .find(|item| item.id == updated.id)
+        {
+            *slot = updated;
+        } else {
+            self.user_inbox_items.push(updated);
+        }
+        self.user_inbox_open_count = self
+            .user_inbox_items
+            .iter()
+            .filter(|i| matches!(i.status, UserInboxStatus::Open))
+            .count() as u64;
+        if self.active_view == ViewKind::Inbox {
+            let max_idx = self.filtered_inbox_items().len().saturating_sub(1);
+            self.selected_index = self.selected_index.min(max_idx);
+        }
+        self.touch();
+    }
+
+    pub fn filtered_inbox_items(&self) -> Vec<&UserInboxItem> {
+        let mut items: Vec<&UserInboxItem> = self
+            .user_inbox_items
+            .iter()
+            .filter(|item| self.inbox_filter.matches(&item.status))
+            .filter(|item| {
+                if !self.inbox_space_only {
+                    return true;
+                }
+                match self.active_space_id.as_deref() {
+                    Some(sid) => item.space_id == sid,
+                    None => true,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            let rank = |u: &UserInboxUrgency| match u {
+                UserInboxUrgency::Urgent => 0,
+                UserInboxUrgency::High => 1,
+                UserInboxUrgency::Normal => 2,
+                UserInboxUrgency::Low => 3,
+            };
+            rank(&a.urgency)
+                .cmp(&rank(&b.urgency))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        items
     }
 }
 
@@ -1370,5 +1507,85 @@ mod tests {
         assert!(state.active_issue_detail.is_none());
         assert_eq!(state.status_notice.as_deref(), Some("Issue was deleted"));
         assert_eq!(state.selected_index, 0);
+    }
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+    use horsie_api::user_inbox::UserInboxKind;
+
+    pub(crate) fn make_item(
+        id: &str,
+        space: &str,
+        urgency: UserInboxUrgency,
+        status: UserInboxStatus,
+        created_at: &str,
+    ) -> UserInboxItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "spaceId": space,
+            "spaceName": format!("Space {space}"),
+            "sessionId": format!("sess-{id}"),
+            "title": format!("Item {id}"),
+            "summary": "Please decide\nsecond line",
+            "kind": serde_json::to_value(UserInboxKind::Decision).unwrap(),
+            "urgency": serde_json::to_value(urgency).unwrap(),
+            "status": serde_json::to_value(status).unwrap(),
+            "createdAt": created_at,
+            "updatedAt": created_at,
+        }))
+        .expect("inbox item json")
+    }
+
+    #[test]
+    fn filters_sorts_and_scopes_inbox_items() {
+        let mut state = AppState::new("http://127.0.0.1:7421".into());
+        state.active_space_id = Some("s1".into());
+        state.apply_user_inbox(
+            vec![
+                make_item("a", "s1", UserInboxUrgency::Normal, UserInboxStatus::Open, "2026-12-30T10:00:00Z"),
+                make_item("b", "s2", UserInboxUrgency::Urgent, UserInboxStatus::Open, "2026-12-30T09:00:00Z"),
+                make_item("c", "s1", UserInboxUrgency::High, UserInboxStatus::Done, "2026-12-30T11:00:00Z"),
+                make_item("d", "s1", UserInboxUrgency::Normal, UserInboxStatus::Open, "2026-12-30T12:00:00Z"),
+            ],
+            3,
+        );
+
+        let ids: Vec<_> = state.filtered_inbox_items().iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "d", "a"], "urgent first, then newest");
+
+        state.inbox_space_only = true;
+        let ids: Vec<_> = state.filtered_inbox_items().iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["d", "a"]);
+
+        state.inbox_space_only = false;
+        state.inbox_filter = InboxFilter::Resolved;
+        let ids: Vec<_> = state.filtered_inbox_items().iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["c"]);
+        assert_eq!(state.inbox_filter.next(), InboxFilter::All);
+    }
+
+    #[test]
+    fn upsert_recomputes_open_count_and_sse_requests_refresh() {
+        let mut state = AppState::new("http://127.0.0.1:7421".into());
+        state.apply_user_inbox(
+            vec![make_item("a", "s1", UserInboxUrgency::Normal, UserInboxStatus::Open, "2026-12-30T10:00:00Z")],
+            1,
+        );
+        state.upsert_user_inbox_item(make_item(
+            "a",
+            "s1",
+            UserInboxUrgency::Normal,
+            UserInboxStatus::Done,
+            "2026-12-30T10:00:00Z",
+        ));
+        assert_eq!(state.user_inbox_open_count, 0);
+
+        let follow = state.apply_sse_event(ServerEvent::UserInboxUpdated(
+            horsie_api::events::UserInboxUpdatedEvent::new(Some("z".into()), Some("s1".into()), 4),
+        ));
+        assert_eq!(follow, SseFollowUp::RefreshUserInbox);
+        assert_eq!(state.user_inbox_open_count, 4);
     }
 }

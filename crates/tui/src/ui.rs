@@ -1,7 +1,7 @@
 use crate::markdown::render_markdown_with_width;
 use crate::notifications::{EventNotificationKind, parse_event_notification};
 use crate::protocol::ViewKind;
-use crate::state::{AppState, InputMode};
+use crate::state::{AppState, InboxFilter, InputMode};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,6 +11,7 @@ use horsie_api::common::Role;
 use horsie_api::issues::IssueStatus;
 use horsie_api::pages::{CalloutTone, ChoiceKind, PageBlock, PageStatus};
 use horsie_api::sessions::ContentBlock;
+use horsie_api::user_inbox::{UserInboxKind, UserInboxStatus, UserInboxUrgency};
 use horsie_client::ConnectionState;
 use unicode_width::UnicodeWidthChar;
 
@@ -43,7 +44,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         | InputMode::NewSessionPrompt
         | InputMode::NewIssuePrompt
         | InputMode::QuestionPrompt
-        | InputMode::PageTextPrompt => 4,
+        | InputMode::PageTextPrompt
+        | InputMode::InboxNotePrompt => 4,
         InputMode::Normal if is_chat => 4, // hairline + prompt + hairline + status
         InputMode::Normal => 2,            // hairline + status
     };
@@ -81,6 +83,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         ViewKind::IssueDetail => render_issue_detail(frame, chunks[2], state),
         ViewKind::PagesList => render_pages_list(frame, chunks[2], state),
         ViewKind::PageViewer => render_page_viewer(frame, chunks[2], state),
+        ViewKind::Inbox => render_inbox(frame, chunks[2], state),
     }
 
     render_footer(frame, chunks[3], state, is_chat);
@@ -197,6 +200,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ViewKind::PagesList => {
             spans.push(Span::styled("  /  Pages", Style::default().fg(FG_MUTED)));
         }
+        ViewKind::Inbox => {
+            spans.push(Span::styled("  /  Inbox", Style::default().fg(FG_MUTED)));
+            spans.push(Span::styled(
+                format!("  [{}]", state.inbox_filter.label()),
+                Style::default().fg(ACCENT_CYAN),
+            ));
+            if state.inbox_space_only {
+                spans.push(Span::styled(
+                    "  [this space]",
+                    Style::default().fg(ACCENT_YELLOW),
+                ));
+            }
+        }
         ViewKind::PageViewer => {
             spans.push(Span::styled("  /  Pages", Style::default().fg(FG_MUTED)));
             if let Some(ref page) = state.active_page {
@@ -228,6 +244,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         spans.push(Span::styled(
             format!("   {spin} working"),
             Style::default().fg(ACCENT_YELLOW),
+        ));
+    }
+
+    if state.user_inbox_open_count > 0 && state.active_view != ViewKind::Inbox {
+        let has_urgent = state.user_inbox_items.iter().any(|i| {
+            matches!(i.status, UserInboxStatus::Open)
+                && matches!(i.urgency, UserInboxUrgency::Urgent | UserInboxUrgency::High)
+        });
+        spans.push(Span::styled(
+            format!("   ◆ {} for you [b]", state.user_inbox_open_count),
+            Style::default()
+                .fg(if has_urgent { ACCENT_RED } else { ACCENT_MAGENTA })
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -627,6 +656,207 @@ fn render_issue_detail(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .min(u16::MAX as usize) as u16;
     let scroll_y = state.detail_scroll.min(max_scroll);
     frame.render_widget(paragraph.scroll((scroll_y, 0)), padded);
+}
+
+fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if state.inbox_unavailable {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Inbox not available on this server",
+                Style::default()
+                    .fg(ACCENT_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let items = state.filtered_inbox_items();
+    if items.is_empty() {
+        let msg = match state.inbox_filter {
+            InboxFilter::Open => "  Inbox zero — nothing needs you right now. (f: show resolved)",
+            InboxFilter::Resolved => "  No resolved items. (f: change filter)",
+            InboxFilter::All => "  Inbox is empty.",
+        };
+        let p = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(msg, Style::default().fg(FG_MUTED))),
+        ]);
+        frame.render_widget(p, area);
+        return;
+    }
+
+    let padded = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y,
+        width: area.width.saturating_sub(2).max(1),
+        height: area.height,
+    };
+    let total_w = padded.width as usize;
+    let selected = state.selected_index.min(items.len() - 1);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_line_start = 0usize;
+    let mut selected_line_end = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_sel = idx == selected;
+        if is_sel {
+            selected_line_start = lines.len();
+        }
+        let resolved = !matches!(item.status, UserInboxStatus::Open);
+        let (dot, dot_color) = match item.urgency {
+            UserInboxUrgency::Urgent => ("●", ACCENT_RED),
+            UserInboxUrgency::High => ("●", ACCENT_YELLOW),
+            UserInboxUrgency::Normal => ("●", ACCENT_BLUE),
+            UserInboxUrgency::Low => ("○", FG_MUTED),
+        };
+        let kind = match item.kind {
+            UserInboxKind::Decision => "decision",
+            UserInboxKind::Approval => "approval",
+            UserInboxKind::Credentials => "credentials",
+            UserInboxKind::Review => "review",
+            UserInboxKind::Action => "action",
+        };
+        let space = item
+            .space_name
+            .clone()
+            .unwrap_or_else(|| short_id(&item.space_id).to_string());
+        let when = relative_time(&item.created_at);
+        let meta = format!("{space} · {when}");
+
+        let bg = if is_sel { SELECT_BG } else { Color::Reset };
+        let marker = if is_sel { "▌" } else { " " };
+        let title_style = if resolved {
+            Style::default()
+                .fg(FG_MUTED)
+                .bg(bg)
+                .add_modifier(Modifier::CROSSED_OUT)
+        } else {
+            Style::default()
+                .fg(Color::White)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        };
+
+        let left_w = 2 + 2 + kind.chars().count() + 2;
+        let meta_w = meta.chars().count();
+        let title_max = total_w.saturating_sub(left_w + meta_w + 2).max(8);
+        let title = truncate_chars(&item.title, title_max);
+        let gap = total_w
+            .saturating_sub(left_w + title.chars().count() + meta_w)
+            .max(1);
+
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(ACCENT_CYAN).bg(bg)),
+            Span::styled(
+                format!(" {dot} "),
+                Style::default()
+                    .fg(if resolved { FG_SUBTLE } else { dot_color })
+                    .bg(bg),
+            ),
+            Span::styled(format!("{kind}  "), Style::default().fg(FG_MUTED).bg(bg)),
+            Span::styled(title, title_style),
+            Span::styled(
+                format!("{}{meta}", " ".repeat(gap)),
+                Style::default().fg(FG_MUTED).bg(bg),
+            ),
+        ]));
+
+        let summary = item.summary.trim();
+        if !summary.is_empty() {
+            if is_sel {
+                for raw in summary.lines().take(6) {
+                    lines.push(Line::from(vec![
+                        Span::styled("▌", Style::default().fg(ACCENT_CYAN)),
+                        Span::styled(
+                            format!("     {}", truncate_chars(raw, total_w.saturating_sub(7))),
+                            Style::default().fg(FG_PRIMARY),
+                        ),
+                    ]));
+                }
+            } else {
+                let first = summary.lines().next().unwrap_or("");
+                lines.push(Line::from(Span::styled(
+                    format!("      {}", truncate_chars(first, total_w.saturating_sub(7))),
+                    Style::default().fg(FG_MUTED),
+                )));
+            }
+        }
+
+        if is_sel {
+            if let Some(ref note) = item.resolution_note
+                && !note.trim().is_empty()
+            {
+                lines.push(Line::from(vec![
+                    Span::styled("▌", Style::default().fg(ACCENT_CYAN)),
+                    Span::styled("     note: ", Style::default().fg(FG_SUBTLE)),
+                    Span::styled(note.trim().to_string(), Style::default().fg(FG_MUTED)),
+                ]));
+            }
+            let mut actions = Vec::new();
+            if item.session_id.is_some() {
+                actions.push("Enter open session");
+            }
+            if resolved {
+                actions.push("o reopen");
+            } else {
+                actions.extend(["d done", "n done + note", "x dismiss"]);
+            }
+            if let Some(ref link) = item.link
+                && !link.is_empty()
+            {
+                lines.push(Line::from(vec![
+                    Span::styled("▌", Style::default().fg(ACCENT_CYAN)),
+                    Span::styled(
+                        format!("     {}", truncate_chars(link, total_w.saturating_sub(7))),
+                        Style::default().fg(ACCENT_BLUE),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("▌", Style::default().fg(ACCENT_CYAN)),
+                Span::styled(
+                    format!("     {}", actions.join(" · ")),
+                    Style::default().fg(ACCENT_CYAN),
+                ),
+            ]));
+            selected_line_end = lines.len();
+        }
+        lines.push(Line::from(""));
+    }
+
+    // Keep the selected item fully in view.
+    let height = padded.height as usize;
+    let mut scroll = 0usize;
+    if selected_line_end > height {
+        scroll = selected_line_end - height;
+    }
+    if selected_line_start < scroll {
+        scroll = selected_line_start;
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        padded,
+    );
+}
+
+fn relative_time(ts: &str) -> String {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts) else {
+        return String::new();
+    };
+    let secs = (chrono::Utc::now() - parsed.with_timezone(&chrono::Utc))
+        .num_seconds()
+        .max(0);
+    match secs {
+        0..=59 => "now".to_string(),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
 }
 
 fn render_pages_list(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -1589,8 +1819,18 @@ fn footer_help_text(width: u16, input_mode: InputMode, is_chat: bool, active_vie
     if input_mode == InputMode::PageTextPrompt {
         return "Enter save draft · Ctrl+J newline · Esc cancel";
     }
+    if input_mode == InputMode::InboxNotePrompt {
+        return "Enter mark done with note · Esc cancel";
+    }
     if input_mode == InputMode::Normal && !is_chat {
         return match active_view {
+            ViewKind::Inbox => {
+                if width >= 100 {
+                    "j/k move · Enter session · d done · n note · x dismiss · o reopen · f filter · a scope · Esc back"
+                } else {
+                    "j/k · Enter · d done · n note · x dismiss · o reopen · f/a filter · Esc"
+                }
+            }
             ViewKind::IssuesList => {
                 if width >= 96 {
                     "Enter detail · f filter · 1-4/m status · n new · s sess · p pages · ? help · q quit"
@@ -1720,6 +1960,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
         InputMode::NewSessionPrompt | InputMode::NewIssuePrompt => ACCENT_GREEN,
         InputMode::QuestionPrompt => ACCENT_YELLOW,
         InputMode::PageTextPrompt => ACCENT_CYAN,
+        InputMode::InboxNotePrompt => ACCENT_GREEN,
         InputMode::Normal => FG_SUBTLE,
     };
 
@@ -1836,6 +2077,16 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState, is_chat: b
             frame.render_widget(Paragraph::new(line), input_area);
             place_cursor(frame, input_area, &state.input_buffer, state.input_cursor, prefix_len);
         }
+        InputMode::InboxNotePrompt => {
+            let label = " Resolution note: ";
+            let prefix_len = label.chars().count() as u16;
+            let line = Line::from(vec![
+                Span::styled(label, Style::default().fg(ACCENT_GREEN)),
+                Span::styled(state.input_buffer.as_str(), Style::default().fg(Color::White)),
+            ]);
+            frame.render_widget(Paragraph::new(line), input_area);
+            place_cursor(frame, input_area, &state.input_buffer, state.input_cursor, prefix_len);
+        }
     }
 
     let help = footer_help_text(area.width, state.input_mode, is_chat, state.active_view, page_open);
@@ -1875,11 +2126,12 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
 
     let lines = vec![
         section("Navigation"),
-        row("g/m/s/i/p", "Spaces · Maint · Sess · Issues · Pages"),
+        row("g/m/s/i/p/b", "Spaces·Maint·Sess·Issues·Pages·Inbox"),
         row("j/k/↑/↓ Enter", "Select · Open · r refresh · q quit/back"),
-        section("Issues & Sessions"),
+        section("Issues, Sessions & Inbox"),
         row("f Enter 1-4/m", "Filter · Detail · Move status / cycle"),
         row("x / a / A", "Stop · Archive · Toggle archived"),
+        row("Inbox d/n/x/o", "Done · Note · Dismiss · Reopen"),
         section("Pages Viewer"),
         row("h/l / j/k", "Step sections · Scroll content"),
         row("Tab/n/p 1-9/Spc", "Select choice · Pick / toggle option"),
@@ -3037,5 +3289,74 @@ mod tests {
                 "{w}x{h} help overlay clipped footer:\n{joined}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod inbox_ui_tests {
+    use super::*;
+    use horsie_api::user_inbox::UserInboxItem;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn item(id: &str, urgency: &str, status: &str) -> UserInboxItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "spaceId": "s1",
+            "spaceName": "TiAgent",
+            "sessionId": "sess-1",
+            "title": format!("Approve deploy {id}"),
+            "summary": "Prod deploy is ready.\nNeeds your OK.",
+            "kind": "Approval",
+            "urgency": urgency,
+            "status": status,
+            "createdAt": "2026-12-30T10:00:00Z",
+            "updatedAt": "2026-12-30T10:00:00Z",
+        }))
+        .expect("item json")
+    }
+
+    fn render_text(state: &AppState, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        terminal.draw(|f| render(f, state)).expect("draw");
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn renders_inbox_list_badge_and_actions() {
+        let mut state = AppState::new("http://127.0.0.1:7421".into());
+        state.apply_user_inbox(vec![item("1", "Urgent", "Open"), item("2", "Low", "Open")], 2);
+
+        // Header badge visible from other views.
+        state.active_view = ViewKind::SpacesList;
+        let text = render_text(&state, 100, 24);
+        assert!(text.contains("2 for you [b]"), "{text}");
+
+        state.active_view = ViewKind::Inbox;
+        let text = render_text(&state, 100, 24);
+        assert!(text.contains("/  Inbox"), "{text}");
+        assert!(text.contains("approval"), "{text}");
+        assert!(text.contains("Approve deploy 1"), "{text}");
+        assert!(text.contains("Needs your OK."), "selected item shows full summary: {text}");
+        assert!(text.contains("d done"), "{text}");
+        assert!(!text.contains("for you [b]"), "badge hidden inside inbox: {text}");
+    }
+
+    #[test]
+    fn renders_inbox_zero_and_note_prompt() {
+        let mut state = AppState::new("http://127.0.0.1:7421".into());
+        state.active_view = ViewKind::Inbox;
+        let text = render_text(&state, 80, 20);
+        assert!(text.contains("Inbox zero"), "{text}");
+
+        state.apply_user_inbox(vec![item("1", "Normal", "Open")], 1);
+        state.input_mode = InputMode::InboxNotePrompt;
+        state.set_input("shipped".into());
+        let text = render_text(&state, 80, 20);
+        assert!(text.contains("Resolution note: shipped"), "{text}");
     }
 }

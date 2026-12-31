@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use horsie_api::issues::IssueStatus;
+use horsie_api::user_inbox::{UserInboxKind, UserInboxStatus, UserInboxUrgency};
 
 /// Active top-level view rendered by `horsie-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +14,7 @@ pub enum ViewKind {
     IssueDetail,
     PagesList,
     PageViewer,
+    Inbox,
 }
 
 /// Commands accepted identically from in-TUI shortcuts, the `:` command bar,
@@ -78,6 +80,20 @@ pub enum AppCommand {
     SubmitPage { page_id: String },
     /// Reopen a submitted page for editing.
     ReopenPage { page_id: String },
+    /// Open the User Inbox ("For Me") view, optionally filtered to a space.
+    ShowInbox {
+        #[serde(default)]
+        space: Option<String>,
+    },
+    /// Resolve a User Inbox item as "done" or "dismissed" with an optional note.
+    ResolveInboxItem {
+        item_id: String,
+        status: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Reopen a resolved User Inbox item.
+    ReopenInboxItem { item_id: String },
     /// Send a chat message to the currently open session.
     SendMessage { text: String },
     /// Interrupt the currently running turn in the active session.
@@ -123,6 +139,21 @@ pub struct IssueSnapshot {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInboxSnapshot {
+    pub id: String,
+    pub space_id: String,
+    pub space_name: Option<String>,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub kind: UserInboxKind,
+    pub urgency: UserInboxUrgency,
+    pub status: UserInboxStatus,
+    pub link: Option<String>,
+    pub updated_at: String,
+}
+
 /// Up-to-date state snapshot shared with external launcher apps via IPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateSnapshot {
@@ -139,6 +170,8 @@ pub struct StateSnapshot {
     pub spaces: Vec<SpaceSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
     pub issues: Vec<IssueSnapshot>,
+    pub user_inbox_open_count: u64,
+    pub user_inbox: Vec<UserInboxSnapshot>,
     pub updated_at: String,
 }
 

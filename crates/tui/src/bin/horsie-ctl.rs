@@ -61,7 +61,29 @@ enum Sub {
     Send { text: String },
     /// Interrupt the currently running turn
     Interrupt,
-    /// Force-refresh state from ti-server
+    /// Show the User Inbox ("For Me"); without --list it switches the TUI view
+    Inbox {
+        /// Print open inbox items instead of switching the TUI view
+        #[arg(long)]
+        list: bool,
+        /// Optional space (ID or name) to scope to
+        space: Option<String>,
+    },
+    /// Mark an inbox item done (optionally with a resolution note)
+    InboxDone {
+        item_id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Dismiss an inbox item
+    InboxDismiss {
+        item_id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Reopen a resolved inbox item
+    InboxReopen { item_id: String },
+    /// Force-refresh state from horsie-server
     Refresh,
     /// Quit horsie-tui
     Quit,
@@ -153,6 +175,57 @@ async fn main() -> Result<()> {
             send_cmd(&cfg.socket_path, AppCommand::SendMessage { text }, cli.json).await?
         }
         Sub::Interrupt => send_cmd(&cfg.socket_path, AppCommand::Interrupt, cli.json).await?,
+        Sub::Inbox { list: true, .. } => {
+            let resp = send_ipc_request(&cfg.socket_path, &IpcRequest::GetState).await?;
+            let IpcResponse::State { state } = resp else {
+                return print_response(&resp, true);
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&state.user_inbox)?);
+            } else {
+                println!("{} open", state.user_inbox_open_count);
+                for item in &state.user_inbox {
+                    println!(
+                        "{}  [{:?}/{:?}] {}  — {}",
+                        item.id,
+                        item.urgency,
+                        item.kind,
+                        item.title,
+                        item.space_name.as_deref().unwrap_or(&item.space_id)
+                    );
+                }
+            }
+        }
+        Sub::Inbox { space, .. } => {
+            send_cmd(&cfg.socket_path, AppCommand::ShowInbox { space }, cli.json).await?
+        }
+        Sub::InboxDone { item_id, note } => {
+            send_cmd(
+                &cfg.socket_path,
+                AppCommand::ResolveInboxItem {
+                    item_id,
+                    status: "done".into(),
+                    note,
+                },
+                cli.json,
+            )
+            .await?
+        }
+        Sub::InboxDismiss { item_id, note } => {
+            send_cmd(
+                &cfg.socket_path,
+                AppCommand::ResolveInboxItem {
+                    item_id,
+                    status: "dismissed".into(),
+                    note,
+                },
+                cli.json,
+            )
+            .await?
+        }
+        Sub::InboxReopen { item_id } => {
+            send_cmd(&cfg.socket_path, AppCommand::ReopenInboxItem { item_id }, cli.json).await?
+        }
         Sub::Refresh => send_cmd(&cfg.socket_path, AppCommand::Refresh, cli.json).await?,
         Sub::Quit => send_cmd(&cfg.socket_path, AppCommand::Quit, cli.json).await?,
         Sub::Raw { json_command } => {
@@ -221,6 +294,20 @@ async fn run_launcher(socket: &Path, menu: &str, as_json: bool) -> Result<()> {
 fn build_launcher_entries(state: &StateSnapshot) -> Vec<(String, AppCommand)> {
     let mut entries = Vec::new();
 
+    for item in state
+        .user_inbox
+        .iter()
+        .filter(|i| matches!(i.status, horsie_api::user_inbox::UserInboxStatus::Open))
+    {
+        let space = item.space_name.as_deref().unwrap_or(&item.space_id);
+        let label = format!("inbox: {}  [{space}]  ({})", item.title, item.id);
+        let cmd = match item.session_id.clone() {
+            Some(session_id) => AppCommand::OpenSession { session_id },
+            None => AppCommand::ShowInbox { space: None },
+        };
+        entries.push((label, cmd));
+    }
+
     for sp in &state.spaces {
         let mut meta = Vec::new();
         if sp.is_root {
@@ -272,6 +359,10 @@ fn build_launcher_entries(state: &StateSnapshot) -> Vec<(String, AppCommand)> {
     entries.push((
         "action: Show issues in active space".to_string(),
         AppCommand::ShowIssues { space: None },
+    ));
+    entries.push((
+        format!("action: Show inbox ({} open)", state.user_inbox_open_count),
+        AppCommand::ShowInbox { space: None },
     ));
     entries.push((
         "action: Refresh state".to_string(),
