@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Smoke test for the desktop app on Linux / Windows CI (#HorsieDev/211).
+# Smoke test for the desktop app on Linux / Windows CI (#HorsieDev/211, #HorsieDev/213).
 #
 # Launches `horsie` with a throwaway data dir and a loopback listener (HORSIE_BIND), waits for
-# the embedded server's /api/v1/health to report "ok", then asks the app to quit and checks it
-# exits on its own:
+# the embedded server's /api/v1/health to report "ok" and the first frame, checks the tray
+# initialised (ok or "no tray host", both pass), then asks the app to quit and checks it exits
+# on its own:
 #   - Linux:   SIGTERM (main.rs routes it through the normal quit path).
-#   - Windows: `taskkill /PID` without /F posts WM_CLOSE; GPUI quits when the last window closes.
+#   - Windows: `taskkill /PID` without /F posts WM_CLOSE. With a tray icon that hides the window
+#              (the app must keep running), and a shutdown request file then quits it; without
+#              a tray, WM_CLOSE quits as before.
+# Afterwards the log must have no panics, no Horsie ERRORs and no font-load failures.
 #
 # Usage: scripts/desktop-smoke.sh <path-to-horsie-binary>
 # Linux needs a display: run under Xvfb (DISPLAY set) with a Vulkan driver (mesa lavapipe).
@@ -78,6 +82,20 @@ while ! grep -q "first frame rendered" "$log" 2>/dev/null; do
   sleep 1
 done
 
+# The tray starts with the app (on its own thread on Linux): either a tray icon is up, or there
+# is no tray host (no D-Bus session or StatusNotifierWatcher, e.g. under Xvfb) and closing the
+# window quits. Both are fine; a missing line means tray init never ran or hung.
+tray_re="tray init: (ok|no tray host)"
+while ! grep -Eq "$tray_re" "$log" 2>/dev/null; do
+  alive || fail "app exited before tray init"
+  ((SECONDS < deadline)) || fail "no tray init line within ${start_timeout}s"
+  sleep 1
+done
+tray_line="$(grep -Eo "$tray_re[^\"]*" "$log" | head -n 1)"
+echo "tray: $tray_line"
+tray_ok=""
+if grep -q "tray init: ok" "$log"; then tray_ok=1; fi
+
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*)
     winpid="$(cat "/proc/$pid/winpid" 2>/dev/null)" || fail "no Windows PID for $pid"
@@ -88,6 +106,19 @@ case "$(uname -s)" in
       sleep 2
     done
     [[ -n "$sent" ]] || fail "taskkill could not ask PID $winpid to close"
+    if [[ -n "$tray_ok" ]]; then
+      # Hide-to-tray: the close request must not quit the app.
+      hide_deadline=$((SECONDS + 15))
+      while ! grep -q "window close: hiding to the system tray" "$log" 2>/dev/null; do
+        alive || fail "WM_CLOSE quit the app although a tray icon is showing"
+        ((SECONDS < hide_deadline)) || fail "WM_CLOSE did not hide the window to the tray"
+        sleep 1
+      done
+      sleep 2
+      alive || fail "app exited after hiding to the tray"
+      echo "window hidden to the tray; requesting shutdown via horsie.shutdown"
+      : > "$data_dir/horsie.shutdown"
+    fi
     ;;
   *)
     echo "sending SIGTERM to $pid"
@@ -110,5 +141,11 @@ if grep -q "panicked at" "$log"; then fail "a thread panicked"; fi
 if grep -Eq " ERROR .*\bhorsie(_[a-z]+)?(::[A-Za-z0-9_]+)*:" "$log"; then
   fail "Horsie logged an ERROR"
 fi
-echo "PASS: started, served /api/v1/health, rendered, quit cleanly"
+# Every font the UI asks for must load (Linux maps .SystemUIFont to an installed family). The
+# one exception is gpui-kit's deliberate probe for a family that exists nowhere.
+if grep "failed to load font" "$log" | grep -vq "gpui-kit-font-that-is-not-installed"; then
+  grep "failed to load font" "$log" | grep -v "gpui-kit-font-that-is-not-installed" >&2
+  fail "font load errors in the log"
+fi
+echo "PASS: started, served /api/v1/health, rendered, $tray_line, quit cleanly, fonts loaded"
 rm -rf "$data_dir"

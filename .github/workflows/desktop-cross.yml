@@ -49,7 +49,7 @@ env:
     libfontconfig-dev libfreetype-dev
     libvulkan-dev libvulkan1 mesa-vulkan-drivers
     libasound2-dev libdbus-1-dev libssl-dev libzstd-dev
-    xvfb
+    xvfb dbus
 
 jobs:
   test:
@@ -127,7 +127,9 @@ jobs:
         run: cargo build --locked --release -p horsie-app --bin horsie
       - name: Smoke test (Linux, Xvfb)
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash scripts/desktop-smoke.sh ${{ matrix.bin }}
+        # A session bus, as on a desktop, so the tray (StatusNotifierItem) and notifications
+        # talk D-Bus; there is no tray host, so the tray reports "no tray host".
+        run: dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash scripts/desktop-smoke.sh ${{ matrix.bin }}
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
         shell: bash
