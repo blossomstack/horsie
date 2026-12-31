@@ -2857,6 +2857,55 @@ Explore files quickly.
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// #HorsieDev/214: a POSIX hook body (`...; exit 2`) blocks on every OS (Git Bash on
+    /// Windows, where `cmd /C` used to exit 0), and on Windows a missing Git Bash blocks even a
+    /// hook that would allow.
+    #[tokio::test]
+    async fn posix_exit_2_hook_blocks_and_missing_git_bash_blocks() {
+        let data_dir = temp_dir("hook-exit-2");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("Space A").unwrap();
+        let sess = store.create_session_in_space(&space.id, None, "p", "m").unwrap();
+        let set_hook = |command: &str| {
+            store
+                .write_plugin_file(
+                    &SessionStore::space_profile_id(&space.id),
+                    PLUGIN_KIND_INSTALLED,
+                    "gate/hooks/hooks.json",
+                    &json!({"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":command}]}]}})
+                        .to_string(),
+                )
+                .unwrap();
+        };
+        let hook = PluginHooksHook { store: store.clone() };
+        let call = || ToolCall {
+            id: "c1".to_string(),
+            name: "bash".to_string(),
+            arguments: json!({"command": "echo hi"}),
+            provider_meta: BTreeMap::new(),
+        };
+
+        set_hook("echo 'blocked by posix hook' >&2; exit 2");
+        match hook.before_tool_call(&sess.id, &mut call()).await.unwrap() {
+            HookAction::Block(reason) => assert!(reason.contains("blocked by posix hook"), "{reason}"),
+            other => panic!("`exit 2` must block, got {other:?}"),
+        }
+
+        if cfg!(windows) {
+            set_hook("exit 0");
+            horsie_core::git_bash::simulate_missing_git_bash_on_this_thread(true);
+            let action = hook.before_tool_call(&sess.id, &mut call()).await.unwrap();
+            horsie_core::git_bash::simulate_missing_git_bash_on_this_thread(false);
+            match action {
+                HookAction::Block(reason) => {
+                    assert!(reason.contains(horsie_core::git_bash::GIT_BASH_MISSING), "{reason}")
+                }
+                other => panic!("without Git Bash a hook must block, got {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[tokio::test]
     async fn plugin_hooks_strictly_isolate_space_and_bot_scopes() {
         let data_dir = temp_dir("hook-isolation");

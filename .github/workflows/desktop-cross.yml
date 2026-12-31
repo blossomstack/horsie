@@ -86,6 +86,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-test
+      # #HorsieDev/214 F1/F2: how Git Bash really resolves `C:rest` and `\rest`. Prints only.
+      - name: Probe Git Bash drive-relative paths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set +e
+          mkdir -p /tmp/probe-sub && cd /tmp/probe-sub
+          echo "cwd: $(pwd) = $(pwd -W)"
+          rm -f /c/probe-f2.txt /tmp/probe-sub/probe-f2.txt /c/probe-f1.txt /probe-f1.txt
+          echo hi > C:probe-f2.txt
+          echo "PROBE F2 'C:probe-f2.txt' -> drive root: $(ls /c/probe-f2.txt 2>&1) | cwd: $(ls /tmp/probe-sub/probe-f2.txt 2>&1)"
+          echo hi > '\probe-f1.txt'
+          echo "PROBE F1 '\\probe-f1.txt' -> C: root: $(ls /c/probe-f1.txt 2>&1) | Git root: $(ls /probe-f1.txt 2>&1)"
+          cmd //c "cd" ; echo "Win32 cwd above"
+          rm -f /c/probe-f2.txt /tmp/probe-sub/probe-f2.txt /c/probe-f1.txt /probe-f1.txt
+          true
       # Windows path-policy matrices (#HorsieDev/214): print every decision, even when they pass.
       - name: Windows path matrix
         if: runner.os == 'Windows'

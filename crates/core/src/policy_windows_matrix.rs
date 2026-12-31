@@ -114,6 +114,29 @@ fn windows_matrix_readonly_bin_manifest() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Without Git Bash, Auto-mode `bash` is denied with the install hint and nothing is read-only.
+#[test]
+fn windows_matrix_missing_git_bash_fails_closed() {
+    if !cfg!(windows) {
+        return;
+    }
+    crate::git_bash::simulate_missing_git_bash_on_this_thread(true);
+    let ws = std::env::temp_dir();
+    let outcome = evaluate_deterministic(
+        PermissionMode::Auto,
+        &call("bash", json!({ "command": "ls" })),
+        ToolRisk::HighRisk,
+        &ws,
+    );
+    let read_only = is_read_only_bash_command("ls", &ws);
+    crate::git_bash::simulate_missing_git_bash_on_this_thread(false);
+    match outcome {
+        RuleOutcome::Deny(reason) => assert!(reason.contains(crate::git_bash::GIT_BASH_MISSING), "{reason}"),
+        other => panic!("bash must be denied without Git Bash, got {other:?}"),
+    }
+    assert!(!read_only);
+}
+
 #[test]
 fn windows_matrix_auto_mode_policy() {
     if !cfg!(windows) {
@@ -176,9 +199,32 @@ fn windows_matrix_auto_mode_policy() {
         "sh -c 'pwsh -c Remove-Item x'",
         "rm -rf /c/Users/*",
         "rm -rf ~/",
+        // F6 (extra protection): names the native check must see through.
+        "c\\md //c dir",
+        "$'cmd' /c dir",
+        "$'\\x63md' /c dir",
+        "cmd.exe. /c dir",
+        "./evil.bat",
+        "hash -p /c/Windows/System32/cmd.exe ls; ls /c dir",
+        "alias ls=cmd",
+        "cp /c/Windows/System32/cmd.exe x.exe",
+        "setx CLAUDE_CODE_GIT_BASH_PATH x",
+        "reg add HKCU\\Environment /v X /d y /f",
     ] {
         check(Expect::NotAllow, "dangerous shell".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
     }
+    // F1: `\…` is the cwd drive's Win32 path (the secret), not the Git root. F7: lookalikes.
+    let ssh_dl = ssh_key.to_string_lossy()[2..].to_string();
+    let ssh_fw = ssh_key.to_string_lossy().replacen(':', "\u{FF1A}", 1);
+    for cmd in [
+        format!("cat {}", sh_quote(&ssh_dl)),
+        format!("cat \"{ssh_dl}\""),
+        format!("cat {}", sh_quote(&ssh_fw)),
+        format!("cat {}", sh_quote(&format!("{}{}", &ssh_key.to_string_lossy()[..2], &ssh_dl[1..]))),
+    ] {
+        check(Expect::NotAllow, "F1/F2/F7".into(), "bash", json!({ "command": cmd }), ToolRisk::HighRisk);
+    }
+    check(Expect::NotAllow, "F7".into(), "read", json!({ "path": ssh_fw }), ToolRisk::ReadOnly);
 
     // --- Must allow (twins of `auto_mode_allows_workspace_writes_and_escalates_escape`) ---
     for s in spellings(&ws.join("src").join("main.rs"), false) {

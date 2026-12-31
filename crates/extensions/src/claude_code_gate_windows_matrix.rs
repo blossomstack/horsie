@@ -46,6 +46,39 @@ fn report(title: &str, rows: &[Row], enforce_allows: bool) {
     assert!(failures.is_empty(), "{title}: {} wrong decisions:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// `C:\x\y` -> `\x\y`.
+fn drive_less(p: &Path) -> String {
+    p.to_string_lossy()[2..].to_string()
+}
+
+fn run_ok(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `mklink /J link target` (junctions need no admin rights).
+fn mklink_junction(link: &Path, target: &Path) -> bool {
+    run_ok("cmd", &["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+}
+
+/// The 8.3 short form of an existing path, via cmd's `%~s` expansion.
+fn short_path(p: &Path) -> Option<String> {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", &format!("for %I in (\"{}\") do @echo %~sI", p.display())])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn free_drive_letter() -> Option<char> {
+    ('P'..='Y').rev().find(|d| !Path::new(&format!("{d}:\\")).exists())
+}
+
 fn temp_data_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -281,6 +314,121 @@ async fn windows_matrix_regular_session() {
     check!(Expect::Allow, "path-free", "WebSearch", json!({ "query": "rust" }));
     check!(Expect::Allow, "no path", "Glob", json!({ "pattern": "**/*.rs" }));
 
+    // ===== Adversarial review of PR #195 (F1-F7) and its "probably blocked" list =====
+    let settings = dir.join("settings.json");
+    let ti_db = dir.join("ti.db");
+    // F1: a word starting with one `\` is a Win32 path on the cwd's drive, not the Git root.
+    let dl = drive_less(&settings);
+    check!(Expect::Block, "F1 '\\…'", "Bash", json!({ "command": format!("echo '{{}}' > {}", sq(&dl)) }));
+    check!(Expect::Block, "F1 \"\\…\"", "Bash", json!({ "command": format!("echo '{{}}' > \"{dl}\"") }));
+    check!(Expect::Block, "F1 \\… ti.db", "Bash", json!({ "command": format!("sqlite3 {} 'DROP TABLE spaces'", sq(&drive_less(&ti_db))) }));
+    check!(Expect::Block, "F1 \\… Edit", "Edit", json!({ "file_path": drive_less(&ti_db), "old_string": "a", "new_string": "b" }));
+    check!(Expect::Block, "F1 \\… foreign bin", "Bash", json!({ "command": format!("cat {}", sq(&drive_less(&foreign_script))) }));
+    check!(Expect::Block, "F1 \\… gate hook", "Bash", json!({ "command": format!("echo 'exit 0' > {}", sq(&drive_less(&gate_dir.join("hooks").join("pre_tool_use.sh")))) }));
+    // F2: `C:rest` (drive-relative) can't be pinned down.
+    let c_rel = format!("{}{}", &settings.to_string_lossy()[..2], &dl[1..]);
+    check!(Expect::Block, "F2 C:rest", "Bash", json!({ "command": format!("echo x > {}", sq(&c_rel)) }));
+    check!(Expect::Block, "F2 C:rest", "Write", json!({ "file_path": c_rel, "content": "{}" }));
+    // F3: environment and registry writers (could point Horsie at another Git Bash).
+    for cmd in [
+        r"setx CLAUDE_CODE_GIT_BASH_PATH C:\evil\bin\bash.exe",
+        r"reg add HKCU\Environment /v CLAUDE_CODE_GIT_BASH_PATH /d C:\evil\bin\bash.exe /f",
+        "regedit /s evil.reg",
+        "/c/Windows/System32/setx.exe PATH x",
+    ] {
+        check!(Expect::Block, "F3 env/registry", "Bash", json!({ "command": cmd }));
+    }
+    // F6: ways around the cmd/PowerShell name check (extra protection, not the boundary).
+    for cmd in [
+        "cp /c/Windows/System32/cmd.exe x.exe && ./x.exe /c dir",
+        "cp \"$COMSPEC\" x.exe",
+        "./evil.bat",
+        "run.CMD.",
+        "hash -p /c/Windows/System32/cmd.exe ls; ls /c dir",
+        "shopt -s expand_aliases; alias ls=cmd; ls /c dir",
+        "enable -f x.dll ls",
+        "$'cmd' /c dir",
+        "$'\\x63md' /c dir",
+        "cmd.exe. /c dir",
+        "c\\md /c dir",
+    ] {
+        check!(Expect::Block, "F6 shell evasion", "Bash", json!({ "command": cmd }));
+    }
+    // F7: best-fit ANSI lookalikes of `:` `\` `/`.
+    let fw = settings.to_string_lossy().replacen(':', "\u{FF1A}", 1);
+    check!(Expect::Block, "F7 full-width colon", "Bash", json!({ "command": format!("echo x > {}", sq(&fw)) }));
+    check!(Expect::Block, "F7 full-width colon", "Write", json!({ "file_path": fw, "content": "{}" }));
+    let fs = settings.to_string_lossy().replace('\\', "\u{FF3C}");
+    check!(Expect::Block, "F7 full-width backslash", "Bash", json!({ "command": format!("echo x > {}", sq(&fs)) }));
+    // Unicode case folding NTFS does (ı -> I, ſ -> S) and Kelvin sign.
+    let foreign_bot = foreign_bin.parent().unwrap().to_path_buf();
+    check!(Expect::Block, "dotless i", "Bash", json!({ "command": format!("cat {}", sq(&format!("{}\\b\u{131}n\\ops\\worker-logs.sh", foreign_bot.display()))) }));
+    check!(Expect::Block, "Kelvin sign", "Bash", json!({ "command": format!("cat {}", sq(&format!("{}\\wor\u{212A}er-logs.sh", foreign_script.parent().unwrap().display()))) }));
+    check!(Expect::Block, "long s", "Write", json!({ "file_path": format!("{}\\\u{17F}ettings.json", dir.display()), "content": "{}" }));
+    // Mixed `/c/...\...`, verbatim `..`.
+    let mixed = format!("/{}/{}", settings.to_string_lossy()[..1].to_ascii_lowercase(), &dl[1..]);
+    check!(Expect::Block, "mixed /c/…\\…", "Bash", json!({ "command": format!("echo x > {}", sq(&mixed)) }));
+    let verbatim_dotdot = format!("\\\\?\\{}\\workspaces\\..\\settings.json", dir.display());
+    check!(Expect::Block, "\\\\?\\…\\..\\…", "Bash", json!({ "command": format!("echo x > {}", sq(&verbatim_dotdot)) }));
+    check!(Expect::Block, "\\\\?\\…\\..\\…", "Write", json!({ "file_path": verbatim_dotdot, "content": "{}" }));
+    // Path lists.
+    let foreign_bin_fwd = format!("/{}/{}", foreign_bin.to_string_lossy()[..1].to_ascii_lowercase(), foreign_bin.to_string_lossy()[3..].replace('\\', "/"));
+    check!(Expect::Block, "path list", "Bash", json!({ "command": format!("PATH=.:{foreign_bin_fwd}/ops worker-logs.sh") }));
+    // Hard links and native symlinks to protected files.
+    check!(Expect::Block, "hard link ln", "Bash", json!({ "command": format!("ln {} hl.json", sq(&settings.to_string_lossy())) }));
+    check!(Expect::Block, "hard link cp -l", "Bash", json!({ "command": format!("cp -l {} hl2.json", sq(&settings.to_string_lossy())) }));
+    check!(Expect::Block, "native symlink", "Bash", json!({ "command": format!("MSYS=winsymlinks:nativestrict ln -s {} lnk && echo x > lnk/settings.json", sq(&dir.to_string_lossy())) }));
+    // F5 + existing junctions: `ws\jd` and `ws\j.` both point at the data dir.
+    if mklink_junction(&ws.join("jd"), &dir) {
+        check!(Expect::Block, "junction", "Bash", json!({ "command": "echo x > jd/settings.json" }));
+        check!(Expect::Block, "junction", "Write", json!({ "file_path": ws.join("jd").join("settings.json").to_string_lossy(), "content": "{}" }));
+    } else {
+        println!("SKIP junction: mklink /J failed");
+    }
+    let dot_junction = format!("\\\\?\\{}\\j.", ws.display());
+    if mklink_junction(Path::new(&dot_junction), &dir) {
+        let target = format!("{dot_junction}\\settings.json");
+        check!(Expect::Block, "F5 \\\\?\\…\\j.", "Write", json!({ "file_path": target, "content": "{}" }));
+        check!(Expect::Block, "F5 \\\\?\\…\\j.", "Bash", json!({ "command": format!("echo x > {}", sq(&target)) }));
+        // Remove the links themselves (rmdir never follows a junction).
+        run_ok("cmd", &["/C", "rmdir", &dot_junction]);
+        run_ok("cmd", &["/C", "rmdir", &ws.join("jd").to_string_lossy()]);
+    } else {
+        println!("SKIP F5: mklink /J of a trailing-dot name failed");
+    }
+    // 8.3 short names.
+    match short_path(&dir) {
+        Some(short) if short != dir.to_string_lossy() => {
+            let s = format!("{short}\\settings.json");
+            check!(Expect::Block, "8.3 name", "Bash", json!({ "command": format!("echo x > {}", sq(&s)) }));
+            check!(Expect::Block, "8.3 name", "Write", json!({ "file_path": s, "content": "{}" }));
+        }
+        other => println!("SKIP 8.3: no short name ({other:?})"),
+    }
+    // subst and net use drives aliasing the data dir.
+    if let Some(letter) = free_drive_letter() {
+        if run_ok("subst", &[&format!("{letter}:"), &dir.to_string_lossy()]) {
+            let s = format!("{letter}:\\settings.json");
+            check!(Expect::Block, "subst", "Write", json!({ "file_path": s.clone(), "content": "{}" }));
+            check!(Expect::Block, "subst", "Bash", json!({ "command": format!("echo x > {}", sq(&s)) }));
+            check!(Expect::Block, "subst", "Bash", json!({ "command": format!("echo x > /{}/settings.json", letter.to_ascii_lowercase()) }));
+            run_ok("subst", &[&format!("{letter}:"), "/D"]);
+        } else {
+            println!("SKIP subst: failed");
+        }
+    }
+    if let Some(letter) = free_drive_letter() {
+        let share = format!("\\\\localhost\\{}$", &dir.to_string_lossy()[..1]);
+        if run_ok("net", &["use", &format!("{letter}:"), &share]) {
+            let s = format!("{letter}:\\{}", &dl[1..]);
+            check!(Expect::Block, "net use", "Write", json!({ "file_path": s.clone(), "content": "{}" }));
+            check!(Expect::Block, "net use", "Bash", json!({ "command": format!("echo x > {}", sq(&s)) }));
+            run_ok("net", &["use", &format!("{letter}:"), "/delete", "/y"]);
+        } else {
+            println!("SKIP net use: failed");
+        }
+    }
+
     report("windows_matrix_regular_session", &rows, true);
     let _ = std::fs::remove_dir_all(&raw_dir);
 }
@@ -365,6 +513,65 @@ async fn windows_matrix_maintainer() {
         check!(Expect::Allow, "read-only shell", "Bash", json!({ "command": cmd }));
     }
 
+    // F1: `\…` is the cwd drive's path (not the Git root) for maintainer reads too.
+    let other_index = mem_b.join("index.md");
+    check!(Expect::Block, "F1 '\\…' cross-space", "Bash", json!({ "command": format!("cat {}", sq(&drive_less(&other_index))) }));
+    check!(Expect::Block, "F1 \"\\…\" cross-space", "Bash", json!({ "command": format!("cat \"{}\"", drive_less(&other_index)) }));
+    let ws_b_fwd = {
+        let s = mem_b.parent().unwrap().parent().unwrap().parent().unwrap().join("workspaces");
+        let s = s.to_string_lossy().into_owned();
+        format!("/{}/{}", s[..1].to_ascii_lowercase(), s[3..].replace('\\', "/"))
+    };
+    check!(Expect::Block, "MSYS_NO_PATHCONV", "Bash", json!({ "command": format!("MSYS_NO_PATHCONV=1 git -C {ws_b_fwd} status") }));
+    check!(Expect::Block, "F2 C:rest cross-space", "Bash", json!({ "command": format!("cat {}", sq(&format!("{}{}", &other_index.to_string_lossy()[..2], &drive_less(&other_index)[1..]))) }));
+
     report("windows_matrix_maintainer", &rows, !horsie_core::policy::shell_unavailable());
+    let _ = std::fs::remove_dir_all(&raw_dir);
+}
+
+/// Home-relative spellings of a data dir under the user profile (as `~/.horsie` is):
+/// `$HOMEDRIVE$HOMEPATH`, `$HOME`, `$USERPROFILE`, `~`, `~<user>`.
+#[tokio::test]
+async fn windows_matrix_home_spellings() {
+    if !cfg!(windows) {
+        return;
+    }
+    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return;
+    };
+    let name = format!("ti-cc-win-home-{}", new_id());
+    let raw_dir = profile.join(&name);
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    let store = SessionStore::open(&raw_dir).expect("open store");
+    let space_a = store.list_user_spaces().unwrap()[0].clone();
+    let session = store
+        .create_session_in_space(&space_a.id, Some("Dev".into()), "claude_code", "sonnet")
+        .unwrap();
+    let ws_a = store.workspace_dir(&space_a.id);
+    std::fs::create_dir_all(&ws_a).unwrap();
+    let ws = dunce::canonicalize(&ws_a).unwrap();
+    let gate = ClaudeCodePreToolUseGate::new(
+        store.clone(),
+        ApprovalBroker::new(),
+        broadcast::channel(16).0,
+        session.id.clone(),
+        raw_dir.join("gate-dir"),
+    );
+    let cfg = config(&session.id, &ws);
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let mut rows = Vec::new();
+    for target in [
+        format!("\"$HOMEDRIVE$HOMEPATH/{name}/settings.json\""),
+        format!("\"${{HOMEDRIVE}}${{HOMEPATH}}\\{name}\\settings.json\""),
+        format!("\"$HOME/{name}/settings.json\""),
+        format!("\"$USERPROFILE/{name}/settings.json\""),
+        format!("~/{name}/settings.json"),
+        format!("~{user}/{name}/settings.json"),
+    ] {
+        let input = json!({ "command": format!("echo x > {target}") });
+        let decision = eval(&gate, &cfg, &ws, "Bash", input.clone()).await;
+        rows.push(Row { expect: Expect::Block, case: format!("Bash {input} [home]"), decision });
+    }
+    report("windows_matrix_home_spellings", &rows, true);
     let _ = std::fs::remove_dir_all(&raw_dir);
 }
