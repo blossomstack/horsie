@@ -45,6 +45,9 @@ raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# XDG notifications on one session-bus connection (#HorsieDev/216); already in the tree
+# through ksni and notify-rust, on tokio like ksni.
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey = "0.11"
