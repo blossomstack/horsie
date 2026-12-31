@@ -2173,7 +2173,25 @@ async fn test_schedule_severity_migration_persistence_and_tool_io() {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 paused_by_bot INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                jsonl_path TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0
             );",
+        )
+        .unwrap();
+        // The schedule's session exists: `open` drops schedules whose session is gone.
+        conn.execute(
+            "INSERT INTO sessions (id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path)
+             VALUES (?1, 'legacy-space', 'Legacy', ?2, ?2, 'openai', 'gpt-4o', '')",
+            rusqlite::params![legacy_sess_id, now.to_rfc3339()],
         )
         .unwrap();
         conn.execute(

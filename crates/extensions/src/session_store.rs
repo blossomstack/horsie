@@ -793,9 +793,87 @@ pub struct SessionStore {
 /// Returns the ids of the sessions whose turn is running right now.
 pub type RunningSessionsProbe = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
 
+/// A `BEGIN IMMEDIATE` write transaction handed to the closure in [`SessionStore::write`].
+///
+/// Derefs to [`Transaction`] (and thus [`Connection`]) for queries. It can't be committed or
+/// leaked by the closure: `write` commits when the closure returns `Ok`, and dropping it on
+/// `Err` (or a panic) rolls everything back.
+pub(crate) struct WriteTx<'c> {
+    tx: Transaction<'c>,
+}
+
+impl<'c> std::ops::Deref for WriteTx<'c> {
+    type Target = Transaction<'c>;
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+/// A read-only view of the connection handed to the closure in [`SessionStore::read`].
+/// Several statements run under one lock, so they see no writes from this process in between.
+pub(crate) struct ReadConn<'c> {
+    conn: &'c Connection,
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+fn storage_err(e: impl std::fmt::Display) -> AgentError {
+    AgentError::Storage(e.to_string())
+}
+
+/// Logs a pending message that is being dropped because it can't be parsed, with a bounded
+/// preview of the raw payload so it stays recoverable from logs.
+fn warn_unparseable_pending_message(
+    session_id: &str,
+    message_id: &str,
+    raw: &str,
+    err: &serde_json::Error,
+) {
+    const PREVIEW_CHARS: usize = 2048;
+    let preview: String = raw.chars().take(PREVIEW_CHARS).collect();
+    tracing::warn!(
+        session_id,
+        message_id,
+        error = %err,
+        raw_len = raw.len(),
+        raw_preview = %preview,
+        "dropping unparseable pending message"
+    );
+}
+
 impl SessionStore {
     pub(crate) fn lock_db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().expect("sqlite mutex poisoned")
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction under the connection lock. Commits when `f`
+    /// returns `Ok`; rolls back on `Err`. Every read-check-write sequence goes through here so no
+    /// other writer (in this process or another) can interleave between the check and the write.
+    /// `f` must not call back into `SessionStore` methods that lock the connection (it would
+    /// deadlock); use the `*_conn` / `*_tx` helpers instead. If `f` panics, the transaction is
+    /// rolled back on drop but the mutex is poisoned, so every later call on this store panics
+    /// with "sqlite mutex poisoned".
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("failed to start write transaction: {e}")))?;
+        let mut wtx = WriteTx { tx };
+        let out = f(&mut wtx)?;
+        wtx.tx
+            .commit()
+            .map_err(|e| AgentError::Storage(format!("failed to commit write transaction: {e}")))?;
+        Ok(out)
+    }
+
+    /// Runs `f` with the connection locked, for multi-statement reads.
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&ReadConn<'_>) -> Result<T>) -> Result<T> {
+        let conn = self.lock_db();
+        f(&ReadConn { conn: &conn })
     }
 
     /// Returns whether the session is linked to at least one Kanban issue.
@@ -1557,6 +1635,29 @@ impl SessionStore {
             "UPDATE spaces SET hidden = 1 WHERE id = ?1",
             params![ROOT_SPACE_ID],
         );
+
+        // S-1: a schedule belongs to its session. `schedules` predates foreign keys here and SQLite
+        // can't add one without rebuilding the table, so a trigger gives the same `ON DELETE
+        // CASCADE`, and a startup sweep drops schedules orphaned by older builds (which deleted
+        // spaces and bots without their schedules, so those kept firing forever).
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS sessions_delete_schedules
+                 AFTER DELETE ON sessions
+             BEGIN
+                 DELETE FROM schedules WHERE session_id = OLD.id;
+             END;",
+        )
+        .map_err(|e| {
+            AgentError::Storage(format!("failed to create schedules cascade trigger: {e}"))
+        })?;
+        match Self::delete_orphaned_schedules_conn(&conn) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                count = n,
+                "deleted schedules whose session no longer exists"
+            ),
+            Err(err) => tracing::warn!(error = %err, "failed to delete orphaned schedules"),
+        }
 
         // First run: start with one user space so the UI always has somewhere to land.
         let user_space_count: i64 = conn
@@ -3375,49 +3476,80 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// Deletes schedules whose session no longer exists. Returns how many were removed.
+    ///
+    /// A schedule still owned by a live bot is kept even if its `sessions` row is gone: builds
+    /// before #162 could delete a bot's session row without the bot, and wiping that bot's
+    /// schedules on upgrade would silently stop it.
+    fn delete_orphaned_schedules_conn(conn: &Connection) -> rusqlite::Result<usize> {
+        conn.execute(
+            "DELETE FROM schedules
+             WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = schedules.session_id)
+               AND NOT EXISTS (SELECT 1 FROM bots WHERE bots.session_id = schedules.session_id)",
+            [],
+        )
+    }
+
     pub fn delete_space(&self, space_id: &str) -> Result<()> {
         if space_id == ROOT_SPACE_ID {
             return Err(AgentError::Storage(
                 "Cannot delete the root space".to_string(),
             ));
         }
-        let spaces = self.list_user_spaces()?;
-        if spaces.len() <= 1 {
-            return Err(AgentError::Storage(
-                "Cannot delete the last remaining space".to_string(),
-            ));
-        }
-
-        // Collect all sessions (active and archived) in this space so we can clean up JSONL + pending messages
-        let sessions = {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
-                     FROM sessions
-                     WHERE space_id = ?1",
-                )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![space_id], Self::row_to_session_meta)
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
-            }
-            out
-        };
-        let bots = self.list_bots_in_space(space_id).unwrap_or_default();
         let space_profile_id = Self::space_profile_id(space_id);
-        {
-            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-            let tx = write_tx(&mut conn)
-                .map_err(|e| AgentError::Storage(format!("failed to start delete space tx: {e}")))?;
+        // S-6: the "last remaining space" check and the delete share one write transaction, so two
+        // concurrent deletes can't both see two spaces and leave none.
+        let (sessions, bot_dirs) = self.write(|tx| {
+            let user_spaces: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM spaces WHERE id != ?1",
+                    params![ROOT_SPACE_ID],
+                    |r| r.get(0),
+                )
+                .map_err(storage_err)?;
+            if user_spaces <= 1 {
+                return Err(AgentError::Storage(
+                    "Cannot delete the last remaining space".to_string(),
+                ));
+            }
+
+            // Collect all sessions (active and archived) in this space so we can clean up JSONL
+            // and attachments after the commit.
+            let sessions = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, space_id, title, created_at, updated_at, provider_id, model_id, jsonl_path, message_count, archived_at, parent_session_id, parent_tool_call_id
+                         FROM sessions
+                         WHERE space_id = ?1",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(params![space_id], Self::row_to_session_meta)
+                    .map_err(storage_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)?
+            };
+            let bot_dirs = {
+                let mut stmt = tx
+                    .prepare("SELECT bot_dir FROM bots WHERE space_id = ?1")
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(params![space_id], |r| r.get::<_, String>(0))
+                    .map_err(storage_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)?
+            };
+
             tx.execute(
                 "DELETE FROM pending_messages WHERE session_id IN (SELECT id FROM sessions WHERE space_id = ?1)",
                 params![space_id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            .map_err(storage_err)?;
+            // S-1: drop every schedule of the space's sessions (bot sessions included) in the same
+            // transaction; the `sessions_delete_schedules` trigger is only the backstop.
+            tx.execute(
+                "DELETE FROM schedules WHERE session_id IN (SELECT id FROM sessions WHERE space_id = ?1)",
+                params![space_id],
+            )
+            .map_err(storage_err)?;
             tx.execute(
                 "DELETE FROM agent_profiles
                  WHERE id = ?1
@@ -3425,25 +3557,24 @@ impl SessionStore {
                     OR id IN (SELECT 'bot:' || id FROM bots WHERE space_id = ?2)",
                 params![space_profile_id, space_id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            .map_err(storage_err)?;
             tx.execute("DELETE FROM bots WHERE space_id = ?1", params![space_id])
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                .map_err(storage_err)?;
             tx.execute(
                 "DELETE FROM issue_label_assignments WHERE issue_id IN (SELECT id FROM issues WHERE space_id = ?1)",
                 params![space_id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            .map_err(storage_err)?;
             tx.execute("DELETE FROM issues WHERE space_id = ?1", params![space_id])
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                .map_err(storage_err)?;
             tx.execute("DELETE FROM issue_labels WHERE space_id = ?1", params![space_id])
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                .map_err(storage_err)?;
             tx.execute("DELETE FROM sessions WHERE space_id = ?1", params![space_id])
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                .map_err(storage_err)?;
             tx.execute("DELETE FROM spaces WHERE id = ?1", params![space_id])
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            tx.commit()
-                .map_err(|e| AgentError::Storage(format!("failed to commit delete space: {e}")))?;
-        }
+                .map_err(storage_err)?;
+            Ok((sessions, bot_dirs))
+        })?;
         for s in sessions {
             if s.jsonl_path.exists() {
                 let _ = std::fs::remove_file(&s.jsonl_path);
@@ -3453,9 +3584,10 @@ impl SessionStore {
                 let _ = std::fs::remove_dir_all(&att_dir);
             }
         }
-        for b in bots {
-            if b.bot_dir.exists() {
-                let _ = std::fs::remove_dir_all(&b.bot_dir);
+        for dir in bot_dirs {
+            let dir = PathBuf::from(dir);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
             }
         }
         let space_dir = self.space_dir(space_id);
@@ -4695,24 +4827,43 @@ impl SessionStore {
         )?;
 
         let now = Utc::now();
-        let new_count = meta.message_count + 1;
-
-        let new_title = if meta.title == "New Session" && message.role == Role::User {
-            Self::default_title_from_text(&message.plain_text()).unwrap_or_else(|| meta.title.clone())
+        let candidate_title = if message.role == Role::User {
+            Self::default_title_from_text(&message.plain_text())
         } else {
-            meta.title.clone()
+            None
         };
 
-        {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
-            conn.execute(
-                "UPDATE sessions SET title = ?1, updated_at = ?2, message_count = ?3 WHERE id = ?4",
-                params![new_title, now.to_rfc3339(), new_count as i64, session_id],
+        // S-4: read the current title and bump `message_count` in one write transaction. Writing
+        // back a title and count read earlier (outside the lock) would undo a rename made in
+        // between and lose increments from concurrent appends.
+        let (old_title, new_title) = self.write(|tx| {
+            let Some(old_title) = tx
+                .query_row(
+                    "SELECT title FROM sessions WHERE id = ?1",
+                    params![session_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(storage_err)?
+            else {
+                // Deleted after the JSONL append; nothing left to update.
+                return Ok((String::new(), String::new()));
+            };
+            let new_title = match &candidate_title {
+                Some(t) if old_title == "New Session" => t.clone(),
+                _ => old_title.clone(),
+            };
+            tx.execute(
+                "UPDATE sessions
+                 SET title = ?1, updated_at = ?2, message_count = message_count + 1
+                 WHERE id = ?3",
+                params![new_title, now.to_rfc3339(), session_id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        }
+            .map_err(storage_err)?;
+            Ok((old_title, new_title))
+        })?;
 
-        if new_title != meta.title {
+        if new_title != old_title {
             let _ = self.link_extracted_issues_for_text(
                 session_id,
                 &meta.space_id,
@@ -5264,25 +5415,34 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(Message, bool)>> {
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        let next: Option<(i64, String, i64)> = conn
-            .query_row(
-                "SELECT seq, message_json, unattended FROM pending_messages
-                 WHERE session_id = ?1
-                 ORDER BY unattended ASC, seq ASC
-                 LIMIT 1",
-                params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .ok();
-
-        let Some((seq, raw, unattended)) = next else {
-            return Ok(None);
-        };
-        conn.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let msg = serde_json::from_str::<Message>(&raw)?;
-        Ok(Some((msg, unattended != 0)))
+        // S-5: parse before deleting, in one write transaction. A row that can never parse is
+        // dropped with a warning (otherwise it would block the queue forever) and the next one is
+        // tried; a parsed message is only removed in the same commit that hands it to the caller.
+        self.write(|tx| {
+            loop {
+                let next: Option<(i64, String, String, i64)> = tx
+                    .query_row(
+                        "SELECT seq, id, message_json, unattended FROM pending_messages
+                         WHERE session_id = ?1
+                         ORDER BY unattended ASC, seq ASC
+                         LIMIT 1",
+                        params![session_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(storage_err)?;
+                let Some((seq, id, raw, unattended)) = next else {
+                    return Ok(None);
+                };
+                let parsed = serde_json::from_str::<Message>(&raw);
+                tx.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
+                    .map_err(storage_err)?;
+                match parsed {
+                    Ok(msg) => return Ok(Some((msg, unattended != 0))),
+                    Err(err) => warn_unparseable_pending_message(session_id, &id, &raw, &err),
+                }
+            }
+        })
     }
 
     /// Drains queued messages eligible for mid-turn steering into a turn running with `unattended`.
@@ -5351,31 +5511,41 @@ impl SessionStore {
     }
 
     pub fn drain_pending_messages(&self, session_id: &str) -> Result<Vec<Message>> {
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        let mut stmt = conn
-            .prepare(
-                "SELECT message_json FROM pending_messages
-                 WHERE session_id = ?1
-                 ORDER BY seq ASC",
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![session_id], |row| row.get::<_, String>(0))
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let raw = row.map_err(|e| AgentError::Storage(e.to_string()))?;
-            if let Ok(msg) = serde_json::from_str::<Message>(&raw) {
-                out.push(msg);
+        // S-5: delete exactly the rows that were read, in the same transaction. A blanket
+        // `DELETE ... WHERE session_id = ?` would also remove messages another writer queued after
+        // the SELECT, which then never get delivered.
+        self.write(|tx| {
+            let rows = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, id, message_json FROM pending_messages
+                         WHERE session_id = ?1
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(params![session_id], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(storage_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(storage_err)?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (seq, id, raw) in rows {
+                tx.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
+                    .map_err(storage_err)?;
+                match serde_json::from_str::<Message>(&raw) {
+                    Ok(msg) => out.push(msg),
+                    Err(err) => warn_unparseable_pending_message(session_id, &id, &raw, &err),
+                }
             }
-        }
-        drop(stmt);
-        conn.execute(
-            "DELETE FROM pending_messages WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn remove_pending_message(&self, message_id: &str) -> Result<()> {
@@ -5586,58 +5756,59 @@ impl SessionStore {
     /// Never claims schedules belonging to a paused bot's session.
     pub fn claim_due_schedules(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledTask>> {
         let now_str = format_utc_sortable(now);
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        let mut stmt = conn
-            .prepare(
-                "SELECT s.id, s.session_id, s.label, s.prompt, s.kind, s.interval_secs, s.cron_expr, s.timezone,
-                        s.next_run_at, s.last_run_at, s.run_count, s.max_runs, s.enabled, s.paused_by_bot, s.created_at, s.severity
-                 FROM schedules s
-                 WHERE s.enabled = 1
-                   AND s.next_run_at IS NOT NULL
-                   AND s.next_run_at <= ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM bots b
-                       WHERE b.session_id = s.session_id AND b.paused = 1
-                   )
-                 ORDER BY s.next_run_at ASC",
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![now_str], Self::row_to_schedule)
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        // S-2: the SELECT and every claim UPDATE commit as one unit, so a crash mid-loop can't
+        // leave some due schedules advanced and others not (and another connection can't claim
+        // the same rows in between).
+        self.write(|tx| {
+            let mut due = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT s.id, s.session_id, s.label, s.prompt, s.kind, s.interval_secs, s.cron_expr, s.timezone,
+                                s.next_run_at, s.last_run_at, s.run_count, s.max_runs, s.enabled, s.paused_by_bot, s.created_at, s.severity
+                         FROM schedules s
+                         WHERE s.enabled = 1
+                           AND s.next_run_at IS NOT NULL
+                           AND s.next_run_at <= ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM bots b
+                               WHERE b.session_id = s.session_id AND b.paused = 1
+                           )
+                         ORDER BY s.next_run_at ASC",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(params![now_str], Self::row_to_schedule)
+                    .map_err(storage_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)?
+            };
 
-        let mut due = Vec::new();
-        for row in rows {
-            due.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
-        }
-        drop(stmt);
+            for task in &mut due {
+                let new_count = task.run_count + 1;
+                let next_run = task.compute_next_run_after(now, new_count);
+                let still_enabled = next_run.is_some();
 
-        for task in &mut due {
-            let new_count = task.run_count + 1;
-            let next_run = task.compute_next_run_after(now, new_count);
-            let still_enabled = next_run.is_some();
+                tx.execute(
+                    "UPDATE schedules
+                     SET run_count = ?2, last_run_at = ?3, next_run_at = ?4, enabled = ?5
+                     WHERE id = ?1",
+                    params![
+                        task.id,
+                        new_count as i64,
+                        now_str,
+                        next_run.map(format_utc_sortable),
+                        if still_enabled { 1i64 } else { 0i64 },
+                    ],
+                )
+                .map_err(storage_err)?;
 
-            conn.execute(
-                "UPDATE schedules
-                 SET run_count = ?2, last_run_at = ?3, next_run_at = ?4, enabled = ?5
-                 WHERE id = ?1",
-                params![
-                    task.id,
-                    new_count as i64,
-                    now_str,
-                    next_run.map(format_utc_sortable),
-                    if still_enabled { 1i64 } else { 0i64 },
-                ],
-            )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+                task.run_count = new_count;
+                task.last_run_at = Some(now);
+                task.next_run_at = next_run;
+                task.enabled = still_enabled;
+            }
 
-            task.run_count = new_count;
-            task.last_run_at = Some(now);
-            task.next_run_at = next_run;
-            task.enabled = still_enabled;
-        }
-
-        Ok(due)
+            Ok(due)
+        })
     }
 
     // ---- Bots ----
@@ -5916,6 +6087,10 @@ impl SessionStore {
 
     pub fn get_bot(&self, bot_id: &str) -> Result<Option<BotMeta>> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
+        Self::get_bot_conn(&conn, bot_id)
+    }
+
+    fn get_bot_conn(conn: &Connection, bot_id: &str) -> Result<Option<BotMeta>> {
         let mut stmt = conn
             .prepare(
                 "SELECT b.id, b.space_id, b.session_id, b.name, b.icon,
@@ -6368,81 +6543,82 @@ impl SessionStore {
         paused: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<BotMeta>> {
-        let Some(mut bot) = self.get_bot(bot_id)? else {
-            return Ok(None);
-        };
         let now_str = now.to_rfc3339();
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE bots SET paused = ?1, updated_at = ?2 WHERE id = ?3",
-            params![if paused { 1i64 } else { 0i64 }, now_str, bot.id],
-        )
-        .map_err(|e| AgentError::Storage(e.to_string()))?;
-
-        if paused {
-            conn.execute(
-                "UPDATE schedules
-                 SET enabled = 0, paused_by_bot = 1
-                 WHERE session_id = ?1 AND enabled = 1",
-                params![bot.session_id],
+        // S-2: the bot flag and every schedule update commit together, so a crash or a concurrent
+        // `claim_due_schedules` never sees a paused bot with live schedules (or the reverse).
+        self.write(|tx| {
+            let Some(mut bot) = Self::get_bot_conn(tx, bot_id)? else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE bots SET paused = ?1, updated_at = ?2 WHERE id = ?3",
+                params![if paused { 1i64 } else { 0i64 }, now_str, bot.id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
-                            next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
-                     FROM schedules
-                     WHERE session_id = ?1 AND paused_by_bot = 1",
-                )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![bot.session_id], Self::row_to_schedule)
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            let mut to_resume = Vec::new();
-            for row in rows {
-                to_resume.push(row.map_err(|e| AgentError::Storage(e.to_string()))?);
-            }
-            drop(stmt);
+            .map_err(storage_err)?;
 
-            for task in to_resume {
-                let next_run = match &task.kind {
-                    ScheduleKind::Once => {
-                        if task
-                            .max_runs
-                            .map(|max| task.run_count >= max)
-                            .unwrap_or(false)
-                        {
-                            None
-                        } else {
-                            Some(match task.next_run_at {
-                                Some(dt) if dt > now => dt,
-                                _ => now,
-                            })
-                        }
-                    }
-                    ScheduleKind::Interval { .. } | ScheduleKind::Cron { .. } => {
-                        task.compute_next_run_after(now, task.run_count)
-                    }
-                };
-                let enable = next_run.is_some();
-                conn.execute(
+            if paused {
+                tx.execute(
                     "UPDATE schedules
-                     SET enabled = ?2, paused_by_bot = 0, next_run_at = ?3
-                     WHERE id = ?1",
-                    params![
-                        task.id,
-                        if enable { 1i64 } else { 0i64 },
-                        next_run.map(format_utc_sortable),
-                    ],
+                     SET enabled = 0, paused_by_bot = 1
+                     WHERE session_id = ?1 AND enabled = 1",
+                    params![bot.session_id],
                 )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            }
-        }
+                .map_err(storage_err)?;
+            } else {
+                let to_resume = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, session_id, label, prompt, kind, interval_secs, cron_expr, timezone,
+                                    next_run_at, last_run_at, run_count, max_runs, enabled, paused_by_bot, created_at, severity
+                             FROM schedules
+                             WHERE session_id = ?1 AND paused_by_bot = 1",
+                        )
+                        .map_err(storage_err)?;
+                    let rows = stmt
+                        .query_map(params![bot.session_id], Self::row_to_schedule)
+                        .map_err(storage_err)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_err)?
+                };
 
-        bot.paused = paused;
-        bot.updated_at = now;
-        Ok(Some(bot))
+                for task in to_resume {
+                    let next_run = match &task.kind {
+                        ScheduleKind::Once => {
+                            if task
+                                .max_runs
+                                .map(|max| task.run_count >= max)
+                                .unwrap_or(false)
+                            {
+                                None
+                            } else {
+                                Some(match task.next_run_at {
+                                    Some(dt) if dt > now => dt,
+                                    _ => now,
+                                })
+                            }
+                        }
+                        ScheduleKind::Interval { .. } | ScheduleKind::Cron { .. } => {
+                            task.compute_next_run_after(now, task.run_count)
+                        }
+                    };
+                    let enable = next_run.is_some();
+                    tx.execute(
+                        "UPDATE schedules
+                         SET enabled = ?2, paused_by_bot = 0, next_run_at = ?3
+                         WHERE id = ?1",
+                        params![
+                            task.id,
+                            if enable { 1i64 } else { 0i64 },
+                            next_run.map(format_utc_sortable),
+                        ],
+                    )
+                    .map_err(storage_err)?;
+                }
+            }
+
+            bot.paused = paused;
+            bot.updated_at = now;
+            Ok(Some(bot))
+        })
     }
 
     /// Ensure the built-in Ti Agent bot, the root space's maintainer, exists.
@@ -6791,50 +6967,51 @@ impl SessionStore {
                 "Cannot delete the built-in Horsie bot".to_string(),
             ));
         }
-        let bot = self.get_bot(bot_id)?;
-        if let Some(ref b) = bot {
-            if is_builtin_root_session_id(&b.session_id) {
-                return Err(AgentError::Storage(
-                    "Cannot delete the built-in Horsie bot".to_string(),
-                ));
-            }
-            if !is_root_space_id(&b.space_id) {
-                return Err(AgentError::Storage(
-                    "Cannot delete a space's maintainer bot; delete the space instead.".to_string(),
-                ));
-            }
-        }
         let bot_profile_id = Self::bot_profile_id(bot_id);
-        {
-            let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-            let tx = write_tx(&mut conn)
-                .map_err(|e| AgentError::Storage(format!("failed to start delete bot tx: {e}")))?;
+        let bot = self.write(|tx| {
+            let bot = Self::get_bot_conn(tx, bot_id)?;
             if let Some(ref b) = bot {
+                if is_builtin_root_session_id(&b.session_id) {
+                    return Err(AgentError::Storage(
+                        "Cannot delete the built-in Horsie bot".to_string(),
+                    ));
+                }
+                if !is_root_space_id(&b.space_id) {
+                    return Err(AgentError::Storage(
+                        "Cannot delete a space's maintainer bot; delete the space instead."
+                            .to_string(),
+                    ));
+                }
                 tx.execute(
                     "DELETE FROM pending_messages WHERE session_id = ?1",
                     params![b.session_id],
                 )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
+                .map_err(storage_err)?;
+                // S-1: the bot's schedules go with it, in the same transaction.
+                tx.execute(
+                    "DELETE FROM schedules WHERE session_id = ?1",
+                    params![b.session_id],
+                )
+                .map_err(storage_err)?;
                 tx.execute("DELETE FROM sessions WHERE id = ?1", params![b.session_id])
-                    .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    .map_err(storage_err)?;
             }
             tx.execute(
                 "UPDATE issues SET assigned_bot_id = NULL WHERE assigned_bot_id = ?1",
                 params![bot_id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            .map_err(storage_err)?;
             tx.execute(
                 "DELETE FROM agent_profiles
                  WHERE id = ?1
                     OR id IN (SELECT agent_profile_id FROM bots WHERE id = ?2 AND agent_profile_id IS NOT NULL)",
                 params![bot_profile_id, bot_id],
             )
-            .map_err(|e| AgentError::Storage(e.to_string()))?;
+            .map_err(storage_err)?;
             tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            tx.commit()
-                .map_err(|e| AgentError::Storage(format!("failed to commit delete bot: {e}")))?;
-        }
+                .map_err(storage_err)?;
+            Ok(bot)
+        })?;
         if let Some(b) = bot {
             if b.bot_dir.exists() {
                 let _ = std::fs::remove_dir_all(&b.bot_dir);
@@ -7931,8 +8108,10 @@ impl SessionStore {
         Ok(out)
     }
 
-    fn get_issue_without_labels(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
-        let conn = self.db.lock().expect("sqlite mutex poisoned");
+    fn get_issue_without_labels_conn(
+        conn: &Connection,
+        issue_id: &str,
+    ) -> Result<Option<IssueMeta>> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
@@ -8009,9 +8188,12 @@ impl SessionStore {
     }
 
     pub fn get_issue(&self, issue_id: &str) -> Result<Option<IssueMeta>> {
-        let mut issue = self.get_issue_without_labels(issue_id)?;
-        self.attach_issue_labels(issue.as_mut_slice())?;
-        Ok(issue)
+        // One lock for the row and its labels, so they always match each other.
+        self.read(|conn| {
+            let mut issue = Self::get_issue_without_labels_conn(conn, issue_id)?;
+            Self::attach_issue_labels_conn(conn, issue.as_mut_slice())?;
+            Ok(issue)
+        })
     }
 
     pub fn get_issue_by_number(&self, space_id: &str, number: i64) -> Result<Option<IssueMeta>> {
@@ -8065,6 +8247,14 @@ impl SessionStore {
         if issues.is_empty() {
             return Ok(());
         }
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        Self::attach_issue_labels_conn(&conn, issues)
+    }
+
+    fn attach_issue_labels_conn(conn: &Connection, issues: &mut [IssueMeta]) -> Result<()> {
+        if issues.is_empty() {
+            return Ok(());
+        }
         const SELECT: &str = "SELECT a.issue_id, l.id, l.space_id, l.name, l.color, l.description, l.created_at
              FROM issue_label_assignments a JOIN issue_labels l ON l.id = a.label_id";
         const ORDER: &str = "ORDER BY l.name COLLATE NOCASE ASC, l.id ASC";
@@ -8080,7 +8270,6 @@ impl SessionStore {
         };
         let mut by_issue: HashMap<String, Vec<IssueLabel>> = HashMap::new();
         {
-            let conn = self.db.lock().expect("sqlite mutex poisoned");
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|e| AgentError::Storage(e.to_string()))?;
@@ -8607,95 +8796,106 @@ impl SessionStore {
         target_status: IssueStatus,
         target_position: Option<usize>,
     ) -> Result<IssueMeta> {
+        self.move_issue_inner(issue_id, Some(target_status), target_position)
+    }
+
+    /// Moves an issue in one write transaction. `target_status: None` keeps the issue in whatever
+    /// column it is in *inside the transaction* (used by [`Self::reorder_issue`]), so a concurrent
+    /// column move can't be reverted by a status read earlier. The returned issue has its labels.
+    fn move_issue_inner(
+        &self,
+        issue_id: &str,
+        target_status: Option<IssueStatus>,
+        target_position: Option<usize>,
+    ) -> Result<IssueMeta> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let mut conn = self.db.lock().expect("sqlite mutex poisoned");
-        let tx = write_tx(&mut conn)
-            .map_err(|e| AgentError::Storage(format!("failed to start reorder transaction: {e}")))?;
-
-        let mut current: IssueMeta = tx
-            .query_row(
-                "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
-                 FROM issues
-                 WHERE id = ?1",
-                params![issue_id],
-                Self::row_to_issue_meta,
-            )
-            .map_err(|_| AgentError::Storage(format!("issue not found: {issue_id}")))?;
-
-        let source_status = current.status;
-        let final_pos: usize;
-
-        if source_status == target_status {
-            let mut ids = Self::column_issue_ids_tx(&tx, &current.space_id, target_status)?;
-            let current_idx = ids.iter().position(|id| id == issue_id).unwrap_or(ids.len());
-            ids.retain(|id| id != issue_id);
-            let insert_idx = match target_position {
-                Some(pos) => pos.min(ids.len()),
-                None => current_idx.min(ids.len()),
-            };
-            ids.insert(insert_idx, issue_id.to_string());
-            final_pos = insert_idx;
-
-            for (idx, id) in ids.iter().enumerate() {
-                if id == issue_id {
-                    tx.execute(
-                        "UPDATE issues SET position = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![idx as i64, now_str, id],
-                    )
-                    .map_err(|e| AgentError::Storage(e.to_string()))?;
-                } else {
-                    tx.execute(
-                        "UPDATE issues SET position = ?1 WHERE id = ?2",
-                        params![idx as i64, id],
-                    )
-                    .map_err(|e| AgentError::Storage(e.to_string()))?;
-                }
-            }
-        } else {
-            let mut source_ids = Self::column_issue_ids_tx(&tx, &current.space_id, source_status)?;
-            source_ids.retain(|id| id != issue_id);
-            for (idx, id) in source_ids.iter().enumerate() {
-                tx.execute(
-                    "UPDATE issues SET position = ?1 WHERE id = ?2",
-                    params![idx as i64, id],
+        let (current, source_status) = self.write(|tx| {
+            let mut current: IssueMeta = tx
+                .query_row(
+                    "SELECT id, space_id, number, title, description, status, position, assigned_bot_id, image_paths, created_at, updated_at
+                     FROM issues
+                     WHERE id = ?1",
+                    params![issue_id],
+                    Self::row_to_issue_meta,
                 )
-                .map_err(|e| AgentError::Storage(e.to_string()))?;
-            }
+                .map_err(|_| AgentError::Storage(format!("issue not found: {issue_id}")))?;
 
-            let mut target_ids = Self::column_issue_ids_tx(&tx, &current.space_id, target_status)?;
-            target_ids.retain(|id| id != issue_id);
-            let insert_idx = match target_position {
-                Some(pos) => pos.min(target_ids.len()),
-                None => target_ids.len(),
-            };
-            target_ids.insert(insert_idx, issue_id.to_string());
-            final_pos = insert_idx;
+            let source_status = current.status;
+            let target_status = target_status.unwrap_or(source_status);
+            let final_pos: usize;
 
-            for (idx, id) in target_ids.iter().enumerate() {
-                if id == issue_id {
-                    tx.execute(
-                        "UPDATE issues SET status = ?1, position = ?2, updated_at = ?3 WHERE id = ?4",
-                        params![target_status.as_str(), idx as i64, now_str, id],
-                    )
-                    .map_err(|e| AgentError::Storage(e.to_string()))?;
-                } else {
+            if source_status == target_status {
+                let mut ids = Self::column_issue_ids_tx(&tx, &current.space_id, target_status)?;
+                let current_idx = ids.iter().position(|id| id == issue_id).unwrap_or(ids.len());
+                ids.retain(|id| id != issue_id);
+                let insert_idx = match target_position {
+                    Some(pos) => pos.min(ids.len()),
+                    None => current_idx.min(ids.len()),
+                };
+                ids.insert(insert_idx, issue_id.to_string());
+                final_pos = insert_idx;
+
+                for (idx, id) in ids.iter().enumerate() {
+                    if id == issue_id {
+                        tx.execute(
+                            "UPDATE issues SET position = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![idx as i64, now_str, id],
+                        )
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    } else {
+                        tx.execute(
+                            "UPDATE issues SET position = ?1 WHERE id = ?2",
+                            params![idx as i64, id],
+                        )
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    }
+                }
+            } else {
+                let mut source_ids = Self::column_issue_ids_tx(&tx, &current.space_id, source_status)?;
+                source_ids.retain(|id| id != issue_id);
+                for (idx, id) in source_ids.iter().enumerate() {
                     tx.execute(
                         "UPDATE issues SET position = ?1 WHERE id = ?2",
                         params![idx as i64, id],
                     )
                     .map_err(|e| AgentError::Storage(e.to_string()))?;
                 }
+
+                let mut target_ids = Self::column_issue_ids_tx(&tx, &current.space_id, target_status)?;
+                target_ids.retain(|id| id != issue_id);
+                let insert_idx = match target_position {
+                    Some(pos) => pos.min(target_ids.len()),
+                    None => target_ids.len(),
+                };
+                target_ids.insert(insert_idx, issue_id.to_string());
+                final_pos = insert_idx;
+
+                for (idx, id) in target_ids.iter().enumerate() {
+                    if id == issue_id {
+                        tx.execute(
+                            "UPDATE issues SET status = ?1, position = ?2, updated_at = ?3 WHERE id = ?4",
+                            params![target_status.as_str(), idx as i64, now_str, id],
+                        )
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    } else {
+                        tx.execute(
+                            "UPDATE issues SET position = ?1 WHERE id = ?2",
+                            params![idx as i64, id],
+                        )
+                        .map_err(|e| AgentError::Storage(e.to_string()))?;
+                    }
+                }
             }
-        }
 
-        tx.commit()
-            .map_err(|e| AgentError::Storage(format!("failed to commit reorder transaction: {e}")))?;
-        drop(conn);
-
-        current.status = target_status;
-        current.position = final_pos as i64;
-        current.updated_at = now;
+            current.status = target_status;
+            current.position = final_pos as i64;
+            current.updated_at = now;
+            // S-3: return the issue with its labels, read in the same transaction.
+            Self::attach_issue_labels_conn(tx, std::slice::from_mut(&mut current))?;
+            Ok((current, source_status))
+        })?;
+        let target_status = current.status;
 
         if source_status != IssueStatus::Done && target_status == IssueStatus::Done {
             let cycle_secs = (now - current.created_at).num_seconds().max(0);
@@ -8713,10 +8913,7 @@ impl SessionStore {
 
     /// Atomically reorder an issue within its current status column to a 0-based `target_position`.
     pub fn reorder_issue(&self, issue_id: &str, target_position: usize) -> Result<IssueMeta> {
-        let Some(issue) = self.get_issue(issue_id)? else {
-            return Err(AgentError::Storage(format!("issue not found: {issue_id}")));
-        };
-        self.move_issue_to_position(issue_id, issue.status, Some(target_position))
+        self.move_issue_inner(issue_id, None, Some(target_position))
     }
 
     pub fn move_issue(&self, issue_id: &str, status: IssueStatus) -> Result<()> {
@@ -9863,6 +10060,622 @@ impl Extension for SessionStoreExtension {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // ---- #HorsieDev/182: WriteTx + S-1..S-6 regressions ----
+
+    fn writetx_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("horsie-writetx-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_schedule(
+        id: &str,
+        session_id: &str,
+        kind: ScheduleKind,
+        next: DateTime<Utc>,
+    ) -> ScheduledTask {
+        ScheduledTask {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            label: None,
+            prompt: format!("prompt {id}"),
+            kind,
+            next_run_at: Some(next),
+            last_run_at: None,
+            run_count: 0,
+            max_runs: None,
+            enabled: true,
+            paused_by_bot: false,
+            severity: InboxSeverity::Urgent,
+            created_at: next,
+        }
+    }
+
+    fn schedule_count(store: &SessionStore) -> i64 {
+        store
+            .lock_db()
+            .query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn write_rolls_back_on_err_and_commits_on_ok() {
+        let dir = writetx_test_dir("rollback");
+        let store = SessionStore::open(&dir).unwrap();
+        let err = store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO server_settings (key, value_json, updated_at) VALUES ('k', '1', 'now')",
+                    [],
+                )
+                .map_err(storage_err)?;
+                Err::<(), _>(AgentError::Storage("boom".into()))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert_eq!(store.get_server_setting("k").unwrap(), None);
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO server_settings (key, value_json, updated_at) VALUES ('k', '2', 'now')",
+                    [],
+                )
+                .map_err(storage_err)
+            })
+            .unwrap();
+        assert_eq!(store.get_server_setting("k").unwrap().as_deref(), Some("2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s1_delete_space_removes_its_session_and_bot_schedules() {
+        let dir = writetx_test_dir("s1-space");
+        let store = SessionStore::open(&dir).unwrap();
+        let keep = store.create_space("keep").unwrap();
+        let doomed = store.create_space("doomed").unwrap();
+        let bot = store
+            .ensure_space_bot(&doomed.id, ThinkingLevel::Medium)
+            .unwrap();
+        let session = store
+            .create_session_in_space(&doomed.id, None, "openai", "gpt-4o")
+            .unwrap();
+        let keep_session = store
+            .create_session_in_space(&keep.id, None, "openai", "gpt-4o")
+            .unwrap();
+        let past = Utc::now() - Duration::seconds(5);
+        let every = ScheduleKind::Interval { interval_secs: 60 };
+        store
+            .create_schedule(&test_schedule("bot", &bot.session_id, every.clone(), past))
+            .unwrap();
+        store
+            .create_schedule(&test_schedule("sess", &session.id, every.clone(), past))
+            .unwrap();
+        store
+            .create_schedule(&test_schedule("keep", &keep_session.id, every, past))
+            .unwrap();
+
+        store.delete_space(&doomed.id).unwrap();
+
+        let due: Vec<String> = store
+            .claim_due_schedules(Utc::now())
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(due, vec!["keep".to_string()]);
+        assert_eq!(schedule_count(&store), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s1_delete_bot_removes_its_schedules() {
+        let dir = writetx_test_dir("s1-bot");
+        let store = SessionStore::open(&dir).unwrap();
+        // Custom bots only live in the root space; build one there by moving a fresh bot over.
+        let space = store.create_space("s").unwrap();
+        let bot = store
+            .create_bot(&space.id, "Helper", "🤖", "", None, ThinkingLevel::Medium)
+            .unwrap();
+        store
+            .lock_db()
+            .execute_batch(&format!(
+                "UPDATE bots SET space_id = '{ROOT_SPACE_ID}' WHERE id = '{}';
+                 UPDATE sessions SET space_id = '{ROOT_SPACE_ID}' WHERE id = '{}';",
+                bot.id, bot.session_id
+            ))
+            .unwrap();
+        let past = Utc::now() - Duration::seconds(5);
+        store
+            .create_schedule(&test_schedule(
+                "b1",
+                &bot.session_id,
+                ScheduleKind::Interval { interval_secs: 60 },
+                past,
+            ))
+            .unwrap();
+        store.delete_bot(&bot.id).unwrap();
+        assert_eq!(schedule_count(&store), 0);
+        assert!(store.claim_due_schedules(Utc::now()).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s1_session_delete_trigger_and_startup_sweep_drop_orphaned_schedules() {
+        let dir = writetx_test_dir("s1-orphans");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let session = store
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        let past = Utc::now() - Duration::seconds(5);
+        let every = ScheduleKind::Interval { interval_secs: 60 };
+        store
+            .create_schedule(&test_schedule("live", &session.id, every.clone(), past))
+            .unwrap();
+
+        // Any raw session delete cascades through the trigger.
+        store
+            .lock_db()
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session.id])
+            .unwrap();
+        assert_eq!(schedule_count(&store), 0);
+
+        // Orphans left behind by older builds are swept on open.
+        store
+            .create_schedule(&test_schedule("orphan", "no-such-session", every, past))
+            .unwrap();
+        assert_eq!(schedule_count(&store), 1);
+        drop(store);
+        let reopened = SessionStore::open(&dir).unwrap();
+        assert_eq!(schedule_count(&reopened), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s1_startup_sweep_keeps_schedules_of_live_bot_without_session_row() {
+        let dir = writetx_test_dir("s1-bot-no-session");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let bot = store
+            .create_bot(&space.id, "Helper", "🤖", "", None, ThinkingLevel::Medium)
+            .unwrap();
+        // Simulate a pre-#162 build that deleted the bot's session row but kept the bot.
+        store
+            .lock_db()
+            .execute("DELETE FROM sessions WHERE id = ?1", params![bot.session_id])
+            .unwrap();
+        let past = Utc::now() - Duration::seconds(5);
+        let every = ScheduleKind::Interval { interval_secs: 60 };
+        store
+            .create_schedule(&test_schedule("bot", &bot.session_id, every.clone(), past))
+            .unwrap();
+        store
+            .create_schedule(&test_schedule("orphan", "no-such-session", every, past))
+            .unwrap();
+        assert_eq!(schedule_count(&store), 2);
+        drop(store);
+
+        let reopened = SessionStore::open(&dir).unwrap();
+        let remaining: Vec<String> = reopened
+            .lock_db()
+            .prepare("SELECT id FROM schedules ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(remaining, vec!["bot".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Makes every UPDATE of schedule `id` fail, to force an error mid-transaction.
+    fn poison_schedule_updates(store: &SessionStore, id: &str) {
+        store
+            .lock_db()
+            .execute_batch(&format!(
+                "CREATE TRIGGER poison_{id} BEFORE UPDATE ON schedules WHEN OLD.id = '{id}'
+                 BEGIN SELECT RAISE(ABORT, 'poisoned'); END;"
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn s2_claim_due_schedules_is_all_or_nothing() {
+        let dir = writetx_test_dir("s2-claim");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let session = store
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        let now = Utc::now();
+        let every = ScheduleKind::Interval { interval_secs: 60 };
+        store
+            .create_schedule(&test_schedule(
+                "a_first",
+                &session.id,
+                every.clone(),
+                now - Duration::seconds(10),
+            ))
+            .unwrap();
+        store
+            .create_schedule(&test_schedule(
+                "b_second",
+                &session.id,
+                every,
+                now - Duration::seconds(5),
+            ))
+            .unwrap();
+        poison_schedule_updates(&store, "b_second");
+
+        assert!(store.claim_due_schedules(now).is_err());
+        // The first claim UPDATE rolled back with the failed second one.
+        let first = store.get_schedule(&session.id, "a_first").unwrap().unwrap();
+        assert_eq!(first.run_count, 0);
+        assert!(first.last_run_at.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_set_bot_paused_rolls_back_bot_flag_when_a_schedule_update_fails() {
+        let dir = writetx_test_dir("s2-pause");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let bot = store
+            .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+            .unwrap();
+        let now = Utc::now();
+        store
+            .create_schedule(&test_schedule(
+                "p1",
+                &bot.session_id,
+                ScheduleKind::Interval { interval_secs: 60 },
+                now + Duration::seconds(30),
+            ))
+            .unwrap();
+        poison_schedule_updates(&store, "p1");
+
+        assert!(store.set_bot_paused(&bot.id, true, now).is_err());
+        assert!(!store.get_bot(&bot.id).unwrap().unwrap().paused);
+        assert!(
+            store
+                .get_schedule(&bot.session_id, "p1")
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s2_concurrent_claims_from_separate_connections_claim_each_once() {
+        let dir = writetx_test_dir("s2-concurrent");
+        let stores: Vec<_> = (0..4).map(|_| SessionStore::open(&dir).unwrap()).collect();
+        let space = stores[0].create_space("s").unwrap();
+        let session = stores[0]
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        let now = Utc::now();
+        for i in 0..40 {
+            stores[0]
+                .create_schedule(&test_schedule(
+                    &format!("once_{i:02}"),
+                    &session.id,
+                    ScheduleKind::Once,
+                    now - Duration::seconds(1),
+                ))
+                .unwrap();
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(stores.len()));
+        let handles: Vec<_> = stores
+            .into_iter()
+            .map(|store| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut claimed = Vec::new();
+                    for _ in 0..10 {
+                        claimed.extend(
+                            store
+                                .claim_due_schedules(now)
+                                .unwrap()
+                                .into_iter()
+                                .map(|t| t.id),
+                        );
+                    }
+                    claimed
+                })
+            })
+            .collect();
+        let mut all: Vec<String> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        all.sort();
+        let expected: Vec<String> = (0..40).map(|i| format!("once_{i:02}")).collect();
+        assert_eq!(
+            all, expected,
+            "every due one-shot schedule must be claimed exactly once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3_move_issue_to_position_returns_labels() {
+        let dir = writetx_test_dir("s3-labels");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let issue = store
+            .create_issue(space.id.clone(), "Labelled", "", IssueStatus::Todo, None)
+            .unwrap();
+        store
+            .set_issue_labels(&issue.id, &["bug".to_string(), "ui".to_string()])
+            .unwrap();
+
+        let moved = store
+            .move_issue_to_position(&issue.id, IssueStatus::InProgress, Some(0))
+            .unwrap();
+        let names: Vec<_> = moved.labels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["bug", "ui"]);
+        let reordered = store.reorder_issue(&issue.id, 0).unwrap();
+        assert_eq!(reordered.status, IssueStatus::InProgress);
+        assert_eq!(reordered.labels.len(), 2);
+        assert_eq!(store.get_issue(&issue.id).unwrap().unwrap().labels.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s3_reorder_never_reverts_a_concurrent_column_move() {
+        let dir = writetx_test_dir("s3-reorder");
+        let mover = SessionStore::open(&dir).unwrap();
+        let reorderer = SessionStore::open(&dir).unwrap();
+        let space = mover.create_space("s").unwrap();
+        let issue = mover
+            .create_issue(space.id.clone(), "Contended", "", IssueStatus::Todo, None)
+            .unwrap();
+        for i in 0..3 {
+            mover
+                .create_issue(
+                    space.id.clone(),
+                    format!("other {i}"),
+                    "",
+                    IssueStatus::Todo,
+                    None,
+                )
+                .unwrap();
+            mover
+                .create_issue(
+                    space.id.clone(),
+                    format!("done {i}"),
+                    "",
+                    IssueStatus::Done,
+                    None,
+                )
+                .unwrap();
+        }
+        for round in 0..20 {
+            mover.move_issue(&issue.id, IssueStatus::Todo).unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handle = {
+                let reorderer = reorderer.clone();
+                let stop = stop.clone();
+                let id = issue.id.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        reorderer.reorder_issue(&id, round % 3).unwrap();
+                        // Leave the other connection room to take the write lock.
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                })
+            };
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            mover.move_issue(&issue.id, IssueStatus::Done).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            handle.join().unwrap();
+            assert_eq!(
+                mover.get_issue(&issue.id).unwrap().unwrap().status,
+                IssueStatus::Done,
+                "round {round}: a reorder reverted the column move"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s4_concurrent_appends_keep_every_message_count_increment() {
+        let dir = writetx_test_dir("s4-count");
+        let stores: Vec<_> = (0..4).map(|_| SessionStore::open(&dir).unwrap()).collect();
+        let space = stores[0].create_space("s").unwrap();
+        let session = stores[0]
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        // One extra handle on the first connection, so in-process callers race too.
+        let mut writers = stores.clone();
+        writers.push(stores[0].clone());
+        let handles: Vec<_> = writers
+            .into_iter()
+            .map(|store| {
+                let sid = session.id.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        store
+                            .append_message(&sid, &Message::assistant(vec![]))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let meta = stores[0].get_session(&session.id).unwrap().unwrap();
+        assert_eq!(meta.message_count, 125);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s4_append_never_overwrites_a_concurrent_rename() {
+        let dir = writetx_test_dir("s4-rename");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let session = store
+            .create_session_in_space(&space.id, Some("Original".into()), "openai", "gpt-4o")
+            .unwrap();
+        let appender = {
+            let store = store.clone();
+            let sid = session.id.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    store
+                        .append_message(&sid, &Message::assistant(vec![]))
+                        .unwrap();
+                }
+            })
+        };
+        for i in 0..50 {
+            store
+                .update_session_title(&session.id, &format!("Renamed {i}"))
+                .unwrap();
+        }
+        appender.join().unwrap();
+        let meta = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(meta.title, "Renamed 49");
+        assert_eq!(meta.message_count, 200);
+
+        // A first user message still names a "New Session".
+        let fresh = store
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        assert_eq!(fresh.title, "New Session");
+        store
+            .append_message(&fresh.id, &Message::user_text("Fix the login page"))
+            .unwrap();
+        let fresh = store.get_session(&fresh.id).unwrap().unwrap();
+        assert_eq!(fresh.title, "Fix the login page");
+        assert_eq!(fresh.message_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s5_drain_never_deletes_messages_queued_by_another_connection() {
+        let dir = writetx_test_dir("s5-drain");
+        let consumer = SessionStore::open(&dir).unwrap();
+        let producer = SessionStore::open(&dir).unwrap();
+        let space = consumer.create_space("s").unwrap();
+        let session = consumer
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        const N: usize = 300;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = {
+            let done = done.clone();
+            let sid = session.id.clone();
+            std::thread::spawn(move || {
+                for i in 0..N {
+                    producer
+                        .enqueue_pending_message(&sid, &Message::user_text(format!("m{i}")))
+                        .unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let mut drained = Vec::new();
+        loop {
+            let finished = done.load(std::sync::atomic::Ordering::SeqCst);
+            drained.extend(consumer.drain_pending_messages(&session.id).unwrap());
+            if finished {
+                drained.extend(consumer.drain_pending_messages(&session.id).unwrap());
+                break;
+            }
+        }
+        handle.join().unwrap();
+        let texts: Vec<String> = drained.iter().map(|m| m.plain_text()).collect();
+        let expected: Vec<String> = (0..N).map(|i| format!("m{i}")).collect();
+        assert_eq!(
+            texts, expected,
+            "every queued message is drained exactly once, in order"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s5_pop_skips_unparseable_rows_without_losing_valid_messages() {
+        let dir = writetx_test_dir("s5-pop");
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("s").unwrap();
+        let session = store
+            .create_session_in_space(&space.id, None, "openai", "gpt-4o")
+            .unwrap();
+        store
+            .lock_db()
+            .execute(
+                "INSERT INTO pending_messages (id, session_id, message_json, created_at, unattended)
+                 VALUES ('corrupt', ?1, '{not json', 'now', 0)",
+                params![session.id],
+            )
+            .unwrap();
+        store
+            .enqueue_pending_message(&session.id, &Message::user_text("first"))
+            .unwrap();
+        store
+            .enqueue_pending_message_with_mode(&session.id, &Message::user_text("wake"), true)
+            .unwrap();
+
+        let (msg, unattended) = store
+            .pop_next_pending_message_with_mode(&session.id)
+            .unwrap()
+            .expect("the valid message behind the corrupt row");
+        assert_eq!(msg.plain_text(), "first");
+        assert!(!unattended);
+        let (msg, unattended) = store
+            .pop_next_pending_message_with_mode(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.plain_text(), "wake");
+        assert!(unattended);
+        assert!(
+            store
+                .pop_next_pending_message_with_mode(&session.id)
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s6_concurrent_deletes_never_remove_the_last_user_space() {
+        for round in 0..10 {
+            let dir = writetx_test_dir(&format!("s6-{round}"));
+            let a = SessionStore::open(&dir).unwrap();
+            let b = SessionStore::open(&dir).unwrap();
+            let first = a.list_user_spaces().unwrap();
+            assert_eq!(first.len(), 1, "open creates exactly one first-run space");
+            let second = a.create_space("second").unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let spawn = |store: Arc<SessionStore>, id: String| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.delete_space(&id).is_ok()
+                })
+            };
+            let ha = spawn(a.clone(), first[0].id.clone());
+            let hb = spawn(b, second.id.clone());
+            let oks = [ha.join().unwrap(), hb.join().unwrap()];
+            assert_eq!(
+                oks.iter().filter(|ok| **ok).count(),
+                1,
+                "round {round}: {oks:?}"
+            );
+            assert_eq!(a.list_user_spaces().unwrap().len(), 1, "round {round}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn concurrent_writers_on_separate_connections_do_not_fail_with_locked() {
