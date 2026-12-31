@@ -75,6 +75,10 @@ pub struct ServerSettings {
     /// Added Anthropic-compatible endpoints (`anthropic-custom-N`).
     #[serde(default)]
     pub custom_anthropic: Vec<AnthropicConfig>,
+    /// The next `N` for an added provider of either kind. Only grows, so a deleted provider's
+    /// id is never handed to a new one (bots and sessions keep pointing at the old id).
+    #[serde(default)]
+    pub next_custom_provider_id: u64,
     #[serde(default)]
     pub notifications: crate::notifications::NotificationsConfig,
     /// Shared base instructions Markdown injected into every Space Maintainer bot.
@@ -103,6 +107,7 @@ impl Default for ServerSettings {
             custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
             custom_anthropic: Vec::new(),
+            next_custom_provider_id: 0,
             notifications: crate::notifications::NotificationsConfig::default(),
             fleet_maintainer_instructions_md: String::new(),
             root_bot_autonomy: RootBotAutonomy::Confirm,
@@ -110,7 +115,80 @@ impl Default for ServerSettings {
     }
 }
 
+const BUILTIN_PROVIDER_IDS: [&str; 4] = ["openai", "anthropic", "vertex", "demo"];
+
+/// `N` of an `openai-custom-N` / `anthropic-custom-N` id.
+fn custom_id_number(id: &str) -> Option<u64> {
+    id.strip_prefix("openai-custom-")
+        .or_else(|| id.strip_prefix("anthropic-custom-"))
+        .and_then(|n| n.parse().ok())
+}
+
 impl ServerSettings {
+    fn custom_ids(&self) -> impl Iterator<Item = &str> {
+        self.custom_openai
+            .iter()
+            .map(|c| c.id.as_str())
+            .chain(self.custom_anthropic.iter().map(|c| c.id.as_str()))
+    }
+
+    /// A fresh `{prefix}-N` id for an added provider. `N` comes from the shared counter, which
+    /// starts past every existing id and never goes back.
+    pub fn allocate_custom_id(&mut self, prefix: &str) -> (String, u64) {
+        let floor = self
+            .custom_ids()
+            .filter_map(custom_id_number)
+            .max()
+            .map_or(2, |n| n + 1);
+        let mut n = self.next_custom_provider_id.max(floor).max(2);
+        loop {
+            let id = format!("{prefix}-{n}");
+            if !BUILTIN_PROVIDER_IDS.contains(&id.as_str()) && !self.custom_ids().any(|c| c == id)
+            {
+                self.next_custom_provider_id = n + 1;
+                return (id, n);
+            }
+            n += 1;
+        }
+    }
+
+    /// Gives added providers with a blank, builtin or duplicate id (hand-edited settings) a
+    /// fresh id, so each shows up once. Returns whether anything changed.
+    pub fn repair_custom_ids(&mut self) -> bool {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut bad_openai = Vec::new();
+        for (i, c) in self.custom_openai.iter().enumerate() {
+            let id = c.id.trim();
+            if id.is_empty() || BUILTIN_PROVIDER_IDS.contains(&id) || !seen.insert(id.to_string()) {
+                bad_openai.push(i);
+            }
+        }
+        let mut bad_anthropic = Vec::new();
+        for (i, c) in self.custom_anthropic.iter().enumerate() {
+            let id = c.id.trim();
+            if id.is_empty() || BUILTIN_PROVIDER_IDS.contains(&id) || !seen.insert(id.to_string()) {
+                bad_anthropic.push(i);
+            }
+        }
+        for i in &bad_openai {
+            self.custom_openai[*i].id = String::new();
+        }
+        for i in &bad_anthropic {
+            self.custom_anthropic[*i].id = String::new();
+        }
+        for i in &bad_openai {
+            let (id, _) = self.allocate_custom_id("openai-custom");
+            tracing::warn!(provider_id = %id, "repaired an added provider without a usable id");
+            self.custom_openai[*i].id = id;
+        }
+        for i in &bad_anthropic {
+            let (id, _) = self.allocate_custom_id("anthropic-custom");
+            tracing::warn!(provider_id = %id, "repaired an added provider without a usable id");
+            self.custom_anthropic[*i].id = id;
+        }
+        !(bad_openai.is_empty() && bad_anthropic.is_empty())
+    }
+
     pub fn load(store: &SessionStore) -> Self {
         let mut settings = match store.get_server_setting(SERVER_SETTINGS_KEY) {
             Ok(Some(raw)) => match serde_json::from_str::<Self>(&raw) {
@@ -183,7 +261,13 @@ impl SettingsService {
         registry: Arc<ProviderRegistry>,
         changes: broadcast::Sender<TiStateChange>,
     ) -> Arc<Self> {
-        let settings = ServerSettings::load(&store);
+        let mut settings = ServerSettings::load(&store);
+        // Ids are what bots and sessions point at, so a repaired id is saved right away.
+        if settings.repair_custom_ids() {
+            if let Err(err) = settings.save(&store) {
+                tracing::warn!(error = %err, "failed to save repaired provider ids");
+            }
+        }
         registry.register(Arc::new(DemoProvider::new()));
         let service = Arc::new(Self {
             store,

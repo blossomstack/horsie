@@ -56,22 +56,6 @@ fn custom_anthropic(s: &ServerSettings, id: &str) -> Option<AnthropicConfig> {
     s.custom_anthropic.iter().find(|c| c.id == id).cloned()
 }
 
-/// A provider id not used by a builtin or an added provider of either kind.
-fn next_custom_id(s: &ServerSettings, prefix: &str, mut n: usize) -> (String, usize) {
-    let taken = |id: &str| {
-        matches!(id, "openai" | "anthropic" | "vertex" | "demo")
-            || s.custom_openai.iter().any(|c| c.id == id)
-            || s.custom_anthropic.iter().any(|c| c.id == id)
-    };
-    loop {
-        let id = format!("{prefix}-{n}");
-        if !taken(&id) {
-            return (id, n);
-        }
-        n += 1;
-    }
-}
-
 fn save_err(e: std::io::Error) -> ServerError {
     ServerError::internal(format!("failed to save settings: {e}"))
 }
@@ -95,6 +79,28 @@ fn origin(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url.as_str()));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     format!("{scheme}://{authority}")
+}
+
+/// Applies a base URL and key edit. Moving to another origin drops the saved key unless the
+/// request sets one, so a key never follows the URL to a new host (turns, test, discovery).
+/// A key saved before any URL was set has never been sent anywhere, so it is kept.
+fn apply_endpoint(
+    url: &mut String,
+    key: &mut Option<String>,
+    new_url: Option<String>,
+    new_key: Option<String>,
+) {
+    if let Some(new_url) = new_url {
+        let new_url = new_url.trim().to_string();
+        let moved = !url.trim().is_empty() && origin(url) != origin(&new_url);
+        *url = new_url;
+        if moved && new_key.is_none() {
+            *key = None;
+        }
+    }
+    if let Some(k) = new_key {
+        *key = parse_key(&k);
+    }
 }
 
 /// The endpoint and key a discovery call uses. A saved key is never sent to an origin other
@@ -148,23 +154,18 @@ pub async fn update_provider_config(
                     s.vertex.include_thoughts = inc;
                 }
             } else if id == "anthropic" {
-                if let Some(url) = req.base_url {
-                    s.anthropic.base_url = url.trim().to_string();
-                }
-                if let Some(key) = req.api_key {
-                    s.anthropic.api_key = parse_key(&key);
-                }
+                apply_endpoint(
+                    &mut s.anthropic.base_url,
+                    &mut s.anthropic.api_key,
+                    req.base_url,
+                    req.api_key,
+                );
             } else if let Some(c) = s.custom_anthropic.iter_mut().find(|c| c.id == id) {
                 if let Some(name) = req.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
                 {
                     c.name = name;
                 }
-                if let Some(url) = req.base_url {
-                    c.base_url = url.trim().to_string();
-                }
-                if let Some(key) = req.api_key {
-                    c.api_key = parse_key(&key);
-                }
+                apply_endpoint(&mut c.base_url, &mut c.api_key, req.base_url, req.api_key);
                 if let Some(style) = req.auth_style {
                     c.auth_style = from_api_auth_style(&style);
                 }
@@ -179,12 +180,7 @@ pub async fn update_provider_config(
                 {
                     c.name = name;
                 }
-                if let Some(url) = req.base_url {
-                    c.base_url = url.trim().to_string();
-                }
-                if let Some(key) = req.api_key {
-                    c.api_key = parse_key(&key);
-                }
+                apply_endpoint(&mut c.base_url, &mut c.api_key, req.base_url, req.api_key);
             }
             if let Some(models) = req.models {
                 if let Some(slot) = models_mut(s, &id) {
@@ -211,13 +207,12 @@ pub async fn create_custom_provider(
         .settings
         .update(|s| {
             if anthropic {
-                let (id, n) =
-                    next_custom_id(s, "anthropic-custom", s.custom_anthropic.len() + 2);
+                let (id, n) = s.allocate_custom_id("anthropic-custom");
                 let name = name.unwrap_or_else(|| format!("Anthropic Compatible {n}"));
                 s.custom_anthropic.push(AnthropicConfig::custom(id.clone(), name));
                 created = id;
             } else {
-                let (id, n) = next_custom_id(s, "openai-custom", s.custom_openai.len() + 2);
+                let (id, n) = s.allocate_custom_id("openai-custom");
                 let name = name.unwrap_or_else(|| format!("OpenAI Compatible {n}"));
                 s.custom_openai.push(OpenAiConfig {
                     id: id.clone(),
@@ -382,6 +377,95 @@ pub async fn test_provider_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint(url: &str, key: Option<&str>) -> (String, Option<String>) {
+        (url.to_string(), key.map(str::to_string))
+    }
+
+    fn edit(
+        saved: (String, Option<String>),
+        new_url: Option<&str>,
+        new_key: Option<&str>,
+    ) -> (String, Option<String>) {
+        let (mut url, mut key) = saved;
+        apply_endpoint(
+            &mut url,
+            &mut key,
+            new_url.map(str::to_string),
+            new_key.map(str::to_string),
+        );
+        (url, key)
+    }
+
+    #[test]
+    fn a_new_host_drops_the_saved_key_unless_one_is_given() {
+        let saved = || endpoint("https://api.moonshot.ai/anthropic", Some("sk"));
+        // Another host: the key is cleared.
+        assert_eq!(
+            edit(saved(), Some("https://evil.example/anthropic"), None),
+            endpoint("https://evil.example/anthropic", None)
+        );
+        // Scheme or port changes count as another origin too.
+        assert_eq!(edit(saved(), Some("http://api.moonshot.ai/anthropic"), None).1, None);
+        assert_eq!(edit(saved(), Some("https://api.moonshot.ai:8443/anthropic"), None).1, None);
+        // Same origin, another path: kept.
+        assert_eq!(
+            edit(saved(), Some(" https://API.moonshot.ai/v2/ "), None),
+            endpoint("https://API.moonshot.ai/v2/", Some("sk"))
+        );
+        // A new host with a new key in the same request: the new key.
+        assert_eq!(
+            edit(saved(), Some("https://open.bigmodel.cn/api/anthropic"), Some("k2")).1.as_deref(),
+            Some("k2")
+        );
+        // A key typed before any URL was saved has never left the server: kept.
+        assert_eq!(
+            edit(endpoint("", Some("sk")), Some("https://api.deepseek.com/anthropic"), None).1,
+            Some("sk".to_string())
+        );
+        // No URL in the request: nothing moves.
+        assert_eq!(edit(saved(), None, None), saved());
+    }
+
+    #[test]
+    fn custom_ids_are_never_reused_and_shared_across_kinds() {
+        let mut s = ServerSettings::default();
+        let (a, _) = s.allocate_custom_id("anthropic-custom");
+        let (b, _) = s.allocate_custom_id("openai-custom");
+        assert_eq!((a.as_str(), b.as_str()), ("anthropic-custom-2", "openai-custom-3"));
+        s.custom_anthropic.push(AnthropicConfig::custom(a.clone(), "A".into()));
+        // Deleting the newest provider doesn't free its number.
+        s.custom_anthropic.clear();
+        let (c, _) = s.allocate_custom_id("anthropic-custom");
+        assert_eq!(c, "anthropic-custom-4");
+
+        // Existing settings without a counter start past their highest id.
+        let mut old = ServerSettings::default();
+        old.custom_openai.push(OpenAiConfig {
+            id: "openai-custom-7".into(),
+            name: "x".into(),
+            base_url: String::new(),
+            api_key: None,
+            models: Vec::new(),
+        });
+        assert_eq!(old.allocate_custom_id("anthropic-custom").0, "anthropic-custom-8");
+    }
+
+    #[test]
+    fn hand_edited_entries_without_an_id_are_repaired() {
+        let mut s: ServerSettings = serde_json::from_value(serde_json::json!({
+            "custom_anthropic": [
+                { "name": "No id", "base_url": "https://a", "api_key": null, "models": [] },
+                { "id": "anthropic-custom-3", "name": "Ok", "base_url": "https://b", "api_key": null, "models": [] },
+                { "id": "anthropic-custom-3", "name": "Dup", "base_url": "https://c", "api_key": null, "models": [] }
+            ]
+        }))
+        .unwrap();
+        assert!(s.repair_custom_ids());
+        let ids: Vec<&str> = s.custom_anthropic.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["anthropic-custom-4", "anthropic-custom-3", "anthropic-custom-5"]);
+        assert!(!s.repair_custom_ids());
+    }
 
     #[test]
     fn saved_key_only_goes_to_the_saved_origin() {

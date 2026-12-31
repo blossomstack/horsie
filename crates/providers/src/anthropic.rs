@@ -127,12 +127,52 @@ impl ModelListError {
     }
 }
 
-/// Replaces the API key in text that may echo it (error bodies, transport errors).
+/// Replaces the API key in text that may echo it (error bodies, stream errors, transport
+/// errors): as typed, JSON-escaped, and percent-encoded (either hex case).
 fn redact(text: &str, api_key: Option<&str>) -> String {
-    match api_key.map(str::trim).filter(|k| k.len() >= 4) {
-        Some(key) => text.replace(key, "[redacted]"),
-        None => text.to_string(),
+    let Some(key) = api_key.map(str::trim).filter(|k| k.len() >= 4) else {
+        return text.to_string();
+    };
+    let json_escaped = serde_json::to_string(key)
+        .map(|s| s[1..s.len() - 1].to_string())
+        .unwrap_or_default();
+    let mut out = text.to_string();
+    for form in [
+        key.to_string(),
+        json_escaped,
+        percent_encode(key, false),
+        percent_encode(key, true),
+    ] {
+        if form.len() >= 4 {
+            out = out.replace(&form, "[redacted]");
+        }
     }
+    out
+}
+
+/// RFC 3986 percent-encoding of everything but unreserved characters.
+fn percent_encode(s: &str, lower_hex: bool) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ if lower_hex => format!("%{b:02x}"),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The API root: trimmed, without trailing slashes or a trailing `/v1`, so both
+/// `https://host/anthropic` and `https://host/anthropic/v1/` give `…/v1/messages`.
+fn api_base(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.len() >= 3 && base[base.len() - 3..].eq_ignore_ascii_case("/v1") {
+        &base[..base.len() - 3]
+    } else {
+        base
+    };
+    base.trim_end_matches('/').to_string()
 }
 
 fn non_empty_key(key: Option<&str>) -> Option<&str> {
@@ -187,7 +227,7 @@ impl AnthropicProvider {
         api_key: Option<&str>,
         auth_style: AnthropicAuthStyle,
     ) -> std::result::Result<Vec<String>, ModelListError> {
-        let base = base_url.trim().trim_end_matches('/');
+        let base = api_base(base_url);
         if base.is_empty() {
             return Err(ModelListError::Other("Base URL is empty.".to_string()));
         }
@@ -277,7 +317,7 @@ impl AnthropicProvider {
                 "This endpoint doesn't list models; add a model, then test again.".to_string(),
             );
         };
-        let url = format!("{}/v1/messages", cfg.base_url.trim().trim_end_matches('/'));
+        let url = format!("{}/v1/messages", api_base(&cfg.base_url));
         let body = json!({
             "model": model,
             "max_tokens": 1,
@@ -384,7 +424,7 @@ impl ModelProvider for AnthropicProvider {
             ));
         }
 
-        let url = format!("{}/v1/messages", cfg.base_url.trim().trim_end_matches('/'));
+        let url = format!("{}/v1/messages", api_base(&cfg.base_url));
         let body = build_messages_body(&cfg, &request);
         let req = authorize(
             self.client.post(&url).json(&body),
@@ -408,6 +448,7 @@ impl ModelProvider for AnthropicProvider {
 
         let sse = parse_sse_stream(resp.bytes_stream());
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<ModelStreamEvent>>(64);
+        let stream_key = api_key.clone();
 
         tokio::spawn(async move {
             let mut sse = sse;
@@ -523,11 +564,13 @@ impl ModelProvider for AnthropicProvider {
                                 }
                             }
                             "error" => {
-                                let msg = parsed
-                                    .pointer("/error/message")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Anthropic stream error")
-                                    .to_string();
+                                let msg = redact(
+                                    parsed
+                                        .pointer("/error/message")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Anthropic stream error"),
+                                    stream_key.as_deref(),
+                                );
                                 let _ = tx.send(Err(AgentError::Provider(msg))).await;
                                 return;
                             }
@@ -1073,6 +1116,73 @@ mod tests {
             redact("bad key sk-secret-123 given", Some("sk-secret-123")),
             "bad key [redacted] given"
         );
+        // JSON-escaped and percent-encoded echoes, in either hex case.
+        let key = r#"sk/"q+1 ab"#;
+        let body = r#"{"error":"bad key sk/\"q+1 ab"} url=?k=sk%2F%22q%2B1%20ab&l=sk%2f%22q%2b1%20ab"#;
+        let out = redact(body, Some(key));
+        assert!(!out.contains("q+1") && !out.contains("q%2B1") && !out.contains("q%2b1"), "{out}");
+        assert_eq!(out.matches("[redacted]").count(), 3, "{out}");
+        // Short or missing keys leave the text alone.
+        assert_eq!(redact("abc", Some("ab")), "abc");
+        assert_eq!(redact("abc", None), "abc");
+    }
+
+    #[test]
+    fn api_base_strips_slashes_and_a_trailing_v1() {
+        for (input, want) in [
+            ("https://api.moonshot.ai/anthropic/v1", "https://api.moonshot.ai/anthropic"),
+            ("http://localhost:4000/v1/", "http://localhost:4000"),
+            (" https://api.anthropic.com/ ", "https://api.anthropic.com"),
+            ("https://api.z.ai/api/anthropic", "https://api.z.ai/api/anthropic"),
+            ("https://host/V1", "https://host"),
+            ("https://host/v1beta", "https://host/v1beta"),
+        ] {
+            assert_eq!(api_base(input), want, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_base_url_ending_in_v1_is_not_doubled() {
+        let (base, seen) = mock_server(vec![
+            (200, "text/event-stream", sse_reply()),
+            (200, "application/json", r#"{"data":[{"id":"m"}]}"#.to_string()),
+        ])
+        .await;
+        let mut cfg = AnthropicConfig::custom("x".into(), "x".into());
+        cfg.base_url = format!("{base}/v1/");
+        let provider = AnthropicProvider::new(cfg.clone());
+        assert_eq!(run_turn(&provider).await, "hi");
+        provider
+            .fetch_models_from(&cfg.base_url, None, AnthropicAuthStyle::ApiKey)
+            .await
+            .unwrap();
+        let reqs = seen.await.unwrap();
+        assert!(reqs[0].starts_with("POST /v1/messages "), "{}", reqs[0]);
+        assert!(reqs[1].starts_with("GET /v1/models?"), "{}", reqs[1]);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_errors_never_echo_the_key() {
+        let body = "data: {\"type\":\"error\",\"error\":{\"message\":\"key sk-leaky-1234 revoked\"}}\n\n"
+            .to_string();
+        let (base, _seen) = mock_server(vec![(200, "text/event-stream", body)]).await;
+        let mut cfg = AnthropicConfig::custom("x".into(), "GLM".into());
+        cfg.base_url = base;
+        cfg.api_key = Some("sk-leaky-1234".into());
+        let provider = AnthropicProvider::new(cfg);
+        let mut stream = provider
+            .stream(sample_request(None), CancellationToken::new())
+            .await
+            .expect("stream");
+        let mut err = None;
+        while let Some(ev) = stream.next().await {
+            if let Err(e) = ev {
+                err = Some(e.to_string());
+                break;
+            }
+        }
+        let err = err.expect("a stream error");
+        assert!(err.contains("revoked") && !err.contains("sk-leaky-1234"), "{err}");
     }
 
     /// One-shot HTTP server: answers each request with `responses` in order and returns the

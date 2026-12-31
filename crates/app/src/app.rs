@@ -1646,6 +1646,8 @@ pub struct TiApp {
     server_theme: String,
     /// API keys this app already sent, by provider id, so a re-save doesn't resend them.
     sent_api_keys: HashMap<String, String>,
+    /// Providers whose saved key the server dropped because their base URL moved host.
+    providers_needing_key: HashSet<String>,
     /// Asks the window loop to run `refresh_server_settings`.
     settings_refresh_tx: futures_mpsc::UnboundedSender<TiStateChange>,
     custom_openai: Vec<CustomOpenAiEntry>,
@@ -3759,6 +3761,7 @@ impl TiApp {
             server_theme: initial_server_theme,
             settings_refresh_tx,
             sent_api_keys: HashMap::new(),
+            providers_needing_key: HashSet::new(),
             custom_openai,
             extension_names,
             active_view: initial_view,
@@ -4224,6 +4227,20 @@ impl TiApp {
 
     fn provider_config(&self, id: &str) -> ProviderConfig {
         provider_config_or_default(&self.provider_configs, id)
+    }
+
+    /// The "API Key" field label, or a warning once a host change dropped the saved key.
+    fn api_key_label(&self, provider_id: &str, theme: &Theme) -> gpui::Div {
+        let needs_key = self.providers_needing_key.contains(provider_id)
+            && !self.provider_config(provider_id).api_key_set;
+        let label = div().text_xs();
+        if needs_key {
+            label
+                .text_color(gpui::Hsla::from(rgb(0xf85149)))
+                .child("API key required for the new host")
+        } else {
+            label.text_color(theme.muted_foreground).child("API Key")
+        }
     }
 
     /// Whether a native model takes a thinking level. Anthropic-compatible providers say so in
@@ -14937,10 +14954,29 @@ impl TiApp {
         }
 
         let mut ok = true;
+        let mut keys_dropped = Vec::new();
         for (id, req) in edits {
+            let had_key = self.provider_config(&id).api_key_set;
+            let moved = req.base_url.is_some() && req.api_key.is_none();
+            let pid = id.clone();
             ok &= self.apply_provider_change(|c| async move {
-                c.update_provider_config(&id, &req).await
+                c.update_provider_config(&pid, &req).await
             });
+            let now = self.provider_config(&id);
+            // The server drops a saved key when the URL moves to another host.
+            if moved && had_key && !now.api_key_set {
+                keys_dropped.push(now.name.clone());
+                self.providers_needing_key.insert(id.clone());
+                // The input still shows the saved-key placeholder; forget it so a retyped
+                // key is sent even if it equals the old one.
+                self.sent_api_keys.remove(&id);
+            }
+        }
+        if !keys_dropped.is_empty() {
+            self.settings_feedback = Some(format!(
+                "API key required for the new host: {}. The saved key was removed because the base URL moved to another host.",
+                keys_dropped.join(", ")
+            ));
         }
         ok
     }
@@ -20632,6 +20668,7 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let api_key_pid = "openai";
 
         GroupBox::new().outline().child(
             div()
@@ -20673,10 +20710,7 @@ impl TiApp {
                                 .flex_col()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("API Key"),
+                                    self.api_key_label(api_key_pid, &theme),
                                 )
                                 .child(
                                     Input::new(&self.openai_api_key_input)
@@ -20932,6 +20966,7 @@ impl TiApp {
         let theme = cx.theme().clone();
         let cfg = entry.config.clone();
         let configured = Self::is_custom_openai_config_ready(&cfg);
+        let api_key_pid = entry.id.as_str();
         let pid_test = entry.id.clone();
         let pid_delete = entry.id.clone();
         let pid_add_model = entry.id.clone();
@@ -21097,10 +21132,7 @@ impl TiApp {
                                 .flex_col()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("API Key"),
+                                    self.api_key_label(api_key_pid, &theme),
                                 )
                                 .child(Input::new(&entry.api_key_input).small().mask_toggle()),
                         ),
@@ -21281,6 +21313,7 @@ impl TiApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let api_key_pid = "anthropic";
 
         GroupBox::new().outline().child(
             div()
@@ -21322,10 +21355,7 @@ impl TiApp {
                                 .flex_col()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("API Key"),
+                                    self.api_key_label(api_key_pid, &theme),
                                 )
                                 .child(
                                     Input::new(&self.anthropic_api_key_input)

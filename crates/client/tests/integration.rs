@@ -1048,7 +1048,8 @@ async fn client_custom_anthropic_providers_run_side_by_side() {
     let openai = client.create_custom_provider(None, None).await.unwrap();
     assert_eq!(kimi.id, "anthropic-custom-2");
     assert_eq!(glm.id, "anthropic-custom-3");
-    assert_eq!(openai.id, "openai-custom-2");
+    // One counter for both kinds.
+    assert_eq!(openai.id, "openai-custom-4");
     assert_eq!(kimi.kind, ProviderKind::CustomAnthropic);
     assert_eq!(openai.kind, ProviderKind::CustomOpenAi);
     // Safe defaults: x-api-key, no thinking, no caching; inactive until it has a URL.
@@ -1236,8 +1237,68 @@ async fn client_custom_anthropic_providers_run_side_by_side() {
     client.delete_custom_provider(&glm.id).await.unwrap();
     assert!(!client.list_providers().await.unwrap().iter().any(|p| p.id == glm.id));
     assert!(client.list_providers().await.unwrap().iter().any(|p| p.id == kimi.id));
+    // A deleted id is never handed out again.
+    let next = client
+        .create_custom_provider(None, Some(CustomProviderKind::Anthropic))
+        .await
+        .unwrap();
+    assert_eq!(next.id, "anthropic-custom-5");
+
+    // Moving a provider to another host drops its saved key, for every kind, so the key is
+    // never sent to the new host by a turn, a test or a discovery.
+    let url_only = |url: &str| {
+        let mut req = UpdateProviderConfigRequest::new(
+            None, None, None, None, None, None, None, None, None, None,
+        );
+        req.base_url = Some(url.to_string());
+        req
+    };
+    let set_key = |url: &str, key: &str| {
+        let mut req = url_only(url);
+        req.api_key = Some(key.to_string());
+        req
+    };
+    let openai = client
+        .update_provider_config(&openai.id, &set_key("http://127.0.0.1:9/v1", "sk-openai-secret"))
+        .await
+        .unwrap();
+    assert!(openai.api_key_set);
+    for id in [kimi.id.as_str(), "anthropic", openai.id.as_str()] {
+        let before = client.get_provider_config(id).await.unwrap();
+        assert!(before.api_key_set, "{id} should start with a key");
+        // Same host, other path: kept.
+        let same = format!("{}/other", origin_of(&before.base_url));
+        assert!(client.update_provider_config(id, &url_only(&same)).await.unwrap().api_key_set);
+        // Another host: cleared.
+        let moved = client
+            .update_provider_config(id, &url_only("https://other-host.example/anthropic"))
+            .await
+            .unwrap();
+        assert!(!moved.api_key_set, "{id} kept its key on a new host");
+        // A key sent with the new URL is kept.
+        let rekeyed = client
+            .update_provider_config(id, &set_key("https://third.example", "sk-new"))
+            .await
+            .unwrap();
+        assert!(rekeyed.api_key_set);
+    }
+    // The cleared kimi key no longer reaches anyone: discovery against the old mock sends none.
+    let kimi_now = client
+        .update_provider_config(&kimi.id, &url_only(&kimi_url))
+        .await
+        .unwrap();
+    assert!(!kimi_now.api_key_set);
+    let before = kimi_seen.lock().unwrap().len();
+    client.discover_provider_models(&kimi.id, None, None).await.unwrap();
+    let last = kimi_seen.lock().unwrap()[before..].last().cloned().unwrap();
+    assert_eq!((last.1, last.2), (None, None));
 
     handle.shutdown().await.expect("shutdown");
+}
+
+fn origin_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap();
+    format!("{scheme}://{}", rest.split('/').next().unwrap())
 }
 
 #[tokio::test]
