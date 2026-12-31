@@ -177,15 +177,16 @@ pub async fn update_space_permissions(
         .get_space(&space_id)?
         .ok_or_else(|| ServerError::not_found(format!("space not found: {space_id}")))?;
 
-    // Computer control is a macOS-only desktop tool; off macOS it can't be turned on
-    // (#HorsieDev/213). `/health` reports `computerControl: false` there. Re-sending the
-    // current value (clients save the whole form) is still accepted.
+    // Computer control is a tool the macOS desktop app registers on its embedded server; where
+    // it isn't registered (Linux, Windows, a standalone server), it can't be turned on
+    // (#HorsieDev/213), matching `/health`'s `computerControl`. Re-sending the current value
+    // (clients save the whole form) is still accepted, and turning it off always is.
     if req.computer_control_enabled == Some(true)
         && !space.computer_control_enabled
-        && !cfg!(target_os = "macos")
+        && !state.computer_control_available()
     {
         return Err(ServerError::bad_request(
-            "computer control is only supported on macOS",
+            "computer control is not available on this server",
         ));
     }
     if let Some(enabled) = req.computer_control_enabled {

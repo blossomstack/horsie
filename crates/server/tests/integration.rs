@@ -186,10 +186,11 @@ async fn crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
     ));
 
     let permissions_url = format!("{base}/api/v1/spaces/{}/permissions", created_space.id);
-    // Computer control is macOS-only: elsewhere enabling it is refused (#HorsieDev/213),
-    // while disabling and the allow-list still work.
-    let enable_cc = cfg!(target_os = "macos");
-    if !enable_cc {
+    // This server registers no computer-control tool (only the macOS desktop app does), so
+    // enabling it is refused (#HorsieDev/213); disabling and the allow-list still work.
+    // tests/computer_control.rs covers a server with the tool.
+    let enable_cc = false;
+    {
         let refused = client
             .put(&permissions_url)
             .bearer_auth(&token)

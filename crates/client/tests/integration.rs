@@ -94,16 +94,17 @@ async fn client_crud_roundtrips_for_spaces_sessions_issues_bots_and_settings() {
         .expect("update space");
     assert_eq!(renamed.name, "Renamed Space");
 
-    // Computer control is macOS-only; elsewhere the server refuses to enable it.
-    let enable_cc = cfg!(target_os = "macos");
-    if !enable_cc {
+    // The test server registers no computer-control tool (only the macOS desktop app does),
+    // so enabling it is refused; disabling and the allow-list still work.
+    let enable_cc = false;
+    {
         client
             .update_space_permissions(
                 &space.id,
                 &UpdateSpacePermissionsRequest::new(Some(true), None),
             )
             .await
-            .expect_err("enabling computer control off macOS is refused");
+            .expect_err("enabling computer control without the tool is refused");
     }
     let perms = client
         .update_space_permissions(
