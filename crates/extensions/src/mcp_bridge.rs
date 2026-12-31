@@ -107,6 +107,7 @@ pub struct LocalMcpBridge {
     shutdown: CancellationToken,
     server_task: Option<tokio::task::JoinHandle<()>>,
     turn: Arc<TurnCell>,
+    tools_listed: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Asynchronous evaluator invoked by `POST /hook/pre-tool-use` on [`LocalMcpBridge`].
@@ -132,6 +133,8 @@ struct BridgeState {
     policy: Option<BridgePolicy>,
     gate: Option<Arc<dyn PreToolUseGate>>,
     turn: Arc<TurnCell>,
+    /// Set once a client received a `tools/list` response, i.e. it knows the bridged tools.
+    tools_listed: tokio::sync::watch::Sender<bool>,
 }
 
 /// Ti's per-call permission decision for bridged calls.
@@ -343,6 +346,7 @@ impl LocalMcpBridge {
                 .map(|p| Arc::from(p.initial_history.as_slice()))
                 .unwrap_or_else(|| Arc::from(Vec::new())),
         }));
+        let (tools_listed_tx, tools_listed) = tokio::sync::watch::channel(false);
         let state = Arc::new(BridgeState {
             bearer_token: bearer_token.clone(),
             gate_token: gate_token.clone(),
@@ -352,6 +356,7 @@ impl LocalMcpBridge {
             policy,
             gate,
             turn: turn.clone(),
+            tools_listed: tools_listed_tx,
         });
 
         let accept_shutdown = shutdown.clone();
@@ -390,7 +395,23 @@ impl LocalMcpBridge {
             shutdown,
             server_task: Some(server_task),
             turn,
+            tools_listed,
         })
+    }
+
+    /// Resolves once an MCP client has received this bridge's `tools/list` response, i.e. the
+    /// CLI has (or is about to have) the bridged `mcp__ti__*` tools registered. Never resolves
+    /// if no client lists the tools (callers bound it with a timeout) or the bridge shut down.
+    pub async fn wait_for_tools_listed(&self) {
+        let mut rx = self.tools_listed.clone();
+        if rx.wait_for(|listed| *listed).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Whether an MCP client has received this bridge's `tools/list` response.
+    pub fn tools_listed(&self) -> bool {
+        *self.tools_listed.borrow()
     }
 
     /// Moves the bridge to a new turn (see [`BridgePolicy`]) keeping its history: a kept-alive
@@ -647,7 +668,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>, shutdown:
             match response {
                 Some(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                    let _ = write_http_response(
+                    let written = write_http_response(
                         &mut write_half,
                         "200 OK",
                         "application/json",
@@ -655,6 +676,12 @@ async fn handle_connection(stream: TcpStream, state: Arc<BridgeState>, shutdown:
                         &bytes,
                     )
                     .await;
+                    if written.is_ok()
+                        && req_val.get("method").and_then(Value::as_str) == Some("tools/list")
+                        && resp.get("result").is_some()
+                    {
+                        state.tools_listed.send_replace(true);
+                    }
                 }
                 None => {
                     let _ = write_http_response(
@@ -1573,6 +1600,67 @@ mod tests {
                 "allowed call must not ask"
             );
         }
+        bridge.shutdown().await;
+    }
+
+    /// Pi only declares bridged tools it listed before its prompt started, so runtimes wait for
+    /// this signal: it fires on a served `tools/list`, not on `initialize` or rejected requests.
+    #[tokio::test]
+    async fn mcp_bridge_signals_when_tools_are_listed() {
+        let tool: Arc<dyn Tool> = Arc::new(EchoTool {
+            name: "bot_inbox".to_string(),
+        });
+        let (_agent, policy) = make_policy("sess-listed", PermissionMode::FullAuto, false);
+        let bridge = LocalMcpBridge::start(vec![tool], make_tool_ctx("sess-listed"), Some(policy))
+            .await
+            .expect("bridge starts");
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {}", bridge.bearer_token());
+        assert!(!bridge.tools_listed());
+
+        let unauth = client
+            .post(bridge.url())
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .expect("send unauth");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let init = client
+            .post(bridge.url())
+            .header("Authorization", &auth)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}))
+            .send()
+            .await
+            .expect("send initialize");
+        assert!(init.status().is_success());
+        assert!(!bridge.tools_listed(), "initialize alone does not list the tools");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                bridge.wait_for_tools_listed()
+            )
+            .await
+            .is_err()
+        );
+
+        let list: Value = client
+            .post(bridge.url())
+            .header("Authorization", &auth)
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+            .send()
+            .await
+            .expect("send tools/list")
+            .json()
+            .await
+            .expect("tools/list json");
+        assert_eq!(list["result"]["tools"][0]["name"], "bot_inbox");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            bridge.wait_for_tools_listed(),
+        )
+        .await
+        .expect("tools/list fires the signal");
+        assert!(bridge.tools_listed());
         bridge.shutdown().await;
     }
 

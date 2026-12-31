@@ -20,12 +20,20 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+/// How long a turn waits for Pi to list the bridged `mcp__ti__*` tools before sending the prompt.
+///
+/// Pi connects MCP servers at startup but its first prompt waits for them only 10 s, then runs
+/// without their tools for the whole turn. Under load (many CLIs starting at once, a busy host)
+/// the handshake can take longer, so the prompt is held until the bridge served `tools/list`.
+const PI_MCP_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// External [`AgentRuntime`] backed by the locally installed `pi` CLI (`--mode rpc`).
 pub struct PiAgentRuntime {
@@ -39,6 +47,7 @@ pub struct PiAgentRuntime {
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
     events: broadcast::Sender<AgentEvent>,
     active_cancels: ActiveTurns,
+    mcp_ready_timeout_ms: AtomicU64,
 }
 
 impl PiAgentRuntime {
@@ -58,7 +67,14 @@ impl PiAgentRuntime {
             pending_messages_drainer: RwLock::new(None),
             events,
             active_cancels: ActiveTurns::new(),
+            mcp_ready_timeout_ms: AtomicU64::new(PI_MCP_READY_TIMEOUT.as_millis() as u64),
         })
+    }
+
+    /// Overrides how long a turn waits for Pi to list the bridged tools (default 60 s).
+    pub fn set_mcp_ready_timeout(&self, timeout: Duration) {
+        self.mcp_ready_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
     pub fn set_pending_messages_drainer(&self, drainer: PendingMessagesDrainer) {
@@ -315,11 +331,21 @@ impl PiAgentRuntime {
                 })))
             }
             // Fire-and-forget notifications / status updates expect no response.
+            // Pi reports MCP trouble here: a failed server as "warning", one still connecting
+            // when the prompt started as "info". Both mean bridged tools may be missing.
             "notify" => {
-                if event.get("notifyType").and_then(Value::as_str) == Some("error")
-                    && let Some(msg) = event.get("message").and_then(Value::as_str)
-                {
-                    tracing::warn!(session_id = %session_id, message = %msg, "pi extension notify error");
+                if let Some(msg) = event.get("message").and_then(Value::as_str) {
+                    match event.get("notifyType").and_then(Value::as_str) {
+                        Some("error") => {
+                            tracing::warn!(session_id = %session_id, message = %msg, "pi extension notify error")
+                        }
+                        Some("warning") => {
+                            tracing::warn!(session_id = %session_id, message = %msg, "pi extension notify warning")
+                        }
+                        _ => {
+                            tracing::info!(session_id = %session_id, message = %msg, "pi extension notify")
+                        }
+                    }
                 }
                 Ok(None)
             }
@@ -668,10 +694,67 @@ impl AgentRuntime for PiAgentRuntime {
         });
         let _ = write_jsonl_line(&mut stdin, &get_state_cmd).await;
 
-        // Send initial user turn via RPC `prompt` command.
+        // Hold the prompt until Pi has listed the bridged tools (see `PI_MCP_READY_TIMEOUT`).
+        // `Some(status)` if Pi exited during the wait: the prompt is then never sent and the
+        // turn drops into the unexpected-exit error path below.
+        let mut early_exit: Option<Option<std::process::ExitStatus>> = None;
+        let mut stderr_drained = false;
+        if let Some(ref bridge) = mcp_bridge {
+            let timeout =
+                Duration::from_millis(self.mcp_ready_timeout_ms.load(Ordering::Relaxed));
+            let started = std::time::Instant::now();
+            tokio::select! {
+                _ = bridge.wait_for_tools_listed() => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "pi listed the bridged MCP tools"
+                    );
+                }
+                _ = turn_cancel.cancelled() => {}
+                status = child.wait() => {
+                    early_exit = Some(status.ok());
+                }
+                _ = tokio::time::sleep(timeout) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        timeout_secs = timeout.as_secs(),
+                        tools = bridge.tool_names().len(),
+                        stderr = %stderr_tail(&stderr_lines),
+                        "pi did not list the bridged MCP tools in time; mcp__ti__* tools may be missing this turn"
+                    );
+                }
+            }
+        }
+
+        if let Some(status) = early_exit {
+            // Let the stderr reader hit EOF so the log and the emitted error carry Pi's full output.
+            if tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+                .await
+                .is_err()
+            {
+                stderr_task.abort();
+            }
+            stderr_drained = true;
+            tracing::warn!(
+                session_id = %session_id,
+                status = ?status,
+                stderr = %stderr_tail(&stderr_lines),
+                "pi exited before listing the bridged MCP tools"
+            );
+        }
+
+        // Send initial user turn via RPC `prompt` command (unless cancelled while waiting: the
+        // loop below then interrupts the turn without starting a model request; or Pi already
+        // exited: the loop is skipped and the exit is reported below).
         let mut command_seq: u64 = 1;
         let prompt_cmd = encode_rpc_prompt_command(&format!("ti-prompt-{command_seq}"), &user_messages);
-        if let Err(err) = write_jsonl_line(&mut stdin, &prompt_cmd).await {
+        let prompt_written = if turn_cancel.is_cancelled() || early_exit.is_some() {
+            Ok(())
+        } else {
+            write_jsonl_line(&mut stdin, &prompt_cmd).await
+        };
+        if let Err(err) = prompt_written {
             let msg = format!("Failed to write prompt to Pi stdin: {err}");
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -708,7 +791,7 @@ impl AgentRuntime for PiAgentRuntime {
         let mut final_stop_reason = StopReason::EndTurn;
         let mut interrupted = false;
 
-        loop {
+        while early_exit.is_none() {
             line_buf.clear();
             let bytes_read = tokio::select! {
                 _ = turn_cancel.cancelled() => {
@@ -1210,12 +1293,16 @@ impl AgentRuntime for PiAgentRuntime {
 
         // Close stdin to request Pi's orderly shutdown, then wait briefly before killing.
         drop(stdin);
-        let exit_status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                let _ = child.kill().await;
-                child.wait().await.ok()
+        let exit_status = if let Some(status) = early_exit {
+            status
+        } else {
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                }
             }
         };
 
@@ -1223,9 +1310,10 @@ impl AgentRuntime for PiAgentRuntime {
         if let Some(bridge) = mcp_bridge {
             bridge.shutdown().await;
         }
-        if tokio::time::timeout(Duration::from_millis(250), &mut stderr_task)
-            .await
-            .is_err()
+        if !stderr_drained
+            && tokio::time::timeout(Duration::from_millis(250), &mut stderr_task)
+                .await
+                .is_err()
         {
             stderr_task.abort();
         }
@@ -1522,6 +1610,13 @@ fn write_temp_pi_mcp_extension(bridge: &LocalMcpBridge) -> Result<TempFileGuard>
     Ok(TempFileGuard { path })
 }
 
+/// Last few stderr lines of the Pi child, for diagnostics.
+fn stderr_tail(lines: &Mutex<Vec<String>>) -> String {
+    let guard = lines.lock().expect("stderr_buf poisoned");
+    let start = guard.len().saturating_sub(5);
+    guard[start..].join(" | ")
+}
+
 /// Bounded (see [`crate::stdin_io`]): a CLI that stops reading stdin can't hang the turn.
 async fn write_jsonl_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::Result<()> {
     crate::stdin_io::write_json_line(stdin, payload).await
@@ -1531,7 +1626,7 @@ async fn write_jsonl_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::R
 mod tests {
     use super::*;
     use crate::session_store::SessionStoreExtension;
-    use horsie_core::{AgentTarget, ProviderRegistry, ToolRegistry};
+    use horsie_core::{AgentTarget, ProviderRegistry, Tool, ToolDefinition, ToolRegistry};
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
@@ -1554,8 +1649,21 @@ mod tests {
         binary_path: String,
         model: Option<String>,
     ) -> (Arc<SessionStore>, Arc<PiAgentRuntime>, String) {
+        setup_runtime_with_tools(data_dir, binary_path, model, Vec::new())
+    }
+
+    /// `bridged_tools` end up on the turn's Local MCP Bridge (and the `-e` Pi extension).
+    fn setup_runtime_with_tools(
+        data_dir: &Path,
+        binary_path: String,
+        model: Option<String>,
+        bridged_tools: Vec<Arc<dyn Tool>>,
+    ) -> (Arc<SessionStore>, Arc<PiAgentRuntime>, String) {
         let store = SessionStore::open(data_dir).expect("open store");
         let tools = ToolRegistry::new();
+        for tool in bridged_tools {
+            tools.register(tool);
+        }
         let providers = ProviderRegistry::new();
         let extensions = ExtensionHost::new(tools, providers);
         extensions
@@ -1843,6 +1951,197 @@ done
         let responses = std::fs::read_to_string(&ui_log).expect("read ui log");
         assert!(responses.contains(r#""id":"ui-1""#) && responses.contains(r#""value":"staging""#));
         assert!(responses.contains(r#""id":"ui-2""#) && responses.contains(r#""confirmed":true"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct InboxTool;
+
+    #[async_trait]
+    impl Tool for InboxTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "bot_inbox".to_string(),
+                description: "Test inbox tool".to_string(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult::text(call.id.clone(), "bot_inbox".to_string(), "ok"))
+        }
+    }
+
+    /// A mock `pi --mode rpc` that captures its stdin to `stdin.log`, waits `delay` seconds
+    /// (a slow MCP startup), records whether the prompt had already arrived by then, optionally
+    /// lists the bridged tools like Pi's MCP client (`curl` to the URL in the `-e` extension),
+    /// then answers the prompt.
+    #[cfg(unix)]
+    fn mcp_mock_pi_script(dir: &Path, delay: &str, list_tools: bool) -> String {
+        let list = if list_tools {
+            r#"URL=$(sed -n 's/.*url: "\(.*\)",/\1/p' "$EXT")
+AUTH=$(sed -n 's/.*Authorization: "\(.*\)" }.*/\1/p' "$EXT")
+curl -s -X POST -H "Authorization: $AUTH" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$URL" >> "$LOG"
+echo >> "$LOG""#
+        } else {
+            ""
+        };
+        format!(
+            r#"#!/bin/sh
+LOG="{dir}/order.log"
+STDIN_LOG="{dir}/stdin.log"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-e" ]; then EXT="$a"; fi
+  prev="$a"
+done
+cat <&0 > "$STDIN_LOG" &
+CAT=$!
+sleep {delay}
+if grep -q '"type":"prompt"' "$STDIN_LOG"; then echo "prompt_before_list" >> "$LOG"; else echo "no_prompt_before_list" >> "$LOG"; fi
+{list}
+while ! grep -q '"type":"prompt"' "$STDIN_LOG"; do sleep 0.05; done
+echo "prompt_received" >> "$LOG"
+printf '%s\n' '{{"id":"ti-prompt-1","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"stopReason":"stop"}}}}'
+printf '%s\n' '{{"type":"agent_end","messages":[],"willRetry":false}}'
+printf '%s\n' '{{"type":"agent_settled","aborted":false}}'
+kill $CAT 2>/dev/null
+"#,
+            dir = dir.display(),
+        )
+    }
+
+    #[cfg(unix)]
+    async fn run_simple_turn(runtime: &Arc<PiAgentRuntime>, session_id: &str, dir: &Path) -> Result<StopReason> {
+        let cfg = AgentRunConfig {
+            session_id: session_id.to_string(),
+            provider_id: RUNTIME_PI.to_string(),
+            model_id: "default".to_string(),
+            working_dir: dir.to_path_buf(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            thinking_level: None,
+            max_subagents: 0,
+            permission_mode: PermissionMode::FullAuto,
+            unattended: true,
+            classifier: Default::default(),
+            allowed_tools: None,
+        };
+        let mut history = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            runtime.run_turn_with_messages(
+                &cfg,
+                &mut history,
+                vec![Message::user_text("[Bot Inbox Urgent Wake-Up]")],
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("turn timed out")
+    }
+
+    /// Regression for a scheduled bot turn that ran without `mcp__ti__*` tools: Pi waits only
+    /// 10 s for MCP servers once the prompt arrives, so a slow bridge handshake (busy host) made
+    /// it run the whole turn with just its builtin tools. The prompt must be held until Pi has
+    /// listed the bridged tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_prompt_waits_until_bridged_tools_are_listed() {
+        let dir = make_temp_dir("ti-pi-mcp-ready");
+        let mock_bin = write_mock_script(&dir, "mock-pi.sh", &mcp_mock_pi_script(&dir, "1", true));
+        let (_store, runtime, session_id) = setup_runtime_with_tools(
+            &dir,
+            mock_bin.to_string_lossy().to_string(),
+            None,
+            vec![Arc::new(InboxTool)],
+        );
+
+        let stop = run_simple_turn(&runtime, &session_id, &dir)
+            .await
+            .expect("turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+
+        let log = std::fs::read_to_string(dir.join("order.log")).expect("order log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some("no_prompt_before_list"),
+            "prompt was sent before Pi listed the bridged tools: {log}"
+        );
+        assert!(
+            log.contains(r#""name":"bot_inbox""#),
+            "mock pi should list the bridged tool: {log}"
+        );
+        assert_eq!(lines.last().copied(), Some("prompt_received"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// If Pi never lists the bridged tools the turn still runs (degraded) after the timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_prompt_is_sent_after_mcp_ready_timeout() {
+        let dir = make_temp_dir("ti-pi-mcp-timeout");
+        let mock_bin = write_mock_script(&dir, "mock-pi.sh", &mcp_mock_pi_script(&dir, "0", false));
+        let (_store, runtime, session_id) = setup_runtime_with_tools(
+            &dir,
+            mock_bin.to_string_lossy().to_string(),
+            None,
+            vec![Arc::new(InboxTool)],
+        );
+        runtime.set_mcp_ready_timeout(Duration::from_millis(300));
+
+        let stop = run_simple_turn(&runtime, &session_id, &dir)
+            .await
+            .expect("turn succeeds");
+        assert_eq!(stop, StopReason::EndTurn);
+        let log = std::fs::read_to_string(dir.join("order.log")).expect("order log");
+        assert!(log.contains("prompt_received"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Pi that exits during startup does not hold the turn for the whole MCP wait.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pi_exiting_before_listing_tools_fails_fast() {
+        let dir = make_temp_dir("ti-pi-mcp-exit");
+        let mock_bin = write_mock_script(
+            &dir,
+            "mock-pi.sh",
+            "#!/bin/sh\necho 'boom: bad flag' >&2\nexit 3\n",
+        );
+        let (_store, runtime, session_id) = setup_runtime_with_tools(
+            &dir,
+            mock_bin.to_string_lossy().to_string(),
+            None,
+            vec![Arc::new(InboxTool)],
+        );
+
+        let mut rx = runtime.event_sender().subscribe();
+        let started = std::time::Instant::now();
+        let result = run_simple_turn(&runtime, &session_id, &dir).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a dead Pi must not wait out the MCP ready timeout ({:?})",
+            started.elapsed()
+        );
+        let err = result.expect_err("a dead Pi must fail the turn").to_string();
+        assert!(err.contains("exit code 3") && err.contains("boom: bad flag"), "{err}");
+        let mut emitted = None;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::Error { message, .. } = event {
+                emitted = Some(message);
+            }
+        }
+        let emitted = emitted.expect("an Error event is emitted");
+        assert!(
+            emitted.contains("Pi CLI exited unexpectedly (exit code 3)")
+                && emitted.contains("boom: bad flag")
+                && !emitted.contains("Broken pipe"),
+            "{emitted}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
