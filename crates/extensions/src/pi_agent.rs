@@ -695,6 +695,10 @@ impl AgentRuntime for PiAgentRuntime {
         let _ = write_jsonl_line(&mut stdin, &get_state_cmd).await;
 
         // Hold the prompt until Pi has listed the bridged tools (see `PI_MCP_READY_TIMEOUT`).
+        // `Some(status)` if Pi exited during the wait: the prompt is then never sent and the
+        // turn drops into the unexpected-exit error path below.
+        let mut early_exit: Option<Option<std::process::ExitStatus>> = None;
+        let mut stderr_drained = false;
         if let Some(ref bridge) = mcp_bridge {
             let timeout =
                 Duration::from_millis(self.mcp_ready_timeout_ms.load(Ordering::Relaxed));
@@ -709,12 +713,7 @@ impl AgentRuntime for PiAgentRuntime {
                 }
                 _ = turn_cancel.cancelled() => {}
                 status = child.wait() => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        status = ?status.ok(),
-                        stderr = %stderr_tail(&stderr_lines),
-                        "pi exited before listing the bridged MCP tools"
-                    );
+                    early_exit = Some(status.ok());
                 }
                 _ = tokio::time::sleep(timeout) => {
                     tracing::warn!(
@@ -728,11 +727,29 @@ impl AgentRuntime for PiAgentRuntime {
             }
         }
 
+        if let Some(status) = early_exit {
+            // Let the stderr reader hit EOF so the log and the emitted error carry Pi's full output.
+            if tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+                .await
+                .is_err()
+            {
+                stderr_task.abort();
+            }
+            stderr_drained = true;
+            tracing::warn!(
+                session_id = %session_id,
+                status = ?status,
+                stderr = %stderr_tail(&stderr_lines),
+                "pi exited before listing the bridged MCP tools"
+            );
+        }
+
         // Send initial user turn via RPC `prompt` command (unless cancelled while waiting: the
-        // loop below then interrupts the turn without starting a model request).
+        // loop below then interrupts the turn without starting a model request; or Pi already
+        // exited: the loop is skipped and the exit is reported below).
         let mut command_seq: u64 = 1;
         let prompt_cmd = encode_rpc_prompt_command(&format!("ti-prompt-{command_seq}"), &user_messages);
-        let prompt_written = if turn_cancel.is_cancelled() {
+        let prompt_written = if turn_cancel.is_cancelled() || early_exit.is_some() {
             Ok(())
         } else {
             write_jsonl_line(&mut stdin, &prompt_cmd).await
@@ -774,7 +791,7 @@ impl AgentRuntime for PiAgentRuntime {
         let mut final_stop_reason = StopReason::EndTurn;
         let mut interrupted = false;
 
-        loop {
+        while early_exit.is_none() {
             line_buf.clear();
             let bytes_read = tokio::select! {
                 _ = turn_cancel.cancelled() => {
@@ -1276,12 +1293,16 @@ impl AgentRuntime for PiAgentRuntime {
 
         // Close stdin to request Pi's orderly shutdown, then wait briefly before killing.
         drop(stdin);
-        let exit_status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                let _ = child.kill().await;
-                child.wait().await.ok()
+        let exit_status = if let Some(status) = early_exit {
+            status
+        } else {
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                }
             }
         };
 
@@ -1289,9 +1310,10 @@ impl AgentRuntime for PiAgentRuntime {
         if let Some(bridge) = mcp_bridge {
             bridge.shutdown().await;
         }
-        if tokio::time::timeout(Duration::from_millis(250), &mut stderr_task)
-            .await
-            .is_err()
+        if !stderr_drained
+            && tokio::time::timeout(Duration::from_millis(250), &mut stderr_task)
+                .await
+                .is_err()
         {
             stderr_task.abort();
         }
@@ -1588,7 +1610,6 @@ fn write_temp_pi_mcp_extension(bridge: &LocalMcpBridge) -> Result<TempFileGuard>
     Ok(TempFileGuard { path })
 }
 
-/// Bounded (see [`crate::stdin_io`]): a CLI that stops reading stdin can't hang the turn.
 /// Last few stderr lines of the Pi child, for diagnostics.
 fn stderr_tail(lines: &Mutex<Vec<String>>) -> String {
     let guard = lines.lock().expect("stderr_buf poisoned");
@@ -1596,6 +1617,7 @@ fn stderr_tail(lines: &Mutex<Vec<String>>) -> String {
     guard[start..].join(" | ")
 }
 
+/// Bounded (see [`crate::stdin_io`]): a CLI that stops reading stdin can't hang the turn.
 async fn write_jsonl_line(stdin: &mut ChildStdin, payload: &Value) -> std::io::Result<()> {
     crate::stdin_io::write_json_line(stdin, payload).await
 }
@@ -2097,12 +2119,28 @@ kill $CAT 2>/dev/null
             vec![Arc::new(InboxTool)],
         );
 
+        let mut rx = runtime.event_sender().subscribe();
         let started = std::time::Instant::now();
-        let _ = run_simple_turn(&runtime, &session_id, &dir).await;
+        let result = run_simple_turn(&runtime, &session_id, &dir).await;
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "a dead Pi must not wait out the MCP ready timeout ({:?})",
             started.elapsed()
+        );
+        let err = result.expect_err("a dead Pi must fail the turn").to_string();
+        assert!(err.contains("exit code 3") && err.contains("boom: bad flag"), "{err}");
+        let mut emitted = None;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::Error { message, .. } = event {
+                emitted = Some(message);
+            }
+        }
+        let emitted = emitted.expect("an Error event is emitted");
+        assert!(
+            emitted.contains("Pi CLI exited unexpectedly (exit code 3)")
+                && emitted.contains("boom: bad flag")
+                && !emitted.contains("Broken pipe"),
+            "{emitted}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
