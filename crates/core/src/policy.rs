@@ -68,31 +68,67 @@ pub enum AccessMode {
 }
 
 /// A canonicalized filesystem path reference resolved component-by-component (following existing
-/// symlinks BEFORE collapsing `..`) that also tracks whether the raw input contained unescaped
-/// shell glob/brace metacharacters (`*`, `?`, `[...]`, `{a,b}`).
+/// symlinks BEFORE collapsing `..`).
+///
+/// Literal components are always resolved against the real filesystem first: a component whose
+/// literal name exists (e.g. a directory or symlink named `[h]`, `a*`, or `{a,b}`) is followed like
+/// any other path component. Only components that look like a glob/brace/extglob pattern AND do
+/// not exist literally are treated as shell patterns. Such patterns are expanded against the real
+/// directory entries (bounded), so a pattern matching an existing symlink (`z*` -> `<data_dir>`) is
+/// checked against every target it can actually reach.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PathRef {
     canonical: PathBuf,
     has_glob_or_brace: bool,
+    /// Canonical resolutions of every real filesystem match of the pattern (empty for literals).
+    expansions: Vec<PathBuf>,
+    /// `true` when the pattern had too many matches to enumerate (fail closed).
+    expansion_overflow: bool,
 }
 
+/// Maximum number of real filesystem matches enumerated for a single glob path.
+const MAX_GLOB_EXPANSIONS: usize = 256;
+/// Maximum number of nested glob components expanded for a single path.
+const MAX_GLOB_COMPONENT_DEPTH: usize = 8;
+
 impl PathRef {
-    /// Resolves `raw_path` relative to `working_dir` with component-by-component prefix
-    /// canonicalization and glob/brace detection.
+    /// Resolves an (unquoted) shell word `raw_path` relative to `working_dir` with
+    /// component-by-component prefix canonicalization and glob/brace pattern expansion.
     pub fn resolve(working_dir: &Path, raw_path: &str) -> Self {
-        let has_glob = has_glob_or_brace_metachar(raw_path);
-        let canonical = resolve_path(working_dir, raw_path);
+        Self::from_canonical(resolve_path(working_dir, raw_path), true)
+    }
+
+    /// Resolves a literal path (e.g. a `Write`/`Edit`/`Read` tool `file_path`) that is never
+    /// subject to shell pattern expansion.
+    pub fn resolve_literal(working_dir: &Path, raw_path: &str) -> Self {
+        Self::literal(resolve_literal_path(working_dir, raw_path))
+    }
+
+    /// Wraps an already fully-canonicalized literal path (no pattern semantics).
+    pub fn literal(canonical: PathBuf) -> Self {
         Self {
             canonical,
-            has_glob_or_brace: has_glob,
+            has_glob_or_brace: false,
+            expansions: Vec::new(),
+            expansion_overflow: false,
         }
     }
 
-    /// Wraps an already-canonicalized path.
-    pub fn from_canonical(canonical: PathBuf, has_glob_or_brace: bool) -> Self {
+    /// Wraps an already-canonicalized path. When `may_have_glob_or_brace` is `true`, components
+    /// that look like glob/brace patterns and do not exist literally are treated as patterns and
+    /// expanded against the real filesystem.
+    pub fn from_canonical(canonical: PathBuf, may_have_glob_or_brace: bool) -> Self {
+        if !may_have_glob_or_brace || first_unresolved_glob_component(&canonical).is_none() {
+            return Self::literal(canonical);
+        }
+        let mut expansions = Vec::new();
+        let mut budget = MAX_GLOB_EXPANSIONS;
+        let overflow = expand_glob_path(&canonical, &mut expansions, &mut budget, 0);
         Self {
             canonical,
-            has_glob_or_brace,
+            has_glob_or_brace: true,
+            expansions,
+            expansion_overflow: overflow,
         }
     }
 
@@ -108,12 +144,19 @@ impl PathRef {
         self.has_glob_or_brace
     }
 
+    /// Canonical resolutions of the real filesystem matches of this pattern.
+    pub fn expansions(&self) -> &[PathBuf] {
+        &self.expansions
+    }
+
     /// Returns `true` if this path (or any expansion of its glob/brace pattern) could reach
     /// `target_root` or any path beneath it.
     pub fn could_reach(&self, target_root: &Path) -> bool {
         let canon_target = canonicalize_best_effort(target_root);
         if self.has_glob_or_brace {
-            path_pattern_could_reach(&self.canonical, &canon_target)
+            self.expansion_overflow
+                || path_pattern_could_reach(&self.canonical, &canon_target)
+                || self.expansions.iter().any(|e| e.starts_with(&canon_target))
         } else {
             self.canonical.starts_with(&canon_target)
         }
@@ -124,37 +167,109 @@ impl PathRef {
     pub fn could_reach_or_be_ancestor_of(&self, target_root: &Path) -> bool {
         let canon_target = canonicalize_best_effort(target_root);
         if self.has_glob_or_brace {
-            path_pattern_could_reach_or_be_ancestor(&self.canonical, &canon_target)
+            self.expansion_overflow
+                || path_pattern_could_reach_or_be_ancestor(&self.canonical, &canon_target)
+                || self
+                    .expansions
+                    .iter()
+                    .any(|e| e.starts_with(&canon_target) || canon_target.starts_with(e))
         } else {
             self.canonical.starts_with(&canon_target) || canon_target.starts_with(&self.canonical)
         }
     }
 
     /// Returns `true` ONLY if this path is strictly contained inside `allowed_root`.
-    /// For glob/brace paths, the static prefix before the first glob/brace component must
-    /// already be inside `allowed_root` and no `..` component may appear after a glob/brace.
+    /// For glob/brace paths, the static prefix before the first pattern component must already
+    /// be inside `allowed_root`, no `..` component may appear after a pattern component, and
+    /// EVERY real filesystem expansion must also stay inside `allowed_root`.
     pub fn strictly_within(&self, allowed_root: &Path) -> bool {
         let canon_allowed = canonicalize_best_effort(allowed_root);
         if !self.has_glob_or_brace {
             return self.canonical.starts_with(&canon_allowed);
         }
-        let mut static_prefix = PathBuf::new();
-        let mut saw_glob = false;
-        for comp in self.canonical.components() {
-            if !saw_glob {
-                if let Component::Normal(seg) = comp {
-                    if has_glob_or_brace_metachar(&seg.to_string_lossy()) {
-                        saw_glob = true;
-                        continue;
-                    }
-                }
-                static_prefix.push(comp.as_os_str());
-            } else if matches!(comp, Component::ParentDir) {
-                return false;
-            }
+        if self.expansion_overflow
+            || !self.expansions.iter().all(|e| e.starts_with(&canon_allowed))
+        {
+            return false;
         }
+        let Some(glob_idx) = first_unresolved_glob_component(&self.canonical) else {
+            return self.canonical.starts_with(&canon_allowed);
+        };
+        let comps: Vec<Component<'_>> = self.canonical.components().collect();
+        if comps[glob_idx..]
+            .iter()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        let static_prefix: PathBuf = comps[..glob_idx].iter().collect();
         static_prefix.starts_with(&canon_allowed)
     }
+}
+
+/// Returns the index of the first `Normal` component of `path` that looks like a glob/brace
+/// pattern AND does not exist literally on the filesystem (given the preceding prefix).
+fn first_unresolved_glob_component(path: &Path) -> Option<usize> {
+    let mut prefix = PathBuf::new();
+    for (idx, comp) in path.components().enumerate() {
+        if let Component::Normal(seg) = comp {
+            if has_glob_or_brace_metachar(&seg.to_string_lossy())
+                && std::fs::symlink_metadata(prefix.join(seg)).is_err()
+            {
+                return Some(idx);
+            }
+        }
+        prefix.push(comp.as_os_str());
+    }
+    None
+}
+
+/// Expands the first unresolved pattern component of `pattern` against the real directory
+/// entries, canonicalizing every match (so matched symlinks are followed) and recursing into
+/// later pattern components. Returns `true` on overflow (too many matches / too deep).
+fn expand_glob_path(
+    pattern: &Path,
+    out: &mut Vec<PathBuf>,
+    budget: &mut usize,
+    depth: usize,
+) -> bool {
+    let Some(glob_idx) = first_unresolved_glob_component(pattern) else {
+        if !out.iter().any(|p| p == pattern) {
+            out.push(pattern.to_path_buf());
+        }
+        return false;
+    };
+    if depth >= MAX_GLOB_COMPONENT_DEPTH {
+        return true;
+    }
+    let comps: Vec<Component<'_>> = pattern.components().collect();
+    let prefix: PathBuf = comps[..glob_idx].iter().collect();
+    let Component::Normal(seg) = comps[glob_idx] else {
+        return false;
+    };
+    let seg = seg.to_string_lossy();
+    let rest: PathBuf = comps[glob_idx + 1..].iter().collect();
+    // No readable directory -> no matches: the shell keeps the literal (non-existent) word.
+    let Ok(entries) = std::fs::read_dir(&prefix) else {
+        return false;
+    };
+    let mut overflow = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !pattern_segment_could_match(&seg, &name.to_string_lossy()) {
+            continue;
+        }
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let next = canonicalize_best_effort(&prefix.join(&name).join(&rest));
+        overflow |= expand_glob_path(&next, out, budget, depth + 1);
+        if overflow {
+            return true;
+        }
+    }
+    overflow
 }
 
 /// Unified path-boundary helper combining `PathRef` and `AccessMode`.
@@ -251,7 +366,7 @@ pub fn evaluate_deterministic_with_context(
         // For `read` on sensitive secret paths outside workspace, escalate to classifier/user.
         if call.name == "read" {
             if let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                let resolved = resolve_path(working_dir, path_str);
+                let resolved = resolve_literal_path(working_dir, path_str);
                 if is_sensitive_secret_path(&resolved) && !is_within_workspace(&resolved, working_dir) {
                     return RuleOutcome::AskUser(format!(
                         "Reading sensitive path outside workspace: {}",
@@ -383,7 +498,7 @@ fn evaluate_custom_plugin_file_mutation(
     space_ctx: Option<&SpacePolicyContext>,
 ) -> Option<RuleOutcome> {
     let path_str = call.arguments.get("path").and_then(|v| v.as_str())?;
-    let resolved = resolve_path(working_dir, path_str);
+    let resolved = resolve_literal_path(working_dir, path_str);
 
     if is_sensitive_secret_path(&resolved) {
         return Some(RuleOutcome::AskUser(format!(
@@ -431,7 +546,7 @@ fn evaluate_file_mutation(
     let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) else {
         return RuleOutcome::NeedsClassifier("File mutation missing path argument".to_string());
     };
-    let resolved = resolve_path(working_dir, path_str);
+    let resolved = resolve_literal_path(working_dir, path_str);
 
     if is_sensitive_secret_path(&resolved) {
         return RuleOutcome::AskUser(format!(
@@ -2252,9 +2367,17 @@ fn is_safe_http_url(url: &str) -> bool {
         || (lower.starts_with("https://") && url.len() > "https://".len())
 }
 
-/// Resolves `raw_path` relative to `working_dir`, expanding `~`, resolving symlinks on the
-/// deepest existing ancestor, and lexically normalizing `..` and `.`.
+/// Resolves `raw_path` relative to `working_dir` as an (unquoted) shell word: expands tilde
+/// prefixes (`~`, `~/`, `~+`, `~-`, `~user`), resolves symlinks component-by-component (literal
+/// names first), and keeps components after an unresolved glob/brace pattern lexically.
 pub fn resolve_path(working_dir: &Path, raw_path: &str) -> PathBuf {
+    canonicalize_best_effort_mode(&join_tilde_expanded(working_dir, raw_path), 0, true)
+}
+
+/// Resolves `raw_path` relative to `working_dir` as a LITERAL path (e.g. a tool `file_path`):
+/// glob/brace metacharacters are never treated as patterns, so every component (including names
+/// like `[h]` or `a*`) is resolved through existing symlinks before `..` is applied.
+pub fn resolve_literal_path(working_dir: &Path, raw_path: &str) -> PathBuf {
     let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
         home_dir().map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(raw_path))
     } else if raw_path == "~" {
@@ -2262,14 +2385,99 @@ pub fn resolve_path(working_dir: &Path, raw_path: &str) -> PathBuf {
     } else {
         PathBuf::from(raw_path)
     };
-
     let joined = if expanded.is_absolute() {
         expanded
     } else {
         working_dir.join(expanded)
     };
+    canonicalize_best_effort_mode(&joined, 0, false)
+}
 
-    canonicalize_best_effort(&joined)
+fn join_tilde_expanded(working_dir: &Path, raw_path: &str) -> PathBuf {
+    let expanded = expand_tilde_prefix(raw_path, working_dir)
+        .unwrap_or_else(|| PathBuf::from(raw_path));
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        working_dir.join(expanded)
+    }
+}
+
+/// Splits a shell word starting with `~` into `(tilde_prefix, rest_after_slash)`, e.g.
+/// `~user/a/b` -> `("user", Some("a/b"))`, `~-` -> `("-", None)`. Returns `None` if the word does
+/// not start with `~`.
+pub fn split_tilde_prefix(word: &str) -> Option<(&str, Option<&str>)> {
+    let rest = word.strip_prefix('~')?;
+    match rest.split_once('/') {
+        Some((prefix, tail)) => Some((prefix, Some(tail))),
+        None => Some((rest, None)),
+    }
+}
+
+/// Expands bash tilde prefixes the way the shell does: `~`/`~/` -> `$HOME`, `~+` -> `$PWD`,
+/// `~-` -> `$OLDPWD` (when set), `~user` -> that user's home directory (passwd lookup). Returns
+/// `None` when the shell would leave the word unexpanded (unknown user, unset `OLDPWD`,
+/// directory-stack forms `~+N`/`~-N`).
+fn expand_tilde_prefix(word: &str, working_dir: &Path) -> Option<PathBuf> {
+    let (prefix, tail) = split_tilde_prefix(word)?;
+    let base = match prefix {
+        "" => home_dir()?,
+        "+" => working_dir.to_path_buf(),
+        "-" => std::env::var_os("OLDPWD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)?,
+        name => user_home_dir(name)?,
+    };
+    Some(match tail {
+        Some(t) if !t.is_empty() => base.join(t),
+        _ => base,
+    })
+}
+
+/// Looks up the home directory of `user` in the passwd database.
+pub fn user_home_dir(user: &str) -> Option<PathBuf> {
+    if user.is_empty()
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || user.starts_with('-')
+        || user.starts_with('+')
+    {
+        return None;
+    }
+    passwd_home_dir(user)
+}
+
+#[cfg(unix)]
+fn passwd_home_dir(user: &str) -> Option<PathBuf> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let c_user = CString::new(user).ok()?;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: all pointers reference live, correctly sized buffers owned by this frame.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            c_user.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` points into `buf`, which is NUL-terminated by `getpwnam_r`.
+    let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+#[cfg(not(unix))]
+fn passwd_home_dir(_user: &str) -> Option<PathBuf> {
+    None
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -2284,13 +2492,15 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 /// symlinks via `read_link`) BEFORE applying `..`, so `<symlink>/..` always resolves relative to
 /// the symlink's target rather than collapsing lexically.
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    canonicalize_best_effort_depth(path, 0)
+    canonicalize_best_effort_mode(path, 0, true)
 }
 
-fn canonicalize_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
+fn canonicalize_best_effort_mode(path: &Path, depth: usize, patterns: bool) -> PathBuf {
     let mut resolved = PathBuf::new();
-    // Once a glob/brace component is seen, the real filesystem target is unknown (the pattern
-    // may expand to symlinks), so every later component (including `..`) is kept lexically.
+    // Once an unresolved glob/brace PATTERN component is seen (one that looks like a pattern and
+    // does NOT exist literally), the real filesystem target is unknown (the pattern may expand
+    // to symlinks), so every later component (including `..`) is kept lexically. `PathRef`
+    // expands such patterns against the real directory entries.
     let mut saw_glob = false;
 
     for comp in path.components() {
@@ -2324,7 +2534,13 @@ fn canonicalize_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
             }
             Component::Normal(seg) => {
                 resolved.push(seg);
-                if has_glob_or_brace_metachar(&seg.to_string_lossy()) {
+                // Literal names always win: a directory/symlink literally named `[h]` or `a*`
+                // must be resolved like any other component.
+                let literal_meta = std::fs::symlink_metadata(&resolved);
+                if patterns
+                    && literal_meta.is_err()
+                    && has_glob_or_brace_metachar(&seg.to_string_lossy())
+                {
                     saw_glob = true;
                     continue;
                 }
@@ -2333,7 +2549,7 @@ fn canonicalize_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
                 } else if depth < MAX_SYMLINK_DEPTH {
                     // Handle dangling symlinks so `dangling_link/../secret` resolves the link
                     // target BEFORE collapsing `..`.
-                    if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                    if let Ok(meta) = literal_meta {
                         if meta.file_type().is_symlink() {
                             if let Ok(target) = std::fs::read_link(&resolved) {
                                 let next = if target.is_absolute() {
@@ -2344,7 +2560,7 @@ fn canonicalize_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
                                         .map(|p| p.join(&target))
                                         .unwrap_or(target)
                                 };
-                                resolved = canonicalize_best_effort_depth(&next, depth + 1);
+                                resolved = canonicalize_best_effort_mode(&next, depth + 1, false);
                             }
                         }
                     }
@@ -2356,7 +2572,8 @@ fn canonicalize_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
     resolved
 }
 
-/// Returns `true` if `s` contains shell glob (`*`, `?`, `[...]`) or brace (`{a,b}`, `{a..b}`)
+/// Returns `true` if `s` contains shell glob (`*`, `?`, `[...]`), brace (`{a,b}`, `{a..b}`),
+/// bash extglob (`?(..)`, `*(..)`, `+(..)`, `@(..)`, `!(..)`), or zsh alternation glob (`(a|b)`)
 /// expansion metacharacters.
 pub fn has_glob_or_brace_metachar(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -2364,6 +2581,13 @@ pub fn has_glob_or_brace_metachar(s: &str) -> bool {
     while i < bytes.len() {
         match bytes[i] {
             b'*' | b'?' => return true,
+            b'(' => {
+                // bash extglob `@(..)` & co. and zsh `(a|b)` alternation (zsh expands these with
+                // default options): any parenthesized group inside a word is a pattern.
+                if bytes[i + 1..].contains(&b')') {
+                    return true;
+                }
+            }
             b'[' => {
                 // Bracket glob `[...]` with at least one char inside.
                 let mut j = i + 1;
@@ -2428,6 +2652,28 @@ fn normalize_braces_to_wildcards(pattern: &str) -> String {
                 j += 1;
             }
             if depth == 0 && has_sep {
+                out.push('*');
+                i = j;
+                continue;
+            }
+        }
+        if chars[i] == '(' {
+            // Extglob `?(..)`/`*(..)`/`+(..)`/`@(..)`/`!(..)` and zsh `(a|b)` groups: over-
+            // approximate the whole group (including its extglob operator) as `*`.
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                if matches!(out.chars().last(), Some('?' | '*' | '+' | '@' | '!')) {
+                    out.pop();
+                }
                 out.push('*');
                 i = j;
                 continue;
@@ -4669,5 +4915,109 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `#HorsieDev/180` review B1: literal names containing glob metacharacters (`[x]`, `da*`)
+    /// are resolved through symlinks; unquoted globs are expanded against real entries.
+    #[cfg(unix)]
+    #[test]
+    fn literal_glob_named_symlinks_and_glob_expansions_are_resolved() {
+        let root = std::env::temp_dir().join(format!("ti-policy-b1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let secret = root.join("secret");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("[x]")).unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("zz")).unwrap();
+        std::fs::create_dir_all(ws.join("app/[id]")).unwrap();
+        let canon_secret = std::fs::canonicalize(&secret).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+        // Literal (tool) and shell-word resolution both follow the `[x]` symlink.
+        assert_eq!(resolve_literal_path(&ws, "[x]/s.json"), canon_secret.join("s.json"));
+        assert_eq!(resolve_path(&ws, "[x]/s.json"), canon_secret.join("s.json"));
+        assert!(!is_within_workspace(&resolve_literal_path(&ws, "[x]/s.json"), &ws));
+        // A real `[id]` directory stays a literal workspace path.
+        let lit = PathRef::resolve(&ws, "app/[id]/page.tsx");
+        assert!(!lit.has_glob_or_brace());
+        assert!(lit.strictly_within(&ws));
+        // Literal tool paths never become patterns (even if the name does not exist).
+        assert!(!PathRef::resolve_literal(&ws, "app/[nope]/p.tsx").has_glob_or_brace());
+
+        // Unquoted glob `z*` matches the `zz` symlink: reachable, not strictly in workspace.
+        let g = PathRef::resolve(&ws, "z*/s.json");
+        assert!(g.has_glob_or_brace());
+        assert!(g.expansions().contains(&canon_secret.join("s.json")));
+        assert!(g.could_reach(&canon_secret));
+        assert!(!g.strictly_within(&canon_ws));
+        // Extglob / zsh alternation match too.
+        for pat in ["z@(z)/s.json", "z(z|q)/s.json", "+(z)/s.json"] {
+            let g = PathRef::resolve(&ws, pat);
+            assert!(g.could_reach(&canon_secret), "{pat}");
+            assert!(!g.strictly_within(&canon_ws), "{pat}");
+        }
+        // Benign globs stay strictly inside the workspace.
+        let benign = PathRef::resolve(&ws, "*.tmp");
+        assert!(benign.strictly_within(&canon_ws));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extglob_and_zsh_alternation_are_glob_metachars() {
+        for s in ["@(a)", "?(a)", "*(a)", "+(a)", "!(a)", ".horsi(e|x)"] {
+            assert!(has_glob_or_brace_metachar(s), "{s}");
+        }
+        assert!(!has_glob_or_brace_metachar("notes(1"));
+        assert!(pattern_segment_could_match(".horsi(e|x)", ".horsie"));
+        assert!(pattern_segment_could_match("horsi@(e)", "horsie"));
+        assert!(pattern_segment_could_match("horsi+(e)", "horsie"));
+        assert!(!pattern_segment_could_match("horsi(e|x)", "other"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tilde_user_and_cwd_forms_are_expanded() {
+        let root_home = user_home_dir("root").expect("root has a passwd entry");
+        let ws = std::env::temp_dir();
+        assert_eq!(
+            resolve_path(&ws, "~root/x"),
+            canonicalize_best_effort(&root_home.join("x"))
+        );
+        assert_eq!(resolve_path(&ws, "~+/x"), canonicalize_best_effort(&ws.join("x")));
+        // Unknown users stay literal (the shell does not expand them).
+        assert_eq!(
+            resolve_path(&ws, "~no-such-user-s180/x"),
+            canonicalize_best_effort(&ws.join("~no-such-user-s180/x"))
+        );
+        assert!(user_home_dir("-x").is_none());
+    }
+
+    /// B1 in Auto mode: `<own_mem>/[x]/a.md` where `[x]` links to another space's memory.
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_own_memory_rejects_glob_named_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("ti-policy-b1-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mem_base = root.join("spaces/space-1/memory");
+        let other = root.join("spaces/space-2/memory");
+        std::fs::create_dir_all(&mem_base).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, mem_base.join("[x]")).unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = mem_ctx(&root, Some(mem_base.clone()), None);
+        let escape = make_call(
+            "write",
+            json!({"path": mem_base.join("[x]/a.md").to_string_lossy(), "content": "x"}),
+        );
+        assert!(matches!(eval_auto(&escape, &ws, ctx.clone()), RuleOutcome::AskUser(_)));
+        let ws_escape = make_call(
+            "write",
+            json!({"path": ws.join("[y]/a.txt").to_string_lossy(), "content": "x"}),
+        );
+        std::os::unix::fs::symlink(&other, ws.join("[y]")).unwrap();
+        assert!(!matches!(eval_auto(&ws_escape, &ws, ctx), RuleOutcome::Allow(_)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
