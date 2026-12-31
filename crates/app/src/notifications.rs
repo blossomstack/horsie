@@ -477,6 +477,9 @@ mod fallback {
     }
 
     pub fn init() -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
+        // Stub (#HorsieDev/211 phase 2): no native notifications off macOS yet; `deliver`
+        // reports "not delivered". Called once at startup.
+        tracing::info!(os = std::env::consts::OS, "native desktop notifications not supported yet");
         let (_tx, rx) = futures_mpsc::unbounded();
         rx
     }
