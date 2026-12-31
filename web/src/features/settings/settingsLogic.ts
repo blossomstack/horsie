@@ -103,28 +103,31 @@ export interface RuntimeProbeStatus {
  * Maps a runtime probe result to its badge/banner presentation. Covers every shape the
  * server returns: available (optionally with a non-fatal error, e.g. Pi model listing
  * failed), binary not found (no resolved path), version check failed (resolved path),
- * and probe timeout. `probe` is undefined while loading or when the probe request failed.
+ * and probe timeout. `probe` is undefined before the first probe or when the probe request failed;
+ * `probing` covers both the first load and re-probes.
  */
 export function runtimeProbeStatus(
   probe: RuntimeProbeInfo | undefined,
   probing: boolean,
 ): RuntimeProbeStatus {
+  if (probing) {
+    return { kind: "loading", label: "Detecting…", badgeTone: "neutral", bannerTone: null };
+  }
   if (!probe) {
-    return probing
-      ? { kind: "loading", label: "Detecting…", badgeTone: "neutral", bannerTone: null }
-      : { kind: "unknown", label: "Unknown", badgeTone: "neutral", bannerTone: null };
+    return { kind: "unknown", label: "Unknown", badgeTone: "neutral", bannerTone: null };
   }
   if (probe.available) {
     return probe.error
       ? { kind: "detectedWithWarning", label: "Detected", badgeTone: "success", bannerTone: "warning" }
       : { kind: "detected", label: "Detected", badgeTone: "success", bannerTone: null };
   }
-  if (probe.resolvedBinaryPath) {
-    return { kind: "error", label: "Error", badgeTone: "danger", bannerTone: "error" };
-  }
-  // The core probe wrapper reports timeouts without a resolved path ("Runtime probe timed out after Ns.").
+  // Timeouts come from the core probe wrapper ("Runtime probe timed out after Ns.", no resolved
+  // path) or from a slow `--version` on a resolved binary; both are transient, so warn.
   if (probe.error && /timed out/i.test(probe.error)) {
     return { kind: "timedOut", label: "Timed out", badgeTone: "warning", bannerTone: "warning" };
+  }
+  if (probe.resolvedBinaryPath) {
+    return { kind: "error", label: "Error", badgeTone: "danger", bannerTone: "error" };
   }
   return { kind: "notFound", label: "Not found", badgeTone: "warning", bannerTone: probe.error ? "warning" : null };
 }

@@ -20,6 +20,8 @@ describe("runtimeProbeStatus", () => {
       badgeTone: "neutral",
       bannerTone: null,
     });
+    // Re-probing hides the previous result instead of showing a stale badge.
+    expect(runtimeProbeStatus(probe({ error: "not found" }), true)).toMatchObject({ kind: "loading" });
     expect(runtimeProbeStatus(undefined, false)).toMatchObject({
       kind: "unknown",
       badgeTone: "neutral",
@@ -52,6 +54,11 @@ describe("runtimeProbeStatus", () => {
   it("warns when the probe timed out", () => {
     const s = runtimeProbeStatus(probe({ error: "Runtime probe timed out after 10s." }), false);
     expect(s).toMatchObject({ kind: "timedOut", badgeTone: "warning", bannerTone: "warning" });
+    const slow = runtimeProbeStatus(
+      probe({ resolvedBinaryPath: "/bin/claude", error: "`claude --version` failed: Command timed out after 5s." }),
+      false,
+    );
+    expect(slow).toMatchObject({ kind: "timedOut", badgeTone: "warning" });
   });
 
   it("reports an error when the resolved CLI fails its version check", () => {

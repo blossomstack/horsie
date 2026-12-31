@@ -123,7 +123,7 @@ export function ExternalAgentsTab({
           meta={meta}
           config={draft[meta.key] as ExternalAgentConfig}
           probe={probe?.find((r) => probeIdMatches(meta, r.runtimeId))}
-          probing={probing && probe === null}
+          probing={probing}
           onChange={(next) => setDraft((d) => ({ ...d, [meta.key]: next }))}
         />
       ))}
