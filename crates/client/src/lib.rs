@@ -46,7 +46,8 @@ use horsie_api::sessions::{
     SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
 };
 use horsie_api::settings::{
-    AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, DiscoverModelsRequest,
+    AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, CustomProviderKind,
+    DiscoverModelsRequest,
     DiscoverModelsResponse, InstallPluginRequest, InstallPluginResponse, McpServerListResponse,
     McpServerSnapshot, PluginInfo, PluginListResponse, ProbeExternalAgentsResponse,
     ProviderAuthTestResponse, ProviderConfig, ProviderConfigListResponse, ProviderInfo,
@@ -1061,9 +1062,13 @@ impl TiClient {
         self.patch_json(&["provider-configs", provider_id], req).await
     }
 
-    /// Adds another OpenAI-compatible endpoint.
-    pub async fn create_custom_provider(&self, name: Option<String>) -> ClientResult<ProviderConfig> {
-        self.post_json(&["provider-configs"], &CreateCustomProviderRequest::new(name))
+    /// Adds another OpenAI-compatible (`kind` unset) or Anthropic-compatible endpoint.
+    pub async fn create_custom_provider(
+        &self,
+        name: Option<String>,
+        kind: Option<CustomProviderKind>,
+    ) -> ClientResult<ProviderConfig> {
+        self.post_json(&["provider-configs"], &CreateCustomProviderRequest::new(name, kind))
             .await
     }
 

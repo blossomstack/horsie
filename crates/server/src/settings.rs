@@ -72,6 +72,9 @@ pub struct ServerSettings {
     pub custom_openai: Vec<OpenAiConfig>,
     #[serde(default)]
     pub anthropic: AnthropicConfig,
+    /// Added Anthropic-compatible endpoints (`anthropic-custom-N`).
+    #[serde(default)]
+    pub custom_anthropic: Vec<AnthropicConfig>,
     #[serde(default)]
     pub notifications: crate::notifications::NotificationsConfig,
     /// Shared base instructions Markdown injected into every Space Maintainer bot.
@@ -99,6 +102,7 @@ impl Default for ServerSettings {
             openai: OpenAiConfig::default(),
             custom_openai: Vec::new(),
             anthropic: AnthropicConfig::default(),
+            custom_anthropic: Vec::new(),
             notifications: crate::notifications::NotificationsConfig::default(),
             fleet_maintainer_instructions_md: String::new(),
             root_bot_autonomy: RootBotAutonomy::Confirm,
@@ -167,6 +171,7 @@ pub struct SettingsService {
     openai: Arc<OpenAiCompatibleProvider>,
     anthropic: Arc<AnthropicProvider>,
     custom: Mutex<BTreeMap<String, Arc<OpenAiCompatibleProvider>>>,
+    custom_anthropic: Mutex<BTreeMap<String, Arc<AnthropicProvider>>>,
     changes: broadcast::Sender<TiStateChange>,
 }
 
@@ -189,6 +194,7 @@ impl SettingsService {
             writer: Mutex::new(()),
             registry,
             custom: Mutex::new(BTreeMap::new()),
+            custom_anthropic: Mutex::new(BTreeMap::new()),
             changes,
         });
         service.sync_providers(&settings);
@@ -268,21 +274,57 @@ impl SettingsService {
             .filter(|c| is_usable_custom(c))
             .map(|c| (c.id.as_str(), c))
             .collect();
+        let anthropic_ids: std::collections::BTreeSet<&str> = s
+            .custom_anthropic
+            .iter()
+            .filter(|c| is_usable_custom_id(&c.id, &c.base_url))
+            .map(|c| c.id.as_str())
+            .collect();
         custom.retain(|id, _| {
             let keep = wanted.contains_key(id.as_str());
-            if !keep {
+            // An id that moved to the other kind is re-registered below.
+            if !keep && !anthropic_ids.contains(id.as_str()) {
                 self.registry.unregister(id);
             }
             keep
         });
-        for (id, cfg) in wanted {
-            match custom.get(id) {
+        for (id, cfg) in &wanted {
+            match custom.get(*id) {
                 // The provider's display name is fixed at construction, so a rename rebuilds it.
-                Some(p) if p.current_config().name == cfg.name => p.set_config(cfg.clone()),
+                Some(p) if p.current_config().name == cfg.name => p.set_config((*cfg).clone()),
                 _ => {
-                    let p = Arc::new(OpenAiCompatibleProvider::new(cfg.clone()));
+                    let p = Arc::new(OpenAiCompatibleProvider::new((*cfg).clone()));
                     self.registry.register(p.clone());
                     custom.insert(id.to_string(), p);
+                }
+            }
+        }
+
+        // Ids are unique across kinds; an OpenAI-compatible entry wins a (hand-made) clash.
+        let mut custom_an = self
+            .custom_anthropic
+            .lock()
+            .expect("custom anthropic providers poisoned");
+        let wanted_an: BTreeMap<&str, &AnthropicConfig> = s
+            .custom_anthropic
+            .iter()
+            .filter(|c| is_usable_custom_id(&c.id, &c.base_url) && !wanted.contains_key(c.id.as_str()))
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+        custom_an.retain(|id, _| {
+            let keep = wanted_an.contains_key(id.as_str());
+            if !keep && !wanted.contains_key(id.as_str()) {
+                self.registry.unregister(id);
+            }
+            keep
+        });
+        for (id, cfg) in wanted_an {
+            match custom_an.get(id) {
+                Some(p) if p.current_config().name == cfg.name => p.set_config(cfg.clone()),
+                _ => {
+                    let p = Arc::new(AnthropicProvider::new(cfg.clone()));
+                    self.registry.register(p.clone());
+                    custom_an.insert(id.to_string(), p);
                 }
             }
         }
@@ -302,8 +344,12 @@ fn has_key(key: &Option<String>) -> bool {
 }
 
 fn is_usable_custom(c: &OpenAiConfig) -> bool {
-    let id = c.id.trim();
+    is_usable_custom_id(&c.id, &c.base_url)
+}
+
+fn is_usable_custom_id(id: &str, base_url: &str) -> bool {
+    let id = id.trim();
     !id.is_empty()
         && !matches!(id, "openai" | "anthropic" | "vertex" | "demo")
-        && !c.base_url.trim().is_empty()
+        && !base_url.trim().is_empty()
 }

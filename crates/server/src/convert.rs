@@ -1399,8 +1399,26 @@ pub fn to_api_provider_configs(
     v: &ServerSettings,
     registry: &horsie_core::ProviderRegistry,
 ) -> Vec<settings::ProviderConfig> {
-    let active = |id: &str| registry.get(id).is_ok();
     let key_set = |k: &Option<String>| k.as_deref().is_some_and(|k| !k.trim().is_empty());
+    // API keys never leave the server: only `api_key_set` is reported.
+    let plain = |id: &str, name: &str, kind, base_url: &str, key: &Option<String>, models: &[String]| {
+        settings::ProviderConfig::new(
+            id.to_string(),
+            name.to_string(),
+            kind,
+            base_url.to_string(),
+            key_set(key),
+            models.to_vec(),
+            registry.get(id).is_ok(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
     let mut out = vec![
         settings::ProviderConfig::new(
             "vertex".to_string(),
@@ -1409,55 +1427,89 @@ pub fn to_api_provider_configs(
             String::new(),
             false,
             v.vertex.models.clone(),
-            active("vertex"),
+            registry.get("vertex").is_ok(),
             Some(v.vertex.project_id.clone()),
             Some(v.vertex.location.clone()),
             Some(v.vertex.include_thoughts),
             Some(horsie_providers::detect_adc_status()),
+            None,
+            None,
+            None,
         ),
-        settings::ProviderConfig::new(
-            "openai".to_string(),
-            v.openai.name.clone(),
+        plain(
+            "openai",
+            &v.openai.name,
             settings::ProviderKind::OpenAi,
-            v.openai.base_url.clone(),
-            key_set(&v.openai.api_key),
-            v.openai.models.clone(),
-            active("openai"),
-            None,
-            None,
-            None,
-            None,
+            &v.openai.base_url,
+            &v.openai.api_key,
+            &v.openai.models,
         ),
     ];
     for c in &v.custom_openai {
-        out.push(settings::ProviderConfig::new(
-            c.id.clone(),
-            c.name.clone(),
+        out.push(plain(
+            &c.id,
+            &c.name,
             settings::ProviderKind::CustomOpenAi,
-            c.base_url.clone(),
-            key_set(&c.api_key),
-            c.models.clone(),
-            active(&c.id),
-            None,
-            None,
-            None,
-            None,
+            &c.base_url,
+            &c.api_key,
+            &c.models,
         ));
     }
-    out.push(settings::ProviderConfig::new(
-        "anthropic".to_string(),
-        "Anthropic".to_string(),
+    out.push(plain(
+        "anthropic",
+        "Anthropic",
         settings::ProviderKind::Anthropic,
-        v.anthropic.base_url.clone(),
-        key_set(&v.anthropic.api_key),
-        v.anthropic.models.clone(),
-        active("anthropic"),
-        None,
-        None,
-        None,
-        None,
+        &v.anthropic.base_url,
+        &v.anthropic.api_key,
+        &v.anthropic.models,
     ));
+    for c in &v.custom_anthropic {
+        let mut cfg = plain(
+            &c.id,
+            &c.name,
+            settings::ProviderKind::CustomAnthropic,
+            &c.base_url,
+            &c.api_key,
+            &c.models,
+        );
+        // On a (hand-made) id clash the OpenAI-compatible entry is the registered one.
+        cfg.active &= !v.custom_openai.iter().any(|o| o.id == c.id);
+        cfg.auth_style = Some(to_api_auth_style(c.auth_style));
+        cfg.thinking_mode = Some(to_api_thinking_mode(c.thinking));
+        cfg.prompt_caching = Some(c.prompt_caching);
+        out.push(cfg);
+    }
     out
+}
+
+pub fn to_api_auth_style(v: horsie_providers::AnthropicAuthStyle) -> settings::AnthropicAuthStyle {
+    match v {
+        horsie_providers::AnthropicAuthStyle::ApiKey => settings::AnthropicAuthStyle::ApiKey,
+        horsie_providers::AnthropicAuthStyle::Bearer => settings::AnthropicAuthStyle::Bearer,
+    }
+}
+
+pub fn from_api_auth_style(v: &settings::AnthropicAuthStyle) -> horsie_providers::AnthropicAuthStyle {
+    match v {
+        settings::AnthropicAuthStyle::ApiKey => horsie_providers::AnthropicAuthStyle::ApiKey,
+        settings::AnthropicAuthStyle::Bearer => horsie_providers::AnthropicAuthStyle::Bearer,
+    }
+}
+
+pub fn to_api_thinking_mode(v: horsie_providers::AnthropicThinking) -> settings::AnthropicThinkingMode {
+    match v {
+        horsie_providers::AnthropicThinking::Adaptive => settings::AnthropicThinkingMode::Adaptive,
+        horsie_providers::AnthropicThinking::Budget => settings::AnthropicThinkingMode::Budget,
+        horsie_providers::AnthropicThinking::Off => settings::AnthropicThinkingMode::Off,
+    }
+}
+
+pub fn from_api_thinking_mode(v: &settings::AnthropicThinkingMode) -> horsie_providers::AnthropicThinking {
+    match v {
+        settings::AnthropicThinkingMode::Adaptive => horsie_providers::AnthropicThinking::Adaptive,
+        settings::AnthropicThinkingMode::Budget => horsie_providers::AnthropicThinking::Budget,
+        settings::AnthropicThinkingMode::Off => horsie_providers::AnthropicThinking::Off,
+    }
 }
 
 pub fn to_api_inter_space_message_kind(
