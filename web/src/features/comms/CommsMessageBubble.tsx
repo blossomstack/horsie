@@ -25,6 +25,7 @@ import {
   shouldShowRecipient,
 } from "./commsUtils";
 import type { LightboxImage } from "./ImageLightbox";
+import { MarkdownContent } from "../chat/MarkdownContent";
 
 interface CommsMessageBubbleProps {
   item: CommsFeedItem;
@@ -319,7 +320,7 @@ export function CommsMessageBubble({
             </div>
           )}
           {displayBody && (
-            <p className="m-0 whitespace-pre-wrap break-words">{displayBody}</p>
+            <MarkdownContent text={displayBody} spaceId={item.senderSpaceId} />
           )}
           <AttachmentList attachments={attachments} onOpenImage={onOpenImage} />
           {needsClamp && (
