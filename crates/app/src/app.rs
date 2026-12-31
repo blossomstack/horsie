@@ -22673,6 +22673,10 @@ impl TiApp {
             timestamp: chrono::Utc::now().to_rfc3339(),
         };
         let formatted = notifications::format_notification(&payload);
+        // Linux reports this send's own result once the server answered (#HorsieDev/216).
+        #[cfg(target_os = "linux")]
+        self.send_test_desktop_notification_linux(&formatted, cx);
+        #[cfg(not(target_os = "linux"))]
         match notifications::deliver_native_notification(&formatted, cx) {
             Ok(true) => {
                 self.desktop_notification_status = Some("Test notification sent.".to_string());
@@ -22692,6 +22696,40 @@ impl TiApp {
             }
         }
         cx.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_test_desktop_notification_linux(
+        &mut self,
+        formatted: &notifications::FormattedNotification,
+        cx: &mut Context<Self>,
+    ) {
+        use futures::future::{Either, select};
+        self.desktop_notification_status = Some("Sending test notification…".to_string());
+        let reply = notifications::deliver_native_notification_with_reply(formatted);
+        cx.spawn(async move |this, cx| {
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(12));
+            let status = match select(reply, std::pin::pin!(timeout)).await {
+                Either::Left((Ok(true), _)) => "Test notification sent.".to_string(),
+                Either::Left((Ok(false), _)) => {
+                    "Desktop notifications are not available on this system.".to_string()
+                }
+                Either::Left((Err(err), _)) => {
+                    format!("Failed to send test notification: {err}")
+                }
+                Either::Right(_) => {
+                    "Failed to send test notification: the notification service didn't answer."
+                        .to_string()
+                }
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.desktop_notification_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_root_bot_autonomy(&mut self, mode: &'static str, cx: &mut Context<Self>) {

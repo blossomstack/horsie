@@ -680,18 +680,23 @@ mod live {
 /// [`linux::MAX_LIVE_PER_SESSION`] on screen, and a single `ActionInvoked`/`NotificationClosed`
 /// listener routes clicks to the click channel, which GPUI's main thread reads. Only signals
 /// from the current owner of `org.freedesktop.Notifications` count, and the id map is dropped
-/// when that owner changes (daemon restart). No session bus: logged once, everything is a
-/// no-op. No notification daemon: logged once, and `deliver` reports `Ok(false)`.
+/// when that owner changes (daemon restart). Every call has a timeout and keeps reading
+/// signals while it waits, so a busy or hung server can't stall the thread. No session bus, or
+/// the connection drops: logged once, retried with backoff, and `deliver` reports `Ok(false)`
+/// meanwhile. No notification daemon (neither running nor D-Bus-activatable): logged once per
+/// outage, and `deliver` reports `Ok(false)`.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::live::LiveNotifications;
     use super::{FormattedNotification, NotificationClickTarget, encode_click_tag};
     use futures::FutureExt as _;
     use futures::StreamExt as _;
-    use futures::channel::mpsc as futures_mpsc;
+    use futures::channel::{mpsc as futures_mpsc, oneshot};
     use std::collections::HashMap;
+    use std::future::Future;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     use tokio::sync::mpsc;
     use zbus::message::Type as MessageType;
     use zbus::{Connection, MatchRule, Message, MessageStream};
@@ -704,18 +709,31 @@ mod linux {
     /// The action a click on the notification body invokes.
     const DEFAULT_ACTION: &str = "default";
     const APP_NAME: &str = "Horsie";
+    /// The `desktop-entry` hint: the basename of the `.desktop` file Linux packages install.
+    const DESKTOP_ENTRY: &str = "com.blossomstack.horsie";
     /// Most notifications on screen per session; showing one more closes the oldest.
     pub const MAX_LIVE_PER_SESSION: Option<usize> = Some(3);
     /// Most notifications on screen overall.
     pub const MAX_LIVE_TOTAL: usize = 32;
+    /// Bounds every D-Bus call (zbus has no default), so a hung server can't stall the thread.
+    const METHOD_TIMEOUT: Duration = Duration::from_secs(5);
+    const RECONNECT_MIN: Duration = Duration::from_secs(1);
+    const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
-    static SHOW_TX: OnceLock<mpsc::UnboundedSender<FormattedNotification>> = OnceLock::new();
-    /// Whether the last `Notify` reached a notification server (optimistic until one fails).
-    static DAEMON_OK: AtomicBool = AtomicBool::new(true);
+    struct Request {
+        formatted: FormattedNotification,
+        /// This send's own result, for the Settings test button.
+        reply: Option<oneshot::Sender<Result<bool, String>>>,
+    }
+
+    static SHOW_TX: OnceLock<mpsc::UnboundedSender<Request>> = OnceLock::new();
+    /// Whether a notification server is running or D-Bus-activatable, as last seen by the
+    /// notifications thread (probed when it connects, then kept up to date).
+    static DAEMON_OK: AtomicBool = AtomicBool::new(false);
 
     pub fn init() -> futures_mpsc::UnboundedReceiver<NotificationClickTarget> {
         let (click_tx, click_rx) = futures_mpsc::unbounded();
-        let (show_tx, show_rx) = mpsc::unbounded_channel();
+        let (show_tx, show_rx) = mpsc::unbounded_channel::<Request>();
         if SHOW_TX.set(show_tx).is_err() {
             tracing::warn!("desktop notifications already initialized");
             return click_rx;
@@ -741,63 +759,151 @@ mod linux {
         click_rx
     }
 
-    /// Queues the notification for the notifications thread. `Ok(false)` when that thread is
-    /// gone (no session bus) or the last notification found no notification daemon.
+    /// Queues the notification for the notifications thread. `Ok(false)` when there is no
+    /// session bus or no notification server, as that thread last saw it.
     pub fn deliver(formatted: &FormattedNotification) -> Result<bool, String> {
         let Some(tx) = SHOW_TX.get() else {
             return Ok(false);
         };
-        Ok(tx.send(formatted.clone()).is_ok() && DAEMON_OK.load(Ordering::Relaxed))
+        let request = Request {
+            formatted: formatted.clone(),
+            reply: None,
+        };
+        Ok(tx.send(request).is_ok() && DAEMON_OK.load(Ordering::Relaxed))
     }
 
-    enum Wake {
-        Show(Option<FormattedNotification>),
-        Signal(bool),
+    /// Like [`deliver`], but resolves with this send's own result once the server answered:
+    /// `Ok(true)` shown, `Ok(false)` no session bus or no notification server, `Err` otherwise.
+    /// The caller bounds the wait (calls time out after [`METHOD_TIMEOUT`] each, but requests
+    /// queued ahead of this one may take their turn first).
+    pub fn deliver_with_reply(
+        formatted: &FormattedNotification,
+    ) -> impl Future<Output = Result<bool, String>> + Unpin {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Some(tx) = SHOW_TX.get() {
+            let _ = tx.send(Request {
+                formatted: formatted.clone(),
+                reply: Some(reply_tx),
+            });
+        }
+        // A dropped request (no thread, or waiting to reconnect) cancels the reply.
+        reply_rx.map(|reply| reply.unwrap_or(Ok(false)))
     }
 
     async fn run(
-        mut show_rx: mpsc::UnboundedReceiver<FormattedNotification>,
+        mut show_rx: mpsc::UnboundedReceiver<Request>,
         click_tx: futures_mpsc::UnboundedSender<NotificationClickTarget>,
     ) {
-        let mut notifier = match Notifier::connect(MAX_LIVE_PER_SESSION, MAX_LIVE_TOTAL).await {
-            Ok(notifier) => notifier,
-            Err(err) => {
-                tracing::warn!(error = %err, "desktop notifications off: no D-Bus session bus");
-                return;
+        let mut backoff = RECONNECT_MIN;
+        let mut logged_no_bus = false;
+        loop {
+            match Notifier::connect(MAX_LIVE_PER_SESSION, MAX_LIVE_TOTAL).await {
+                Ok(mut notifier) => {
+                    backoff = RECONNECT_MIN;
+                    logged_no_bus = false;
+                    DAEMON_OK.store(notifier.daemon_available(), Ordering::Relaxed);
+                    tracing::info!(
+                        daemon = notifier.daemon_available(),
+                        "desktop notifications: XDG notifications over one D-Bus session connection"
+                    );
+                    if !serve(&mut notifier, &mut show_rx, &click_tx).await {
+                        return;
+                    }
+                    tracing::warn!("desktop notifications: D-Bus connection closed, reconnecting");
+                }
+                Err(err) if logged_no_bus => {
+                    tracing::debug!(error = %err, "desktop notifications: no D-Bus session bus");
+                }
+                Err(err) => {
+                    logged_no_bus = true;
+                    tracing::warn!(
+                        error = %err,
+                        "desktop notifications off until a D-Bus session bus is reachable"
+                    );
+                }
             }
-        };
-        tracing::info!(
-            "desktop notifications: XDG notifications over one D-Bus session connection"
-        );
+            DAEMON_OK.store(false, Ordering::Relaxed);
+            // Requests that arrive while waiting are dropped (reported as not shown).
+            let wait = tokio::time::sleep(backoff);
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    request = show_rx.recv() => match request {
+                        None => return,
+                        Some(request) => {
+                            if let Some(reply) = request.reply {
+                                let _ = reply.send(Ok(false));
+                            }
+                        }
+                    },
+                }
+            }
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    }
+
+    enum Wake {
+        Show(Option<Request>),
+        Signal(bool),
+    }
+
+    /// The bus answered that nobody provides `org.freedesktop.Notifications`.
+    fn no_server(err: &zbus::Error) -> bool {
+        const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+        match err {
+            zbus::Error::MethodError(name, _, _) => name.as_str() == SERVICE_UNKNOWN,
+            zbus::Error::FDO(err) => matches!(**err, zbus::fdo::Error::ServiceUnknown(_)),
+            _ => false,
+        }
+    }
+
+    /// Serves requests and signals on one connection. `true` when the connection closed,
+    /// `false` when the app dropped the request channel.
+    async fn serve(
+        notifier: &mut Notifier,
+        show_rx: &mut mpsc::UnboundedReceiver<Request>,
+        click_tx: &futures_mpsc::UnboundedSender<NotificationClickTarget>,
+    ) -> bool {
         let mut warned = false;
         loop {
             let wake = tokio::select! {
-                formatted = show_rx.recv() => Wake::Show(formatted),
+                request = show_rx.recv() => Wake::Show(request),
                 alive = notifier.next_signal() => Wake::Signal(alive),
             };
             match wake {
-                Wake::Show(None) => break,
-                Wake::Show(Some(formatted)) => match notifier.show(&formatted).await {
-                    Ok(_) => DAEMON_OK.store(true, Ordering::Relaxed),
-                    Err(err) => {
-                        DAEMON_OK.store(false, Ordering::Relaxed);
-                        if warned {
-                            tracing::debug!(error = %err, "desktop notification not shown");
-                        } else {
-                            warned = true;
-                            tracing::warn!(
-                                error = %err,
-                                "desktop notification not shown (is a notification daemon running?)"
-                            );
+                Wake::Show(None) => return false,
+                Wake::Show(Some(request)) => {
+                    let result = match notifier.show(&request.formatted).await {
+                        Ok(_) => {
+                            warned = false;
+                            Ok(true)
                         }
+                        Err(err) => {
+                            if warned {
+                                tracing::debug!(error = %err, "desktop notification not shown");
+                            } else {
+                                warned = true;
+                                tracing::warn!(
+                                    error = %err,
+                                    "desktop notification not shown (is a notification daemon running?)"
+                                );
+                            }
+                            if no_server(&err) {
+                                Ok(false)
+                            } else {
+                                Err(err.to_string())
+                            }
+                        }
+                    };
+                    if let Some(reply) = request.reply {
+                        let _ = reply.send(result);
                     }
-                },
-                Wake::Signal(true) => {}
-                Wake::Signal(false) => {
-                    tracing::warn!("desktop notifications: D-Bus connection closed");
-                    break;
                 }
+                Wake::Signal(true) => {}
+                Wake::Signal(false) => return true,
             }
+            DAEMON_OK.store(notifier.daemon_available(), Ordering::Relaxed);
             for target in notifier.take_clicks() {
                 let _ = click_tx.unbounded_send(target);
             }
@@ -814,14 +920,24 @@ mod linux {
         owner_changes: MessageStream,
         /// The unique name of the notification server, once known.
         owner: Option<String>,
+        /// Whether the bus can start a notification server on demand (a `.service` file).
+        activatable: bool,
+        /// Whether a server is running or activatable and the last `Notify` didn't fail.
+        available: bool,
+        /// Signals read while a call was pending, in arrival order (`true`: owner change).
+        pending: Vec<(bool, Message)>,
         clicks: Vec<NotificationClickTarget>,
     }
 
     impl Notifier {
-        /// Connects and subscribes to the server's signals. The rules don't name the server's
-        /// unique name, so they work before a D-Bus-activated daemon has started.
+        /// Connects, subscribes to the server's signals and probes for a server. The rules
+        /// don't name the server's unique name, so they work before a D-Bus-activated daemon
+        /// has started.
         pub async fn connect(cap: Option<usize>, max_total: usize) -> zbus::Result<Self> {
-            let conn = Connection::session().await?;
+            let conn = zbus::connection::Builder::session()
+                .method_timeout(METHOD_TIMEOUT)
+                .build()
+                .await?;
             let rule = MatchRule::builder()
                 .msg_type(MessageType::Signal)
                 .interface(INTERFACE)
@@ -836,15 +952,83 @@ mod linux {
                 .arg(0, BUS_NAME)
                 .build()?;
             let owner_changes = MessageStream::for_match_rule(rule, &conn, None).await?;
-            let owner = name_owner(&conn).await;
-            Ok(Self {
+            let mut this = Self {
                 conn,
                 live: LiveNotifications::new(cap, max_total),
                 signals,
                 owner_changes,
-                owner,
+                owner: None,
+                activatable: false,
+                available: false,
+                pending: Vec::new(),
                 clicks: Vec::new(),
-            })
+            };
+            this.owner = this.name_owner().await;
+            this.activatable = this
+                .call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "ListActivatableNames", &())
+                .await
+                .and_then(|reply| reply.body().deserialize::<Vec<String>>())
+                .is_ok_and(|names| names.iter().any(|n| n == BUS_NAME));
+            this.available = this.owner.is_some() || this.activatable;
+            Ok(this)
+        }
+
+        /// Whether a notification server is running or can be started, and the last
+        /// notification didn't fail.
+        pub fn daemon_available(&self) -> bool {
+            self.available
+        }
+
+        /// Calls a method and keeps reading the signal streams while it is pending: a full
+        /// stream queue would stop the connection reading, and the reply would never arrive.
+        /// What arrived meanwhile, and anything already queued, is handled once it returns, so
+        /// signals the server sent before the reply (e.g. the close of an id it has just
+        /// reused) are handled before the caller records the reply.
+        async fn call<B>(
+            &mut self,
+            destination: &str,
+            path: &str,
+            interface: &str,
+            method: &str,
+            body: &B,
+        ) -> zbus::Result<Message>
+        where
+            B: serde::Serialize + zbus::DynamicType,
+        {
+            let reply = {
+                let call =
+                    self.conn
+                        .call_method(Some(destination), path, Some(interface), method, body);
+                tokio::pin!(call);
+                loop {
+                    tokio::select! {
+                        biased;
+                        reply = &mut call => break reply,
+                        Some(msg) = self.owner_changes.next() => {
+                            if let Ok(msg) = msg {
+                                self.pending.push((true, msg));
+                            }
+                        }
+                        Some(msg) = self.signals.next() => {
+                            if let Ok(msg) = msg {
+                                self.pending.push((false, msg));
+                            }
+                        }
+                    }
+                }
+            };
+            self.handle_queued_signals();
+            reply
+        }
+
+        /// The unique name owning `org.freedesktop.Notifications`, if a server is running.
+        async fn name_owner(&mut self) -> Option<String> {
+            self.call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(BUS_NAME,))
+                .await
+                .ok()?
+                .body()
+                .deserialize::<String>()
+                .ok()
         }
 
         /// Waits for and handles the next signal. `false` once the connection is gone.
@@ -867,8 +1051,15 @@ mod linux {
             std::mem::take(&mut self.clicks)
         }
 
-        /// Handles the signals that are already queued, without waiting.
+        /// Handles the signals read during a call, then those already queued, without waiting.
         fn handle_queued_signals(&mut self) {
+            for (owner_change, msg) in std::mem::take(&mut self.pending) {
+                if owner_change {
+                    self.on_owner_changed(&msg);
+                } else {
+                    self.on_signal(&msg);
+                }
+            }
             while let Some(Some(msg)) = self.owner_changes.next().now_or_never() {
                 if let Ok(msg) = msg {
                     self.on_owner_changed(&msg);
@@ -885,35 +1076,37 @@ mod linux {
         pub async fn show(&mut self, formatted: &FormattedNotification) -> zbus::Result<u32> {
             let tag = encode_click_tag(&formatted.user_info);
             let replaces_id = self.live.replaces_id(&tag);
-            let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
-            let id: u32 = self
-                .conn
-                .call_method(
-                    Some(BUS_NAME),
-                    OBJECT_PATH,
-                    Some(INTERFACE),
-                    "Notify",
-                    &(
-                        APP_NAME,
-                        replaces_id,
-                        "",
-                        formatted.title.as_str(),
-                        formatted.body.as_str(),
-                        vec![DEFAULT_ACTION, "Open"],
-                        hints,
-                        -1i32,
-                    ),
-                )
-                .await?
-                .body()
-                .deserialize()?;
+            let mut hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+            hints.insert("desktop-entry", zbus::Variant::Str(DESKTOP_ENTRY.into()));
+            let body = (
+                APP_NAME,
+                replaces_id,
+                "",
+                formatted.title.as_str(),
+                formatted.body.as_str(),
+                vec![DEFAULT_ACTION, "Open"],
+                hints,
+                -1i32,
+            );
+            // `call` handles the signals that came before the reply, e.g. the close of the id
+            // the server has just reused, so they can't make us forget the new one.
+            let id = match self
+                .call(BUS_NAME, OBJECT_PATH, INTERFACE, "Notify", &body)
+                .await
+                .and_then(|reply| reply.body().deserialize::<u32>())
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    // No server, or a hung one (timeout): report it as unavailable until a
+                    // send succeeds or the server's owner changes.
+                    self.available = false;
+                    return Err(err);
+                }
+            };
+            self.available = true;
             if self.owner.is_none() {
-                self.owner = name_owner(&self.conn).await;
+                self.owner = self.name_owner().await;
             }
-            // Whatever the server sent before this reply is queued by now, e.g. the close of
-            // the id it has just reused for this notification. Handle it first so it can't
-            // forget the new one.
-            self.handle_queued_signals();
             let group = formatted.thread_id.clone().unwrap_or_default();
             for old in self
                 .live
@@ -924,16 +1117,9 @@ mod linux {
             Ok(id)
         }
 
-        async fn close(&self, id: u32) {
+        async fn close(&mut self, id: u32) {
             if let Err(err) = self
-                .conn
-                .call_method(
-                    Some(BUS_NAME),
-                    OBJECT_PATH,
-                    Some(INTERFACE),
-                    "CloseNotification",
-                    &(id,),
-                )
+                .call(BUS_NAME, OBJECT_PATH, INTERFACE, "CloseNotification", &(id,))
                 .await
             {
                 tracing::debug!(id, error = %err, "closing an older notification");
@@ -952,7 +1138,8 @@ mod linux {
             }
             match header.member().map(|m| m.as_str()) {
                 Some("ActionInvoked") => {
-                    if let Ok((id, _action)) = msg.body().deserialize::<(u32, String)>()
+                    if let Ok((id, action)) = msg.body().deserialize::<(u32, String)>()
+                        && action == DEFAULT_ACTION
                         && let Some(info) = self.live.user_info(id)
                     {
                         self.clicks.push(super::parse_click_target(info));
@@ -977,6 +1164,7 @@ mod linux {
             if new != self.owner {
                 tracing::debug!(owner = ?new, "notification server changed");
                 self.live.clear();
+                self.available = new.is_some() || self.activatable;
                 self.owner = new;
             }
         }
@@ -986,22 +1174,16 @@ mod linux {
             self.live.len()
         }
     }
+}
 
-    /// The unique name owning `org.freedesktop.Notifications`, if a server is running.
-    async fn name_owner(conn: &Connection) -> Option<String> {
-        conn.call_method(
-            Some(DBUS_NAME),
-            DBUS_PATH,
-            Some(DBUS_NAME),
-            "GetNameOwner",
-            &(BUS_NAME,),
-        )
-        .await
-        .ok()?
-        .body()
-        .deserialize::<String>()
-        .ok()
-    }
+/// Linux: delivers like [`deliver_native_notification`], and resolves with this send's own
+/// result once the notification server has answered (for the Settings test button). The
+/// caller bounds the wait.
+#[cfg(target_os = "linux")]
+pub fn deliver_native_notification_with_reply(
+    formatted: &FormattedNotification,
+) -> impl std::future::Future<Output = Result<bool, String>> + Unpin {
+    linux::deliver_with_reply(formatted)
 }
 
 /// Returns `true` when native desktop notifications are supported in the current runtime
@@ -1368,8 +1550,8 @@ mod tests {
 
     /// Against a real session bus (#HorsieDev/216). Run by desktop-cross.yml under
     /// `dbus-run-session`: first with no notification daemon (`HORSIE_NOTIFY_IT=no-daemon`),
-    /// then with `dunst` (`HORSIE_NOTIFY_IT=daemon`), which `dunstctl` drives to click and
-    /// close a notification.
+    /// then with `dunst` running (`HORSIE_NOTIFY_IT=daemon`) and started by D-Bus activation
+    /// (`HORSIE_NOTIFY_IT=activation`); `dunstctl` counts, clicks and closes notifications.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a D-Bus session; run by desktop-cross.yml"]
@@ -1388,18 +1570,36 @@ mod tests {
             again.body = "two".to_string();
             let finished = format_notification(&sample_payload("session_finished", "S: x", "ok"));
 
+            let dunstctl = |args: &'static [&'static str]| async move {
+                let out = tokio::process::Command::new("dunstctl")
+                    .args(args)
+                    .output()
+                    .await
+                    .expect("dunstctl");
+                assert!(out.status.success(), "dunstctl {args:?}: {}", out.status);
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+
             match mode.as_str() {
                 "no-daemon" => {
+                    assert!(!notifier.daemon_available(), "probed: no server");
                     let err = notifier.show(&failed).await.expect_err("no daemon");
                     eprintln!("no daemon: {err}");
                     assert_eq!(notifier.live_count(), 0);
+                    assert!(!notifier.daemon_available());
                 }
-                "daemon" => {
+                // `daemon`: dunst already running. `activation`: not started; the bus starts
+                // it from its `.service` file on the first `Notify`.
+                "daemon" | "activation" => {
+                    assert!(notifier.daemon_available(), "probed: running or activatable");
                     let first = notifier.show(&failed).await.expect("notify");
                     let second = notifier.show(&again).await.expect("replace");
                     eprintln!("same tag: first id {first}, second id {second}");
                     assert_eq!(first, second, "the server replaced the first notification");
                     assert_eq!(notifier.live_count(), 1);
+                    let displayed = dunstctl(&["count", "displayed"]).await;
+                    eprintln!("dunst displays {displayed}");
+                    assert_eq!(displayed, "1", "one notification on screen, not two");
 
                     // Another peer's fake click is ignored; the server's own click (via
                     // dunstctl) opens the session, and its close forgets the notification.
@@ -1413,14 +1613,8 @@ mod tests {
                     )
                     .await
                     .expect("emit ActionInvoked");
-                    for args in [&["action", "0"][..], &["close"][..]] {
-                        let status = tokio::process::Command::new("dunstctl")
-                            .args(args)
-                            .status()
-                            .await
-                            .expect("dunstctl");
-                        assert!(status.success(), "dunstctl {args:?}: {status}");
-                    }
+                    dunstctl(&["action", "0"]).await;
+                    dunstctl(&["close"]).await;
                     let mut clicks = Vec::new();
                     tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         while notifier.live_count() != 0 {

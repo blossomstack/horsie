@@ -113,6 +113,10 @@ jobs:
             HORSIE_NOTIFY_IT=daemon \
               cargo test --locked --workspace --bins linux_session_bus -- --ignored --nocapture
           ' || { cat /tmp/dunst.log; exit 1; }
+          # D-Bus activation: nothing starts dunst; the bus does, from dunst's .service file, on
+          # the first Notify. Xvfb is outside the bus here so the activated dunst gets DISPLAY.
+          xvfb-run --auto-servernum dbus-run-session -- env HORSIE_NOTIFY_IT=activation \
+            cargo test --locked --workspace --bins linux_session_bus -- --ignored --nocapture
 
   build:
     name: build + smoke (${{ matrix.os }})
