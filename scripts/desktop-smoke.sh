@@ -53,7 +53,7 @@ while :; do
   if grep -q "failed to start remote TCP listener" "$log" 2>/dev/null; then
     fail "listener failed to bind 127.0.0.1:$port"
   fi
-  body="$(curl -fsS -H "Authorization: Bearer $token" "$url" 2>/dev/null || true)"
+  body="$(curl -fsS --max-time 5 -H "Authorization: Bearer $token" "$url" 2>/dev/null || true)"
   if printf '%s' "$body" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
     break
   fi
@@ -67,14 +67,14 @@ printf '%s' "$body" | grep -q '"computerControl"[[:space:]]*:[[:space:]]*false' 
   || fail "computerControl should be false off macOS"
 
 # Unauthenticated requests must still be refused on the listener.
-code="$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)"
+code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$url" || true)"
 [[ "$code" == "401" ]] || fail "expected 401 without a token, got $code"
 
 # The server answers before the GPUI window (and the SIGTERM handler) exist; quitting earlier
-# would race them. main.rs logs this line from the window builder.
-while ! grep -q "main window opened" "$log" 2>/dev/null; do
-  alive || fail "app exited before its window opened"
-  ((SECONDS < deadline)) || fail "window did not open within ${start_timeout}s"
+# would race them. The root view logs this line from its first render.
+while ! grep -q "first frame rendered" "$log" 2>/dev/null; do
+  alive || fail "app exited before its first frame"
+  ((SECONDS < deadline)) || fail "no first frame within ${start_timeout}s"
   sleep 1
 done
 
@@ -104,5 +104,11 @@ status=0
 wait "$pid" || status=$?
 dump_log
 [[ "$status" == "0" ]] || fail "app exited with status $status"
-echo "PASS: started, served /api/v1/health, quit cleanly"
+# A clean exit can still hide a broken run: no panics, and no ERROR from Horsie's own targets
+# (`horsie`, `horsie_server`, ...; third-party ERRORs such as gpui's xinput notice are ignored).
+if grep -q "panicked at" "$log"; then fail "a thread panicked"; fi
+if grep -Eq " ERROR .*\bhorsie(_[a-z]+)?(::[A-Za-z0-9_]+)*:" "$log"; then
+  fail "Horsie logged an ERROR"
+fi
+echo "PASS: started, served /api/v1/health, rendered, quit cleanly"
 rm -rf "$data_dir"

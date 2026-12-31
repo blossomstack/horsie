@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - "crates/**"
+      - "api/**" # crates/api/build.rs compiles api/*.fl
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/desktop-smoke.sh"
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - "crates/**"
+      - "api/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/desktop-smoke.sh"
@@ -55,8 +57,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux packages
@@ -92,10 +95,11 @@ jobs:
           - os: ubuntu-24.04
             artifact: horsie-linux-x86_64
             bin: target/release/horsie
-          - os: windows-latest
+          - os: windows-2025
             artifact: horsie-windows-x86_64
             bin: target/release/horsie.exe
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux packages
