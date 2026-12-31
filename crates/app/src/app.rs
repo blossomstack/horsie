@@ -1559,6 +1559,8 @@ struct CustomOpenAiEntry {
     base_url_input: Entity<InputState>,
     api_key_input: Entity<InputState>,
     model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
+    /// A model id typed by hand, for endpoints that don't list their models.
+    model_input: Entity<InputState>,
     discovered_models: Vec<String>,
     discovery_started: bool,
     test_status: Option<(String, bool)>,
@@ -4210,6 +4212,9 @@ impl TiApp {
             base_url_input,
             api_key_input,
             model_select,
+            model_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Model ID (e.g. kimi-k2, glm-4.6)")
+            }),
             discovered_models: Vec::new(),
             discovery_started: false,
             test_status: None,
@@ -4219,6 +4224,18 @@ impl TiApp {
 
     fn provider_config(&self, id: &str) -> ProviderConfig {
         provider_config_or_default(&self.provider_configs, id)
+    }
+
+    /// Whether a native model takes a thinking level. Anthropic-compatible providers say so in
+    /// their config; the rest are guessed from the model id.
+    fn native_supports_thinking(&self, provider_id: &str, model_id: &str) -> bool {
+        match self.provider_configs.iter().find(|c| c.id == provider_id) {
+            Some(c) if c.kind == ProviderKind::CustomAnthropic => c
+                .thinking_mode
+                .as_ref()
+                .is_some_and(|m| *m != AnthropicThinkingMode::Off),
+            _ => model_supports_thinking(provider_id, model_id),
+        }
     }
 
     fn candidate_model_options(&self) -> Vec<ModelOption> {
@@ -15517,7 +15534,7 @@ impl TiApp {
         let session_caps = capabilities_for_target(&session.target);
         let supports_thinking = session_caps.supports_thinking_level
             && (!session.target.is_native()
-                || model_supports_thinking(&session.provider_id, &session.model_id));
+                || self.native_supports_thinking(&session.provider_id, &session.model_id));
         let thinking_level = if supports_thinking {
             Some(effective_thinking)
         } else {
@@ -20917,6 +20934,7 @@ impl TiApp {
         let configured = Self::is_custom_openai_config_ready(&cfg);
         let pid_test = entry.id.clone();
         let pid_delete = entry.id.clone();
+        let pid_add_model = entry.id.clone();
         let display_name = {
             let live = entry.name_input.read(cx).value().trim().to_string();
             if live.is_empty() {
@@ -21199,9 +21217,62 @@ impl TiApp {
                             entry.id.clone(),
                             cfg.models,
                             cx,
-                        )),
+                        ))
+                        // Endpoints without a models list need ids typed in.
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&entry.model_input).small()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "add-custom-model-{}",
+                                        entry.id
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Add")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.add_typed_custom_model(&pid_add_model, window, cx);
+                                    })),
+                                ),
+                        ),
                 ),
         )
+    }
+
+    /// Adds the model id typed into a custom provider's card.
+    fn add_typed_custom_model(
+        &mut self,
+        provider_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .custom_openai
+            .iter()
+            .find(|e| e.id == provider_id)
+            .map(|e| e.model_input.clone())
+        else {
+            return;
+        };
+        let model = input.read(cx).value().trim().to_string();
+        if model.is_empty() {
+            return;
+        }
+        self.add_provider_model(provider_id, &model);
+        input.update(cx, |st, cx| st.set_value("", window, cx));
+        self.persist_all_settings(cx);
+        self.sync_model_select(window, cx);
+        cx.notify();
     }
 
     fn render_anthropic_settings(
@@ -25899,7 +25970,7 @@ impl TiApp {
                                 AgentTarget::Native {
                                     provider_id,
                                     model_id,
-                                } => model_supports_thinking(provider_id, model_id),
+                                } => self.native_supports_thinking(provider_id, model_id),
                                 _ => true,
                             }
                     }
@@ -29985,7 +30056,7 @@ impl TiApp {
             .map(|s| {
                 active_caps.supports_thinking_level
                     && (!s.target.is_native()
-                        || model_supports_thinking(&s.provider_id, &s.model_id))
+                        || self.native_supports_thinking(&s.provider_id, &s.model_id))
             })
             .unwrap_or(false);
 

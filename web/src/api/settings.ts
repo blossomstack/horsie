@@ -334,7 +334,7 @@ export function removeProviderModel(
 export function discoverProviderModels(
   api: HorsieApiClient,
   providerId: string,
-  req: { baseUrl?: string; apiKey?: string } = {},
+  req: { baseUrl?: string; apiKey?: string; authStyle?: AnthropicAuthStyle } = {},
 ): Promise<DiscoverModelsResponse> {
   return api.request<DiscoverModelsResponse>(
     `/api/v1/provider-configs/${encodeURIComponent(providerId)}/discover-models`,

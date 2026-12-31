@@ -82,9 +82,37 @@ fn parse_key(raw: &str) -> Option<String> {
 
 fn model_list_err(e: ModelListError) -> ServerError {
     match e {
-        ModelListError::Unsupported(m) => ServerError::bad_request(m),
-        other => ServerError::internal(other.message().to_string()),
+        ModelListError::Unsupported(m) | ModelListError::Unauthorized(m) => {
+            ServerError::bad_request(m)
+        }
+        ModelListError::Other(m) => ServerError::internal(m),
     }
+}
+
+/// `scheme://host[:port]`, lowercased, for comparing endpoints.
+fn origin(url: &str) -> String {
+    let url = url.trim().to_ascii_lowercase();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url.as_str()));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    format!("{scheme}://{authority}")
+}
+
+/// The endpoint and key a discovery call uses. A saved key is never sent to an origin other
+/// than the saved one, so a caller can't point it at a host of their choosing.
+fn discovery_target(
+    req_url: Option<String>,
+    req_key: Option<String>,
+    saved_url: String,
+    saved_key: Option<String>,
+) -> (String, Option<String>) {
+    let key = match req_key {
+        Some(k) => parse_key(&k),
+        None => match &req_url {
+            Some(url) if origin(url) != origin(&saved_url) => None,
+            _ => saved_key,
+        },
+    };
+    (req_url.unwrap_or(saved_url), key)
 }
 
 pub async fn list_provider_configs(
@@ -285,15 +313,17 @@ pub async fn discover_provider_models(
         }
         _ => {
             if let Some(saved) = state.settings.read(|s| custom_anthropic(s, &id)) {
-                let base_url = req.base_url.unwrap_or(saved.base_url);
-                let api_key = match req.api_key {
-                    Some(k) => parse_key(&k),
-                    None => saved.api_key,
-                };
+                let auth_style = req
+                    .auth_style
+                    .as_ref()
+                    .map(from_api_auth_style)
+                    .unwrap_or(saved.auth_style);
+                let (base_url, api_key) =
+                    discovery_target(req.base_url, req.api_key, saved.base_url, saved.api_key);
                 let models = state
                     .settings
                     .anthropic()
-                    .fetch_models_from(&base_url, api_key.as_deref(), saved.auth_style)
+                    .fetch_models_from(&base_url, api_key.as_deref(), auth_style)
                     .await
                     .map_err(model_list_err)?;
                 return Ok(Json(DiscoverModelsResponse::new(models)));
@@ -305,11 +335,8 @@ pub async fn discover_provider_models(
                     _ => s.custom_openai.iter().find(|c| c.id == id).cloned(),
                 })
                 .ok_or_else(|| ServerError::not_found(format!("provider not found: {id}")))?;
-            let base_url = req.base_url.unwrap_or(saved.base_url);
-            let api_key = match req.api_key {
-                Some(k) => parse_key(&k),
-                None => saved.api_key,
-            };
+            let (base_url, api_key) =
+                discovery_target(req.base_url, req.api_key, saved.base_url, saved.api_key);
             state
                 .settings
                 .openai()
@@ -350,4 +377,34 @@ pub async fn test_provider_auth(
         Err(err) => ProviderAuthTestResponse::new(false, format!("ADC Error: {err}")),
     };
     Ok(Json(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_key_only_goes_to_the_saved_origin() {
+        let saved = || ("https://api.moonshot.ai/anthropic".to_string(), Some("sk".to_string()));
+        let target = |url: Option<&str>, key: Option<&str>| {
+            let (su, sk) = saved();
+            discovery_target(url.map(str::to_string), key.map(str::to_string), su, sk)
+        };
+        // Nothing overridden: saved endpoint and key.
+        assert_eq!(target(None, None), saved());
+        // Same origin, another path: the saved key still applies.
+        assert_eq!(
+            target(Some("https://API.moonshot.ai/v2/"), None).1.as_deref(),
+            Some("sk")
+        );
+        // Another host: never the saved key.
+        assert_eq!(target(Some("https://attacker.example/anthropic"), None).1, None);
+        assert_eq!(target(Some("http://api.moonshot.ai/anthropic"), None).1, None);
+        // An explicit key wins; an empty one means none.
+        assert_eq!(
+            target(Some("https://other.example"), Some(" k2 ")).1.as_deref(),
+            Some("k2")
+        );
+        assert_eq!(target(None, Some("")).1, None);
+    }
 }

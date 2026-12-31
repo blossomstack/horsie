@@ -487,6 +487,7 @@ function ProviderCard({
                   const res = await discoverProviderModels(api, provider.id, {
                     baseUrl: draft.baseUrl.trim() || undefined,
                     apiKey: draft.apiKey.trim() || undefined,
+                    authStyle: provider.kind === "CustomAnthropic" ? draft.authStyle : undefined,
                   });
                   const fresh = res.models.filter((m) => !provider.models.includes(m));
                   setDiscovered(fresh);

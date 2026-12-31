@@ -1,3 +1,4 @@
+use crate::openai::extract_error_detail as error_detail;
 use crate::sse::parse_sse_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -123,12 +124,6 @@ impl ModelListError {
         match self {
             Self::Unsupported(m) | Self::Unauthorized(m) | Self::Other(m) => m,
         }
-    }
-}
-
-impl From<ModelListError> for AgentError {
-    fn from(e: ModelListError) -> Self {
-        AgentError::Provider(e.message().to_string())
     }
 }
 
@@ -259,7 +254,8 @@ impl AnthropicProvider {
                 _ => break,
             }
         }
-        models.dedup();
+        let mut seen = std::collections::HashSet::new();
+        models.retain(|m| seen.insert(m.clone()));
         Ok(models)
     }
 
@@ -575,15 +571,31 @@ fn ephemeral() -> Value {
 /// The `/v1/messages` body, with thinking and `cache_control` only where `cfg` enables them.
 fn build_messages_body(cfg: &AnthropicConfig, request: &ModelRequest) -> Value {
     let caching = cfg.prompt_caching;
-    let mut messages =
-        encode_anthropic_messages(&request.messages, cfg.thinking != AnthropicThinking::Off);
+    let max_tokens = request.max_tokens.unwrap_or(16384);
+    // Budget thinking: a fixed budget per level, kept below max_tokens (never raised, since
+    // compatible services often cap output) and at least the API minimum of 1024.
+    let budget = match (cfg.thinking, request.thinking_level) {
+        (AnthropicThinking::Budget, Some(ThinkingLevel::Off)) => None,
+        (AnthropicThinking::Budget, level) => {
+            let wanted: u32 = match level {
+                Some(ThinkingLevel::Low) => 1024,
+                Some(ThinkingLevel::High) => 8192,
+                _ => 4096,
+            };
+            Some(wanted.min(max_tokens.saturating_sub(1024))).filter(|b| *b >= 1024)
+        }
+        _ => None,
+    };
+    // Replay thinking blocks only when this request turns thinking on.
+    let thinking_on = cfg.thinking == AnthropicThinking::Adaptive || budget.is_some();
+    let mut messages = encode_anthropic_messages(&request.messages, thinking_on);
     if caching {
         apply_anthropic_message_cache_control(&mut messages);
     }
 
-    let mut max_tokens = request.max_tokens.unwrap_or(16384);
     let mut body = json!({
         "model": request.model,
+        "max_tokens": max_tokens,
         "messages": messages,
         "stream": true,
     });
@@ -610,21 +622,12 @@ fn build_messages_body(cfg: &AnthropicConfig, request: &ModelRequest) -> Value {
             body["output_config"] = json!({ "effort": effort });
         }
         AnthropicThinking::Budget => {
-            let budget = match request.thinking_level {
-                Some(ThinkingLevel::Off) => None,
-                Some(ThinkingLevel::Low) => Some(2048),
-                Some(ThinkingLevel::Medium) | None => Some(8192),
-                Some(ThinkingLevel::High) => Some(16384),
-            };
             if let Some(budget) = budget {
-                // budget_tokens must stay below max_tokens.
-                max_tokens = max_tokens.max(budget + 4096);
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             }
         }
         AnthropicThinking::Off => {}
     }
-    body["max_tokens"] = json!(max_tokens);
 
     if !request.tools.is_empty() {
         let mut tools: Vec<Value> = request
@@ -646,26 +649,6 @@ fn build_messages_body(cfg: &AnthropicConfig, request: &ModelRequest) -> Value {
         body["tools"] = Value::Array(tools);
     }
     body
-}
-
-/// The `error.message` of an Anthropic-style error body, else the trimmed body (short).
-fn error_detail(text: &str) -> String {
-    let trimmed = text.trim();
-    let msg = serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/error/message")
-                .or_else(|| v.get("message"))
-                .and_then(|m| m.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| trimmed.to_string());
-    let clean = msg.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.chars().count() > 240 {
-        format!("{}…", clean.chars().take(240).collect::<String>())
-    } else {
-        clean
-    }
 }
 
 /// `include_thinking: false` drops thinking blocks from the history, for endpoints that
@@ -1043,11 +1026,22 @@ mod tests {
         let mut cfg = AnthropicConfig::custom("anthropic-custom-2".into(), "GLM".into());
         cfg.thinking = AnthropicThinking::Budget;
         let body = build_messages_body(&cfg, &sample_request(Some(ThinkingLevel::High)));
-        assert_eq!(body["thinking"], json!({ "type": "enabled", "budget_tokens": 16384 }));
-        assert!(body["max_tokens"].as_u64().unwrap() > 16384);
+        assert_eq!(body["thinking"], json!({ "type": "enabled", "budget_tokens": 8192 }));
+        assert_eq!(body["max_tokens"], 16384);
         assert!(body.get("output_config").is_none());
+        assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
+
+        // A small max_tokens shrinks the budget instead of being raised.
+        let mut small = sample_request(Some(ThinkingLevel::High));
+        small.max_tokens = Some(4096);
+        let body = build_messages_body(&cfg, &small);
+        assert_eq!(body["thinking"]["budget_tokens"], 3072);
+        assert_eq!(body["max_tokens"], 4096);
+
+        // Level Off: no thinking param, and no replayed thinking blocks either.
         let off = build_messages_body(&cfg, &sample_request(Some(ThinkingLevel::Off)));
         assert!(off.get("thinking").is_none());
+        assert_eq!(off["messages"][1]["content"][0]["type"], "text");
     }
 
     #[test]

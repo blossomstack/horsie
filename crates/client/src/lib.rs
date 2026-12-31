@@ -1103,7 +1103,7 @@ impl TiClient {
         base_url: Option<String>,
         api_key: Option<String>,
     ) -> ClientResult<Vec<String>> {
-        let req = DiscoverModelsRequest::new(base_url, api_key);
+        let req = DiscoverModelsRequest::new(base_url, api_key, None);
         let resp: DiscoverModelsResponse = self
             .post_json(&["provider-configs", provider_id, "discover-models"], &req)
             .await?;

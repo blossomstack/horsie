@@ -548,7 +548,7 @@ fn openai_context_window(model: &str) -> usize {
     }
 }
 
-fn extract_error_detail(text: &str) -> String {
+pub(crate) fn extract_error_detail(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();

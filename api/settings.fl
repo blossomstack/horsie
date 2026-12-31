@@ -282,12 +282,16 @@ struct CreateCustomProviderRequest {
 }
 
 /// Lists the models an endpoint offers. Unset fields fall back to the saved config;
-/// an empty `api_key` means none.
+/// an empty `api_key` means none. The saved key is only sent to the saved endpoint's origin:
+/// a `base_url` on another host needs its own `api_key`.
 struct DiscoverModelsRequest {
     #[skip_if_none]
     base_url: Option<String>,
     #[skip_if_none]
     api_key: Option<String>,
+    /// Anthropic-compatible providers only; unset uses the saved style.
+    #[skip_if_none]
+    auth_style: Option<AnthropicAuthStyle>,
 }
 
 struct DiscoverModelsResponse {
