@@ -206,6 +206,8 @@ struct DiscardedMessages {
     count: u64,
     /// One short single-line preview per dropped message, in queue order.
     previews: Vec<String>,
+    /// The dropped messages' ids, in queue order (clients drop them from their local queue).
+    message_ids: Vec<String>,
 }
 
 /// `POST /sessions/{id}/interrupt`. A user Stop also clears the session's queued messages;

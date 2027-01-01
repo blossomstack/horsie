@@ -1,25 +1,27 @@
 //! #HorsieDev/235: what each stop path does with prompts queued behind a tool-approval wait.
 //!
 //! - `space_sessions stop` (maintainer tool): cancels the blocked turn, then runs the queued
-//!   prompts as the next turn, oldest first.
+//!   prompts as the next turn, in queue order.
 //! - `POST /sessions/{id}/interrupt` (the desktop / web / iOS Stop button): cancels the turn and
 //!   drops the queue, but reports it (`discarded_messages`) and leaves a transcript notice.
 
 use async_trait::async_trait;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
+use chrono::Utc;
 use futures::StreamExt;
 use horsie_core::{
-    AgentTarget, ContentBlock, ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider,
-    ModelRequest, ModelStreamEvent, PermissionMode, QuestionBroker, Result, Role, StopReason,
-    ThinkingLevel, ToolCall, ToolContext,
+    AgentTarget, ContentBlock, Extension, ExtensionContext, Hook, HookAction, InboxSeverity,
+    Message, ModelCapabilities, ModelEventStream, ModelInfo, ModelProvider, ModelRequest,
+    ModelStreamEvent, PermissionMode, QuestionBroker, Result, Role, StopReason, ThinkingLevel,
+    ToolCall, ToolContext,
 };
 use horsie_server::runtime::ServerState;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
 struct TempDir(PathBuf);
@@ -39,6 +41,49 @@ impl Drop for TempDir {
 }
 
 const BLOCK_PROMPT: &str = "run the risky command";
+/// Calls [`WEDGED_TOOL`], whose `before_tool_call` hook ignores the turn's cancel until released,
+/// so the turn outlives a stop's grace window.
+const WEDGE_PROMPT: &str = "run the wedged tool";
+const WEDGED_TOOL: &str = "wedged_tool";
+
+/// Hook that holds every [`WEDGED_TOOL`] call until `release` is notified. Hooks run outside the
+/// agent's cancel select, so a cancelled turn stays alive meanwhile.
+struct WedgeHook {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Hook for WedgeHook {
+    fn id(&self) -> &str {
+        "wedge-hook"
+    }
+
+    async fn before_tool_call(&self, _session_id: &str, call: &mut ToolCall) -> Result<HookAction> {
+        if call.name == WEDGED_TOOL {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(HookAction::Continue)
+    }
+}
+
+struct WedgeExtension(Arc<WedgeHook>);
+
+impl Extension for WedgeExtension {
+    fn id(&self) -> &str {
+        "wedge-ext"
+    }
+
+    fn name(&self) -> &str {
+        "Wedge"
+    }
+
+    fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
+        ctx.register_hook(self.0.clone());
+        Ok(())
+    }
+}
 
 /// Asks for a mutating `bash` call (which needs approval in Ask mode) when the latest user prompt
 /// is [`BLOCK_PROMPT`], and otherwise just answers. Records the latest user prompt of every
@@ -93,12 +138,19 @@ impl ModelProvider for ApprovalScriptProvider {
     ) -> Result<ModelEventStream> {
         let prompt = latest_user_text(&request);
         self.prompts.lock().unwrap().push(prompt.clone());
-        let events = if prompt.contains(BLOCK_PROMPT) {
+        let tool = if prompt.contains(BLOCK_PROMPT) {
+            Some("bash")
+        } else if prompt.contains(WEDGE_PROMPT) {
+            Some(WEDGED_TOOL)
+        } else {
+            None
+        };
+        let events = if let Some(tool) = tool {
             let id = format!("tc-{}", horsie_core::new_id());
             vec![
                 Ok(ModelStreamEvent::ToolCallStart {
                     id: id.clone(),
-                    name: "bash".to_string(),
+                    name: tool.to_string(),
                 }),
                 Ok(ModelStreamEvent::ToolCallArgsDelta {
                     id: id.clone(),
@@ -370,8 +422,10 @@ async fn user_stop_route_discards_queue_and_reports_it() {
     );
     assert!(discarded.previews[1].chars().count() <= 81);
 
+    assert_eq!(discarded.message_ids.len(), 2);
     let json = serde_json::to_value(&discarded).unwrap();
     assert_eq!(json["count"], 2);
+    assert_eq!(json["messageIds"].as_array().map(Vec::len), Some(2));
 
     wait_until("stopped turn exits", || {
         !f.state.is_session_running(&f.session_id)
@@ -450,6 +504,303 @@ async fn message_sent_after_user_stop_runs_once_the_stopped_turn_exits() {
     );
 
     f.state.graceful_shutdown().await;
+}
+
+async fn user_stop(f: &Fixture) -> horsie_api::sessions::InterruptSessionResponse {
+    let Json(res) = horsie_server::routes::sessions::interrupt_session(
+        State(f.state.clone()),
+        AxumPath(f.session_id.clone()),
+    )
+    .await
+    .expect("interrupt route");
+    res
+}
+
+fn notices(f: &Fixture) -> Vec<String> {
+    f.state
+        .store
+        .load_trailing_notices(&f.session_id)
+        .unwrap()
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+#[tokio::test]
+async fn user_stop_drops_and_reports_a_queued_scheduled_task() {
+    let f = fixture("stop-queue-route-task");
+    block_on_approval(&f).await;
+    let task = Message::user_text("[Scheduled task] nightly sync");
+    f.state
+        .store
+        .enqueue_pending_message_with_mode(&f.session_id, &task, true)
+        .unwrap();
+
+    let res = user_stop(&f).await;
+    let discarded = res
+        .discarded_messages
+        .expect("the scheduled task is reported");
+    assert_eq!(discarded.count, 1);
+    assert_eq!(discarded.message_ids, vec![task.id.clone()]);
+    assert_eq!(discarded.previews, vec!["[Scheduled task] nightly sync"]);
+
+    wait_until("stopped turn exits", || {
+        !f.state.is_session_running(&f.session_id)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        prompts(&f).len(),
+        1,
+        "the task must not run: {:?}",
+        prompts(&f)
+    );
+    assert!(
+        f.state
+            .store
+            .list_pending_messages(&f.session_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        notices(&f)
+            .iter()
+            .any(|n| n.contains("\"[Scheduled task] nightly sync\"")),
+        "{:?}",
+        notices(&f)
+    );
+
+    f.state.graceful_shutdown().await;
+}
+
+/// Pops a queued prompt into a fresh run (as `next_session_messages` / a dispatch does), so the
+/// run is cancelled before that prompt runs. On this single-threaded test runtime the spawned run
+/// can't start until the test awaits.
+fn pop_prompt_into_new_run(f: &Fixture, text: &str) {
+    f.state
+        .store
+        .enqueue_pending_message_with_mode(&f.session_id, &Message::user_text(text), false)
+        .unwrap();
+    assert!(f.state.dispatch_pending_messages(&f.session_id));
+    assert!(
+        f.state
+            .store
+            .list_pending_messages(&f.session_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn tool_stop_puts_a_prompt_popped_before_the_cancel_back_and_runs_it() {
+    let f = fixture("stop-queue-popped-tool");
+    pop_prompt_into_new_run(&f, "popped prompt");
+
+    let body = space_sessions(&f, json!({ "action": "stop", "session_id": f.session_id })).await;
+    assert_eq!(body["was_running"], true);
+    assert_eq!(body["queued_messages"], 1, "stop body: {body}");
+    assert_eq!(body["queued_resumed"], true, "stop body: {body}");
+
+    wait_idle_with_empty_queue(&f).await;
+    let seen = prompts(&f);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("popped prompt"), "{seen:?}");
+
+    f.state.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn user_stop_reports_a_prompt_popped_before_the_cancel() {
+    let f = fixture("stop-queue-popped-user");
+    pop_prompt_into_new_run(&f, "popped prompt");
+
+    let res = user_stop(&f).await;
+    assert!(res.ok);
+    // Not in the queue any more, so only the transcript can report it.
+    assert!(res.discarded_messages.is_none());
+
+    wait_until("stopped run exits", || {
+        !f.state.is_session_running(&f.session_id)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(prompts(&f).is_empty(), "{:?}", prompts(&f));
+    assert!(
+        f.state
+            .store
+            .list_pending_messages(&f.session_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        notices(&f)
+            .iter()
+            .any(|n| n
+                .contains("Stop discarded 1 queued message without running: \"popped prompt\"")),
+        "{:?}",
+        notices(&f)
+    );
+
+    f.state.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_stop_of_a_turn_outliving_the_grace_window_runs_the_queue_when_it_exits() {
+    let f = fixture("stop-queue-wedged");
+    let hook = Arc::new(WedgeHook {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    });
+    f.state
+        .extensions
+        .register_extension(Arc::new(WedgeExtension(hook.clone())))
+        .unwrap();
+    f.state.agy.set_cancel_grace(Duration::from_millis(50));
+
+    f.state
+        .send_or_queue_message(&f.session_id, WEDGE_PROMPT.to_string(), None, false)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+        .await
+        .expect("turn reaches the wedged tool");
+    for text in ["queued prompt one", "queued prompt two"] {
+        f.state
+            .store
+            .enqueue_pending_message_with_mode(&f.session_id, &Message::user_text(text), false)
+            .unwrap();
+    }
+
+    let body = space_sessions(&f, json!({ "action": "stop", "session_id": f.session_id })).await;
+    assert_eq!(body["was_running"], true);
+    assert_eq!(body["queued_messages"], 2, "stop body: {body}");
+    assert_eq!(
+        body["queued_resumed"], false,
+        "the turn hasn't exited, so nothing could start: {body}"
+    );
+    assert!(f.state.is_session_running(&f.session_id));
+    assert_eq!(
+        f.state
+            .store
+            .list_pending_messages(&f.session_id)
+            .unwrap()
+            .len(),
+        2,
+        "the queue is kept"
+    );
+
+    // The turn finally exits and starts the queue itself, in order.
+    hook.release.notify_one();
+    wait_idle_with_empty_queue(&f).await;
+    let seen = prompts(&f);
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[0].contains(WEDGE_PROMPT));
+    assert!(seen[1].contains("queued prompt one"), "{seen:?}");
+    assert!(seen[2].contains("queued prompt two"), "{seen:?}");
+
+    f.state.graceful_shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_stop_of_a_bot_session_requeues_its_wake_up_and_runs_the_user_prompt() {
+    let f = fixture("stop-queue-bot");
+    let state = f.state.clone();
+    let mut bot = state
+        .store
+        .get_bot_by_session_id(&f.maintainer_session_id)
+        .unwrap()
+        .expect("maintainer bot");
+    bot.target = Some(AgentTarget::native("approval-script", "script-1"));
+    state.store.update_bot(&bot).unwrap();
+    let sid = bot.session_id.clone();
+    // Bot turns don't wait on approvals, so hold the turn in a wedged tool instead.
+    let hook = Arc::new(WedgeHook {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    });
+    state
+        .extensions
+        .register_extension(Arc::new(WedgeExtension(hook.clone())))
+        .unwrap();
+
+    state
+        .send_or_queue_message(&sid, WEDGE_PROMPT.to_string(), None, false)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+        .await
+        .expect("bot turn reaches the wedged tool");
+
+    // A wake-up delivered while the bot is busy, queued behind the turn, plus a user prompt.
+    let event = state
+        .store
+        .enqueue_bot_inbox_message(
+            &bot.id,
+            "test",
+            "issue_assigned",
+            InboxSeverity::Urgent,
+            "Queued wake event",
+            "handle me after the stop",
+            "{}",
+        )
+        .unwrap()
+        .expect("event enqueued");
+    let mut wake = Message::user_text("queued wake prompt");
+    wake.id = "wake-prompt-1".into();
+    state
+        .store
+        .enqueue_pending_message_with_mode(&sid, &wake, true)
+        .unwrap();
+    state
+        .store
+        .begin_bot_inbox_delivery(&bot.id, &[event.id.clone()], &wake.id, Utc::now())
+        .unwrap();
+    state
+        .store
+        .enqueue_pending_message_with_mode(&sid, &Message::user_text("queued user prompt"), false)
+        .unwrap();
+
+    // Let the wedged turn go once the stop has cancelled it (well inside the grace window).
+    let release = hook.release.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.notify_one();
+    });
+    let outcome = state.stop_session(&sid).await;
+    assert!(outcome.was_running);
+    assert_eq!(
+        outcome.queued_messages, 1,
+        "the wake-up isn't counted: {outcome:?}"
+    );
+    assert!(outcome.queued_resumed, "{outcome:?}");
+    // The wake-up went back to the inbox instead of running.
+    assert!(
+        !state
+            .store
+            .pending_message_ids(&sid)
+            .unwrap()
+            .contains(&wake.id)
+    );
+    assert!(
+        state
+            .store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == event.id),
+        "the wake-up's event is un-notified again"
+    );
+
+    wait_until("user prompt runs", || {
+        !state.is_session_running(&sid)
+            && prompts(&f).iter().any(|p| p.contains("queued user prompt"))
+    })
+    .await;
+    assert!(
+        !prompts(&f).iter().any(|p| p.contains("queued wake prompt")),
+        "{:?}",
+        prompts(&f)
+    );
+
+    state.graceful_shutdown().await;
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ export interface OkResponse {
 export interface InterruptSessionResponse {
   ok: boolean;
   /** Set only when queued messages were dropped; one short preview each, in queue order. */
-  discardedMessages?: { count: number; previews: string[] };
+  discardedMessages?: { count: number; previews: string[]; messageIds: string[] };
 }
 
 export interface AuthStatusResponse {

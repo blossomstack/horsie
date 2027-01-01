@@ -459,6 +459,16 @@ pub struct ServerState {
     /// Running sessions cancelled by archiving or deleting them (by a user or a bot tool); their
     /// interrupted turn is not reported to the maintainer. See [`Self::cancel_without_report`].
     pub unreported_cancels: Arc<Mutex<HashSet<String>>>,
+    /// Running sessions cancelled by a user's Stop ([`Self::user_interrupt_session`]): messages
+    /// their run popped but never ran are dropped and reported, not requeued. Cleared when the
+    /// run loop exits.
+    user_stops: Mutex<HashSet<String>>,
+    /// Tool stops ([`Self::stop_session`]) in progress per session. While one is, it starts the
+    /// queue itself, so a stopped run that exits doesn't (see `run_queue_left_by_stop`).
+    tool_stops: Mutex<HashMap<String, usize>>,
+    /// Held while a stop tears down a session's runtime resources (external CLI / worker), so a
+    /// queue started after the stop never overlaps that teardown.
+    resource_teardowns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Running bot sessions cancelled by an API pause; if their turn finishes interrupted,
     /// [`Self::wake_settle_for`] requeues the turn's wake-up events for resume instead of
     /// treating the interrupt like a user Stop. Cleared when the run loop exits.
@@ -780,6 +790,9 @@ impl ServerState {
             resume_requests: Arc::new(Mutex::new(HashSet::new())),
             session_thinking_levels: Arc::new(Mutex::new(HashMap::new())),
             unreported_cancels: Arc::new(Mutex::new(HashSet::new())),
+            user_stops: Mutex::new(HashSet::new()),
+            tool_stops: Mutex::new(HashMap::new()),
+            resource_teardowns: Mutex::new(HashMap::new()),
             pause_cancels: Arc::new(Mutex::new(HashSet::new())),
             wake_lock: Mutex::new(()),
             live_run_loops: std::sync::atomic::AtomicUsize::new(0),
@@ -1405,32 +1418,43 @@ impl ServerState {
     /// Tool-initiated stop (`space_sessions stop`, `ti_bots reset_worker` fallback): interrupts the
     /// turn like [`Self::halt_session_turn`], then runs the messages queued for the session (e.g.
     /// sent while the turn waited on an approval) as the next turn, in queue order. It never drops
-    /// them: a paused bot keeps them queued, and a turn that doesn't exit in time starts them
-    /// itself when it does exit (see `run_session_loop`).
+    /// them: a message the stopped run had already popped goes back to the front of the queue, a
+    /// paused bot keeps them queued, and a turn that doesn't exit in time starts them itself when
+    /// it does exit (see `run_queue_left_by_stop`). A bot's queued wake-ups go back to its inbox
+    /// instead, so they aren't counted.
     pub async fn stop_session(self: &Arc<Self>, session_id: &str) -> SessionStopOutcome {
-        // Counted before the turn exits: a cancelled run that exits may start the queue itself.
+        let bot = self.store.get_bot_by_session_id(session_id).ok().flatten();
+        // While this stop runs, it alone starts the queue (so `queued_resumed` is its own result).
+        *self
+            .tool_stops
+            .lock()
+            .expect("tool_stops mutex poisoned")
+            .entry(session_id.to_string())
+            .or_default() += 1;
+        let was_running = self.halt_session_turn(session_id).await;
+        // Counted once the stopped run has exited and put back anything it had popped.
         let queued_messages = self
             .store
-            .pending_message_ids(session_id)
-            .map(|ids| ids.len())
+            .count_pending_messages(session_id, bot.is_some())
             .unwrap_or(0);
-        let was_running = self.halt_session_turn(session_id).await;
-        let stopped = self.cancelled_run_exited(session_id);
-        let bot_paused = matches!(
-            self.store.get_bot_by_session_id(session_id),
-            Ok(Some(bot)) if bot.paused
-        );
-        // On a dispatch miss, the exiting run may already have started (or even finished) the
-        // queue: a live run, or fewer queued messages than before, means it did.
-        let queued_resumed = queued_messages > 0
-            && stopped
-            && !bot_paused
-            && (self.dispatch_pending_messages(session_id)
-                || self.is_session_running(session_id)
-                || self
-                    .store
-                    .pending_message_ids(session_id)
-                    .is_ok_and(|ids| ids.len() < queued_messages));
+        let can_resume = queued_messages > 0 && !bot.as_ref().is_some_and(|b| b.paused);
+        let mut queued_resumed = can_resume
+            && self.cancelled_run_exited(session_id)
+            && self.dispatch_pending_messages(session_id);
+        {
+            let mut stops = self.tool_stops.lock().expect("tool_stops mutex poisoned");
+            if let Some(n) = stops.get_mut(session_id) {
+                *n -= 1;
+                if *n == 0 {
+                    stops.remove(session_id);
+                }
+            }
+        }
+        // The stopped run may have exited between the check above and now, when it still left
+        // the queue to this stop.
+        if can_resume && !queued_resumed && self.cancelled_run_exited(session_id) {
+            queued_resumed = self.dispatch_pending_messages(session_id);
+        }
         if queued_messages > 0 {
             tracing::info!(
                 session_id = %session_id,
@@ -1452,6 +1476,8 @@ impl ServerState {
     /// Returns `true` if the session was running or waiting on background tasks; safe and
     /// idempotent when already idle. Leaves queued messages alone.
     async fn halt_session_turn(&self, session_id: &str) -> bool {
+        // Taken before the cancel, so the stopped run can't start its queue mid-teardown.
+        let teardown = self.teardown_lock(session_id).lock_owned().await;
         let token = self
             .active_runs
             .lock()
@@ -1467,6 +1493,7 @@ impl ServerState {
             was_parked
         };
         self.runtimes.cancel_session_resources(session_id).await;
+        drop(teardown);
 
         if token.is_some() {
             let grace = self.agy.cancel_grace() + Duration::from_millis(500);
@@ -1495,6 +1522,16 @@ impl ServerState {
     async fn wait_for_cancelled_run_exit(&self, session_id: &str, timeout: Duration) -> bool {
         self.wait_for_run_state(timeout, || self.cancelled_run_exited(session_id))
             .await
+    }
+
+    /// The lock a stop holds while it tears down `session_id`'s runtime resources.
+    fn teardown_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.resource_teardowns
+            .lock()
+            .expect("resource_teardowns mutex poisoned")
+            .entry(session_id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// No cancelled run is left on `session_id` (it's idle, or running a new, live turn).
@@ -1910,28 +1947,46 @@ impl ServerState {
     /// instead of running them. The drop is never silent: it returns one preview per dropped
     /// message and records a "queued message discarded" notice in the session transcript.
     /// Tools stop with [`Self::stop_session`] instead, which keeps the queue.
-    pub fn user_interrupt_session(&self, session_id: &str) -> (bool, Vec<String>) {
+    pub fn user_interrupt_session(&self, session_id: &str) -> (bool, Vec<DiscardedMessage>) {
+        // Marked before the cancel: a message the stopped run already popped is then dropped
+        // and reported when the run exits, instead of requeued.
+        self.user_stops
+            .lock()
+            .expect("user_stops mutex poisoned")
+            .insert(session_id.to_string());
         // Drop the queue before cancelling, so the cancelled run can't exit first and start it.
         // Anything sent after this point runs once the stopped turn exits.
-        let discarded = self.discard_pending_messages(session_id);
-        (self.interrupt_session(session_id), discarded)
-    }
-
-    /// Drops the interactive queued messages of `session_id` (bot wake-ups stay queued so their
-    /// inbox events are redelivered) and records one transcript notice naming them. Returns their
-    /// previews, oldest first.
-    fn discard_pending_messages(&self, session_id: &str) -> Vec<String> {
-        let previews: Vec<String> = self
+        let keep_unattended = matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
+        let discarded: Vec<DiscardedMessage> = self
             .store
-            .discard_interactive_pending_messages(session_id)
+            .discard_pending_messages_for_stop(session_id, keep_unattended)
             .unwrap_or_default()
             .iter()
-            .map(queued_message_preview)
+            .map(|m| DiscardedMessage {
+                id: m.id.clone(),
+                preview: queued_message_preview(m),
+            })
             .collect();
-        if previews.is_empty() {
-            return previews;
+        let previews: Vec<String> = discarded.iter().map(|d| d.preview.clone()).collect();
+        self.report_discarded_messages(session_id, &previews);
+        let interrupted = self.interrupt_session(session_id);
+        if !interrupted {
+            // No run to exit and clear the mark.
+            self.user_stops
+                .lock()
+                .expect("user_stops mutex poisoned")
+                .remove(session_id);
         }
-        let notice = discarded_messages_notice(&previews);
+        (interrupted, discarded)
+    }
+
+    /// Records one transcript notice naming the queued messages a user's Stop dropped (`previews`,
+    /// in queue order) and sends it live. Nothing when `previews` is empty.
+    fn report_discarded_messages(&self, session_id: &str, previews: &[String]) {
+        if previews.is_empty() {
+            return;
+        }
+        let notice = discarded_messages_notice(previews);
         tracing::info!(
             session_id = %session_id,
             discarded = previews.len(),
@@ -1951,7 +2006,6 @@ impl ServerState {
             },
             space_id,
         ));
-        previews
     }
 
     pub fn interrupt_session(&self, session_id: &str) -> bool {
@@ -1965,7 +2019,15 @@ impl ServerState {
         let runtimes = self.runtimes.clone();
         let sid = session_id.to_string();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Taken now, before the cancel, so the stopped run can't start its queue before the
+            // teardown below has finished (`run_queue_left_by_stop` waits on this lock).
+            let lock = self.teardown_lock(session_id);
+            let held = lock.clone().try_lock_owned().ok();
             handle.spawn(async move {
+                let _teardown = match held {
+                    Some(guard) => guard,
+                    None => lock.lock_owned().await,
+                };
                 runtimes.cancel_session_resources(&sid).await;
             });
         }
@@ -2484,6 +2546,7 @@ impl ServerState {
             if cancel.is_cancelled() {
                 // A wake-up among `msgs` (popped after a Stop, or at shutdown) never ran.
                 self.settle_session_wakes(&session_id, WakeSettle::Requeue);
+                self.keep_unrun_messages(&session_id, msgs, turn_unattended);
                 break;
             }
             self.active_run_unattended
@@ -2764,6 +2827,10 @@ impl ServerState {
             .lock()
             .expect("unreported_cancels mutex poisoned")
             .remove(&session_id);
+        self.user_stops
+            .lock()
+            .expect("user_stops mutex poisoned")
+            .remove(&session_id);
         if let Ok(Some(updated)) = self.store.get_session(&session_id) {
             self.emit_session_updated(&updated);
         } else {
@@ -2783,6 +2850,8 @@ impl ServerState {
     /// it exits was meant to run (a tool stop keeps the queue; a user Stop already dropped the
     /// earlier messages, so the rest were sent after it): start it now. Bot sessions keep their own
     /// wake-up handling, and archived / deleted sessions and shutdown start nothing.
+    /// It waits for the stop's runtime teardown to finish first, and leaves the queue to a tool
+    /// stop still in progress (which starts it itself).
     fn run_queue_left_by_stop(self: &Arc<Self>, session_id: &str) {
         if self.shutdown.is_cancelled()
             || matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)))
@@ -2790,10 +2859,65 @@ impl ServerState {
         {
             return;
         }
-        if self.dispatch_pending_messages(session_id) {
-            tracing::info!(
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.clone();
+        let sid = session_id.to_string();
+        let teardown = self.teardown_lock(session_id);
+        handle.spawn(async move {
+            drop(teardown.lock().await);
+            let tool_stop_running = state
+                .tool_stops
+                .lock()
+                .expect("tool_stops mutex poisoned")
+                .contains_key(&sid);
+            if state.shutdown.is_cancelled() || tool_stop_running {
+                return;
+            }
+            if state.dispatch_pending_messages(&sid) {
+                tracing::info!(
+                    session_id = %sid,
+                    "stopped turn exited; running the messages queued behind it"
+                );
+            }
+        });
+    }
+
+    /// `msgs` were popped for a turn that was cancelled before it ran. A user's Stop drops and
+    /// reports them; any other stop puts them back at the front of the queue, so nothing is lost.
+    /// Archive / delete and a bot pause drop the queue anyway, and a bot's wake-ups were already
+    /// settled by the caller (their inbox events are redelivered).
+    fn keep_unrun_messages(&self, session_id: &str, msgs: Vec<Message>, unattended: bool) {
+        if msgs.is_empty() {
+            return;
+        }
+        let archived_or_deleted = self
+            .unreported_cancels
+            .lock()
+            .expect("unreported_cancels mutex poisoned")
+            .contains(session_id);
+        let bot_wake =
+            unattended && matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
+        if archived_or_deleted || bot_wake || self.is_pause_cancelled(session_id) {
+            return;
+        }
+        let user_stop = self
+            .user_stops
+            .lock()
+            .expect("user_stops mutex poisoned")
+            .contains(session_id);
+        if user_stop {
+            let previews: Vec<String> = msgs.iter().map(queued_message_preview).collect();
+            self.report_discarded_messages(session_id, &previews);
+        } else if let Err(err) = self
+            .store
+            .requeue_pending_messages_front(session_id, &msgs, unattended)
+        {
+            tracing::warn!(
                 session_id = %session_id,
-                "stopped turn exited; running the messages queued behind it"
+                error = %err,
+                "failed to put a stopped turn's unrun messages back in the queue"
             );
         }
     }
@@ -2805,7 +2929,8 @@ impl ServerState {
             .ok()?
             .into_iter()
             .rev()
-            .find(|(_, is_error)| *is_error)
+            // A user Stop's "queued messages discarded" notice is not a turn failure.
+            .find(|(text, is_error)| *is_error && !text.starts_with(STOP_DISCARD_NOTICE_PREFIX))
             .map(|(text, _)| text)
     }
 
@@ -4428,6 +4553,17 @@ enum RunTransition {
 
 const QUEUED_PREVIEW_CHARS: usize = 80;
 
+/// How every "queued messages dropped by a user Stop" notice starts.
+const STOP_DISCARD_NOTICE_PREFIX: &str = "Stop discarded ";
+
+/// A queued message a user's Stop dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardedMessage {
+    pub id: String,
+    /// One short line (see [`queued_message_preview`]).
+    pub preview: String,
+}
+
 /// A queued message as one short line: its visible text with whitespace collapsed, at most
 /// [`QUEUED_PREVIEW_CHARS`] characters, or `[attachment]` when it has no text.
 fn queued_message_preview(msg: &Message) -> String {
@@ -4453,7 +4589,7 @@ fn discarded_messages_notice(previews: &[String]) -> String {
         "queued messages"
     };
     format!(
-        "Stop discarded {} {noun} without running: {quoted}",
+        "{STOP_DISCARD_NOTICE_PREFIX}{} {noun} without running: {quoted}",
         previews.len()
     )
 }
@@ -4801,6 +4937,41 @@ mod wake_tests {
         b.metadata_json = r#"{"schedule_id":"s1"}"#.into();
         let (prompt, _) = format_coalesced_wakeup(&[&a, &b], false, false);
         assert!(prompt.contains("Fired 2 times"), "{prompt}");
+    }
+
+    // #HorsieDev/235: a user Stop's "queued messages discarded" notice is not a turn error.
+    #[tokio::test]
+    async fn last_turn_error_skips_the_stop_discard_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "ti-last-turn-error-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = ServerState::initialize(dir.clone(), |_| Vec::new()).expect("init");
+        let space = state.store.create_space("Errors").unwrap();
+        let sess = state
+            .store
+            .create_session_in_space(&space.id, Some("S".into()), "demo", "demo-1")
+            .unwrap();
+
+        state
+            .store
+            .record_error(&sess.id, "provider exploded")
+            .unwrap();
+        let notice = discarded_messages_notice(&["queued".to_string()]);
+        assert!(notice.starts_with(STOP_DISCARD_NOTICE_PREFIX));
+        state.store.record_error(&sess.id, &notice).unwrap();
+        assert_eq!(
+            state.last_turn_error(&sess.id).as_deref(),
+            Some("provider exploded")
+        );
+
+        let other = state
+            .store
+            .create_session_in_space(&space.id, Some("T".into()), "demo", "demo-1")
+            .unwrap();
+        state.store.record_error(&other.id, &notice).unwrap();
+        assert_eq!(state.last_turn_error(&other.id), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

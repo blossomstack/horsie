@@ -131,8 +131,9 @@ pub type SessionStatusProbe = Arc<
 pub struct SessionStopOutcome {
     /// The session was running a turn (or parked on background tasks).
     pub was_running: bool,
-    /// Messages still queued once the stopped turn exited (e.g. sent while it waited on an
-    /// approval). They are kept, never dropped.
+    /// Messages queued to run next once the stopped turn exited (e.g. sent while it waited on an
+    /// approval, or popped by the turn but never run). They are kept, never dropped. On a bot
+    /// session only user messages count: its queued wake-ups go back to its inbox.
     pub queued_messages: usize,
     /// A new turn started to run those queued messages, in queue order. `false` with queued
     /// messages: the stopped turn hadn't exited yet; it starts them itself when it does.

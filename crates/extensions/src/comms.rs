@@ -1696,10 +1696,10 @@ mod tests {
         assert!(remaining.contains(&delivered.id));
     }
 
-    // #HorsieDev/235: a user Stop drops interactive queued messages (and their Comms mirrors) in
-    // queue order, and leaves unattended rows (bot inbox wake-ups) queued.
+    // #HorsieDev/235: on a bot session a user Stop drops interactive queued messages (and their
+    // Comms mirrors) in queue order, and leaves unattended rows (inbox wake-ups) queued.
     #[test]
-    fn discard_interactive_pending_messages_keeps_unattended_rows() {
+    fn discard_pending_messages_for_stop_keeps_bot_wake_ups() {
         let dir = TempDir::new("ti-comms-discard");
         let store = SessionStore::open(&dir.0).expect("open store");
         let space = store.create_space("Queue").expect("space");
@@ -1720,7 +1720,7 @@ mod tests {
         }
 
         let dropped = store
-            .discard_interactive_pending_messages(&bot.session_id)
+            .discard_pending_messages_for_stop(&bot.session_id, true)
             .unwrap();
         let dropped_ids: Vec<_> = dropped.iter().map(|m| m.id.clone()).collect();
         assert_eq!(dropped_ids, vec![first.id.clone(), second.id.clone()]);
@@ -1737,10 +1737,66 @@ mod tests {
         assert!(feed.contains(&wake.id));
         assert!(
             store
-                .discard_interactive_pending_messages(&bot.session_id)
+                .discard_pending_messages_for_stop(&bot.session_id, true)
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    // #HorsieDev/235: on a regular session a user Stop drops unattended rows too (e.g. a queued
+    // scheduled task), in run order: interactive first, then unattended.
+    #[test]
+    fn discard_pending_messages_for_stop_drops_unattended_rows_on_regular_sessions() {
+        let dir = TempDir::new("ti-comms-discard-all");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let space = store.create_space("Queue").expect("space");
+        let sess = store
+            .create_session_in_space(&space.id, Some("Work".into()), "demo", "demo-1")
+            .expect("session");
+        let text = |t: &str| Message::new(Role::User, vec![ContentBlock::Text { text: t.into() }]);
+        let task = text("[Scheduled task] nightly sync");
+        let user = text("user prompt");
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &task, true)
+            .expect("enqueue task");
+        store
+            .enqueue_pending_message_with_mode(&sess.id, &user, false)
+            .expect("enqueue user");
+
+        let dropped: Vec<_> = store
+            .discard_pending_messages_for_stop(&sess.id, false)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(dropped, vec![user.id.clone(), task.id.clone()]);
+        assert!(store.list_pending_messages(&sess.id).unwrap().is_empty());
+    }
+
+    // #HorsieDev/235: messages popped but never run go back in front of the queue, in order.
+    #[test]
+    fn requeue_pending_messages_front_keeps_order_ahead_of_newer_rows() {
+        let dir = TempDir::new("ti-comms-requeue-front");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let space = store.create_space("Queue").expect("space");
+        let sess = store
+            .create_session_in_space(&space.id, Some("Work".into()), "demo", "demo-1")
+            .expect("session");
+        let text = |t: &str| Message::new(Role::User, vec![ContentBlock::Text { text: t.into() }]);
+        let (a, b, newer) = (text("a"), text("b"), text("newer"));
+        store.enqueue_pending_message(&sess.id, &newer).unwrap();
+        store
+            .requeue_pending_messages_front(&sess.id, &[a.clone(), b.clone()], false)
+            .unwrap();
+        assert_eq!(store.count_pending_messages(&sess.id, true).unwrap(), 3);
+        let order: Vec<_> = std::iter::from_fn(|| {
+            store
+                .pop_next_pending_message(&sess.id)
+                .unwrap()
+                .map(|m| m.id)
+        })
+        .collect();
+        assert_eq!(order, vec![a.id, b.id, newer.id]);
     }
 
     // A-5 / A-6: extraction is pure and classifies SVG as non-image for both block kinds.

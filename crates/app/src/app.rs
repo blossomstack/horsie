@@ -1210,6 +1210,18 @@ impl SessionRunState {
     }
 }
 
+/// Removes the queued messages a user Stop dropped (`dropped` ids, from the interrupt response)
+/// from `session_id`'s local queue; messages queued after the Stop stay.
+fn apply_discarded_messages(
+    runs: &mut HashMap<String, SessionRunState>,
+    session_id: &str,
+    dropped: &[String],
+) {
+    if let Some(run) = runs.get_mut(session_id) {
+        run.pending_messages.retain(|m| !dropped.contains(&m.id));
+    }
+}
+
 /// Applies the server's authoritative run snapshot (from `get_session_view`) for a session.
 ///
 /// The server's view is the source of truth for prompts: when it reports no pending
@@ -15854,14 +15866,32 @@ impl TiApp {
             run.pending_question = None;
             run.pending_approval = None;
             run.selected_question_options.clear();
-            // The server drops queued messages on a user Stop (and posts a notice naming them).
-            run.pending_messages.clear();
         }
         if let Some(client) = self.server_client.clone() {
             let sid = session_id.to_string();
+            // The server drops the queue on a user Stop and reports which messages it dropped;
+            // remove exactly those locally (anything queued after the Stop stays).
+            let (tx, mut rx) = futures_mpsc::unbounded::<Vec<String>>();
             self.runtime.spawn(async move {
-                let _ = client.interrupt_session(&sid).await;
+                if let Ok(res) = client.interrupt_session(&sid).await
+                    && let Some(dropped) = res.discarded_messages
+                {
+                    let _ = tx.unbounded_send(dropped.message_ids);
+                }
             });
+            let sid = session_id.to_string();
+            cx.spawn(async move |this, cx| {
+                if let Some(dropped) = rx.next().await {
+                    let _ = this.update(cx, |app, cx| {
+                        apply_discarded_messages(&mut app.session_runs, &sid, &dropped);
+                        for id in &dropped {
+                            app.comms.remove_item(id);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -35641,6 +35671,23 @@ mod state_machine_tests {
             runs["s1"].is_running,
             "an unacknowledged optimistic send keeps the run spinner on"
         );
+    }
+
+    #[test]
+    fn user_stop_drops_only_the_discarded_messages_from_the_local_queue() {
+        let mut runs: HashMap<String, SessionRunState> = HashMap::new();
+        let dropped = Message::user_text("queued before stop");
+        let kept = Message::user_text("queued after stop");
+        let mut run = SessionRunState::default();
+        run.pending_messages = vec![dropped.clone(), kept.clone()];
+        runs.insert("s1".into(), run);
+
+        apply_discarded_messages(&mut runs, "s1", &[dropped.id.clone()]);
+        let left: Vec<_> = runs["s1"].pending_messages.iter().map(|m| &m.id).collect();
+        assert_eq!(left, vec![&kept.id]);
+        // Unknown sessions are ignored.
+        apply_discarded_messages(&mut runs, "other", &[kept.id.clone()]);
+        assert_eq!(runs["s1"].pending_messages.len(), 1);
     }
 
     #[test]
