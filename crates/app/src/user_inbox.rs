@@ -152,6 +152,8 @@ pub fn key_action(
         return KeyAction::None;
     };
     match instant {
+        // With the deny box open only Confirm deny / Cancel act: digits must not send Allow.
+        Some(InstantMode::Approval) if form.deny_open => KeyAction::None,
         Some(mode) => match questions.first().and_then(|q| q.options.get(n - 1)) {
             Some(opt) if mode == InstantMode::Approval && opt.id == APPROVAL_OPTION_DENY => {
                 KeyAction::OpenDeny
@@ -744,6 +746,24 @@ impl UserInboxState {
                         .as_deref()
                         == Some("Timed out")
             })
+    }
+
+    /// Marks an item as having an answer in flight. `false` if one already is, so a double
+    /// click or a repeated key sends once.
+    pub fn begin_submit(&mut self, item_id: &str) -> bool {
+        self.submitting_item_ids.insert(item_id.to_string())
+    }
+
+    /// A chat approval decision the server reported as not delivered (answered elsewhere):
+    /// drops that session's approval forms and the note binding, and returns the notice.
+    /// The caller clears the note input and refreshes the inbox (its item changed too).
+    pub fn on_approval_not_delivered(&mut self, session_id: &str) -> String {
+        let is_session = |t: &FormTarget| matches!(t, FormTarget::ChatApproval(sid, _) if sid == session_id);
+        self.forms.retain(|t, _| !is_session(t));
+        if self.active_note.as_ref().is_some_and(is_session) {
+            self.active_note = None;
+        }
+        approval_not_delivered_notice()
     }
 
     /// Records a failed submission: a 409 also sets the view notice.
@@ -1534,6 +1554,45 @@ mod tests {
         // ...but confirms a deny once the reason field is open.
         form.deny_open = true;
         assert_eq!(act(&form, "enter"), KeyAction::ConfirmDeny);
+        // With the deny box open, digits do nothing (no Allow behind the user's back).
+        for key in ["1", "2", "3"] {
+            assert_eq!(act(&form, key), KeyAction::None, "key {key}");
+        }
+        form.deny_open = false;
+        assert_eq!(act(&form, "1"), KeyAction::Choose(APPROVAL_OPTION_ALLOW_ONCE.to_string()));
+    }
+
+    #[test]
+    fn one_answer_in_flight_per_item() {
+        let mut state = UserInboxState::default();
+        assert!(state.begin_submit("a"));
+        // A double click / repeated key while the first answer is in flight sends nothing.
+        assert!(!state.begin_submit("a"));
+        assert!(state.begin_submit("b"));
+        state.submitting_item_ids.remove("a");
+        assert!(state.begin_submit("a"));
+    }
+
+    #[test]
+    fn approval_not_delivered_clears_that_sessions_forms_and_note_binding() {
+        let mut state = UserInboxState::default();
+        let mine = FormTarget::ChatApproval("s1".to_string(), "r1".to_string());
+        let other = FormTarget::ChatApproval("s2".to_string(), "r9".to_string());
+        let qs = vec![approval_question()];
+        state.forms.insert(mine.clone(), QuestionForm::new(&qs, &[]));
+        state.forms.insert(other.clone(), QuestionForm::new(&qs, &[]));
+        state.active_note = Some(mine.clone());
+
+        let notice = state.on_approval_not_delivered("s1");
+        assert!(notice.contains(CONFLICT_MESSAGE));
+        assert!(!state.forms.contains_key(&mine));
+        assert!(state.forms.contains_key(&other));
+        assert_eq!(state.active_note, None);
+
+        // Another session's note binding is left alone.
+        state.active_note = Some(other.clone());
+        state.on_approval_not_delivered("s1");
+        assert_eq!(state.active_note, Some(other));
     }
 
     #[test]

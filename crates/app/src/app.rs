@@ -32,7 +32,7 @@ use crate::user_inbox::{
     APPROVAL_OPTION_DENY, APPROVAL_QUESTION_ID, FormTarget, InstantMode, KeyAction,
     MAX_KEYBOARD_OPTIONS, NotePolicy, PromptKind, QuestionDraft, QuestionForm, SubmitError,
     UrgencyTone, UserInboxState, UserInboxStatusFilter, answer_summary, approval_decision_from_answers,
-    approval_not_delivered_notice, approval_question, format_approval_args_preview,
+    approval_question, format_approval_args_preview,
     format_remaining_countdown, instant_mode, key_action,
     is_timed_out_note, link_button_label, prompt_kind, saved_answer, selection_hint,
     should_show_urgency_pill, status_label, truncate_preview, urgency_label, urgency_tone,
@@ -10841,16 +10841,16 @@ impl TiApp {
         final_: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.user_inbox.submitting_item_ids.contains(&item_id) {
-            return;
-        }
         let Some(client) = self.server_client.clone() else {
             self.user_inbox
                 .record_item_error(&item_id, "", SubmitError::Offline);
             cx.notify();
             return;
         };
-        self.user_inbox.submitting_item_ids.insert(item_id.clone());
+        // One answer in flight per item: a double click or repeated key sends once.
+        if !self.user_inbox.begin_submit(&item_id) {
+            return;
+        }
         self.user_inbox.item_errors.remove(&item_id);
         let req = AnswerUserInboxItemRequest::new(inputs.clone(), note);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -10941,7 +10941,7 @@ impl TiApp {
             cx.notify();
             return;
         };
-        if !self.user_inbox.submitting_item_ids.insert(item_id.clone()) {
+        if !self.user_inbox.begin_submit(&item_id) {
             return;
         }
         self.user_inbox.item_errors.remove(&item_id);
@@ -16765,11 +16765,16 @@ impl TiApp {
                         if !app.server_generation.is_current(generation) {
                             return;
                         }
+                        // Unbinds the note input (its stale text is never read back, and
+                        // the next binding overwrites it) and drops this session's forms.
+                        let notice = app.user_inbox.on_approval_not_delivered(&sid);
                         app.session_runs
                             .entry(sid.clone())
                             .or_default()
                             .notices
-                            .push((approval_not_delivered_notice(), true));
+                            .push((notice, true));
+                        // The approval's inbox item changed too.
+                        app.refresh_user_inbox(cx);
                         cx.notify();
                     });
                 }
