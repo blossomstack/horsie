@@ -297,12 +297,15 @@ describe("confirmations", () => {
     renderWith(calls, <RuntimeAuthPanel runtime="claudeCode" label="Claude Code" />);
     const signOut = await screen.findByRole("button", { name: /Sign out/ });
 
-    confirmSpy.mockReturnValueOnce(false);
     fireEvent.click(signOut);
-    await act(async () => {});
+    const dialog = screen.getByRole("dialog", { name: /Sign out of Claude Code\?/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(calls.deletes).toEqual([]);
 
     fireEvent.click(signOut);
+    const dialog2 = screen.getByRole("dialog", { name: /Sign out of Claude Code\?/i });
+    fireEvent.click(within(dialog2).getByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(calls.deletes).toHaveLength(1));
   });
 });

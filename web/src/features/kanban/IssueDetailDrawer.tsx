@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Bot } from "../../api/types";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import type {
   Issue,
   IssueComment,
@@ -96,7 +97,6 @@ export function IssueDetailDrawer({
 
   // Delete 2-step confirmation
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleting, setDeleting] = useState(false);
 
   // Comment composer
   const [commentDraft, setCommentDraft] = useState("");
@@ -291,16 +291,10 @@ export function IssueDetailDrawer({
   };
 
   const handleDeleteConfirm = async () => {
-    if (!issue || deleting) return;
+    if (!issue) return;
     setMutationError(null);
-    setDeleting(true);
-    try {
-      await onDeleteIssue(issue.id);
-    } catch (err) {
-      setMutationError(err instanceof Error ? err.message : "Failed to delete issue");
-    } finally {
-      setDeleting(false);
-    }
+    await onDeleteIssue(issue.id);
+    setConfirmDelete(false);
   };
 
   const handleCommentSubmit = async (e?: React.FormEvent) => {
@@ -406,39 +400,15 @@ export function IssueDetailDrawer({
                 ))}
               </select>
 
-              {/* Delete with 2-step inline confirmation */}
-              {confirmDelete ? (
-                <div className="flex items-center gap-1 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2 py-0.5">
-                  <span className="text-[0.71875rem] font-medium text-[var(--status-danger-text)]">
-                    Delete?
-                  </span>
-                  <button
-                    type="button"
-                    disabled={deleting}
-                    onClick={handleDeleteConfirm}
-                    className="rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[0.6875rem] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                  >
-                    {deleting ? "…" : "Confirm"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    className="rounded px-1.5 py-0.5 text-[0.6875rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(true)}
-                  aria-label="Delete issue"
-                  title="Delete issue"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                aria-label="Delete issue"
+                title="Delete issue"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
         </header>
@@ -997,6 +967,23 @@ export function IssueDetailDrawer({
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={confirmDelete && Boolean(issue)}
+        title="Delete issue?"
+        description={
+          <>
+            This will permanently delete{" "}
+            <strong className="text-[var(--text-primary)]">
+              #{issue?.number} {issue?.title}
+            </strong>{" "}
+            and its comments. This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete"
+        confirmingLabel="Deleting…"
+        onConfirm={handleDeleteConfirm}
+        onCancel={() => setConfirmDelete(false)}
+      />
     </div>
   );
 }

@@ -21,6 +21,7 @@ import ReactMarkdown from "react-markdown";
 import { confirmDiscard, useReportDirty } from "./dirtyState";
 import remarkGfm from "remark-gfm";
 import type { AgentTarget, Bot, ProviderInfo, ThinkingLevel } from "../../api";
+import { ConfirmDialog } from "../../components";
 import {
   createBotSchedule,
   deleteBotAvatar,
@@ -153,6 +154,7 @@ export function BotGeneralSubTab({
 
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
+  const [confirmAvatarDelete, setConfirmAvatarDelete] = useState(false);
   const [actionBusy, setActionBusy] = useState<"pause" | "reset" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -219,9 +221,8 @@ export function BotGeneralSubTab({
     try {
       const updated = await deleteBotAvatar(api, bot.id);
       onBotUpdated(updated);
+      setConfirmAvatarDelete(false);
       setStatusMsg("Avatar removed; reverted to fallback emoji.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to remove avatar.");
     } finally {
       setAvatarBusy(false);
     }
@@ -304,9 +305,10 @@ export function BotGeneralSubTab({
                 <button
                   type="button"
                   disabled={avatarBusy}
-                  onClick={() => void handleAvatarDelete()}
+                  onClick={() => setConfirmAvatarDelete(true)}
                   className={BTN_SECONDARY}
                   title="Remove custom avatar"
+                  aria-label="Remove custom avatar"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -445,6 +447,22 @@ export function BotGeneralSubTab({
           setError(null);
           setStatusMsg(null);
         }}
+      />
+
+      <ConfirmDialog
+        open={confirmAvatarDelete}
+        title="Remove custom avatar?"
+        description={
+          <>
+            Remove the custom avatar for{" "}
+            <strong className="text-[var(--text-primary)]">{bot.name}</strong> and revert to its
+            fallback emoji?
+          </>
+        }
+        confirmLabel="Remove"
+        confirmingLabel="Removing…"
+        onConfirm={handleAvatarDelete}
+        onCancel={() => setConfirmAvatarDelete(false)}
       />
     </div>
   );
@@ -627,6 +645,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
   const [creating, setCreating] = useState(false);
   const [newPath, setNewPath] = useState("");
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const [pendingDeletePath, setPendingDeletePath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -727,16 +746,16 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
     }
   };
 
-  const handleDeleteFile = async (path: string) => {
-    if (!window.confirm(`Delete memory file “${path}”? This cannot be undone.`)) return;
+  const handleDeleteFile = async () => {
+    if (!pendingDeletePath) return;
+    const path = pendingDeletePath;
     setSaving(true);
     setError(null);
     try {
       await deleteBotMemoryFile(api, bot.id, path);
+      setPendingDeletePath(null);
       await loadList();
       setStatusMsg(`Deleted ${path}.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete memory file.");
     } finally {
       setSaving(false);
     }
@@ -866,7 +885,7 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
                   <button
                     type="button"
                     disabled={saving}
-                    onClick={() => void handleDeleteFile(selectedPath)}
+                    onClick={() => setPendingDeletePath(selectedPath)}
                     className="inline-flex items-center gap-1 rounded px-2 py-1 text-[0.71875rem] text-[var(--text-muted)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer"
                   >
                     <Trash2 className="h-3 w-3" />
@@ -902,6 +921,22 @@ export function BotMemorySubTab({ bot }: { bot: Bot }) {
           </div>
         </div>
       </SettingsCard>
+
+      <ConfirmDialog
+        open={pendingDeletePath !== null}
+        title="Delete memory file?"
+        description={
+          <>
+            This will permanently delete{" "}
+            <strong className="font-mono text-[var(--text-primary)]">{pendingDeletePath}</strong>.
+            This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete"
+        confirmingLabel="Deleting…"
+        onConfirm={handleDeleteFile}
+        onCancel={() => setPendingDeletePath(null)}
+      />
     </div>
   );
 }
@@ -1396,6 +1431,9 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
   const [delaySecs, setDelaySecs] = useState(300);
   const [severity, setSeverity] = useState<InboxSeverity>("Urgent");
   const [busy, setBusy] = useState(false);
+  const [pendingCancelTask, setPendingCancelTask] = useState<{ id: string; label: string } | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -1461,18 +1499,16 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
     }
   };
 
-  const handleCancel = async (taskId: string) => {
-    const task = schedules.find((s) => s.id === taskId);
-    const what = task?.label || task?.prompt.slice(0, 60) || "this schedule";
-    if (!window.confirm(`Cancel “${what}”? It will stop running and be removed.`)) return;
+  const handleCancel = async () => {
+    if (!pendingCancelTask) return;
+    const taskId = pendingCancelTask.id;
     setBusy(true);
     setError(null);
     try {
       await deleteBotSchedule(api, bot.id, taskId);
       setSchedules((prev) => prev.filter((s) => s.id !== taskId));
+      setPendingCancelTask(null);
       setStatusMsg("Schedule cancelled.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to cancel schedule.");
     } finally {
       setBusy(false);
     }
@@ -1670,9 +1706,15 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void handleCancel(s.id)}
+                    onClick={() =>
+                      setPendingCancelTask({
+                        id: s.id,
+                        label: s.label || s.prompt.slice(0, 60) || "this schedule",
+                      })
+                    }
                     className={BTN_DANGER}
                     title="Cancel schedule"
+                    aria-label="Cancel schedule"
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -1682,6 +1724,22 @@ export function BotSchedulesSubTab({ bot }: { bot: Bot }) {
           </div>
         )}
       </SettingsCard>
+
+      <ConfirmDialog
+        open={pendingCancelTask !== null}
+        title="Cancel schedule?"
+        description={
+          <>
+            Cancel{" "}
+            <strong className="text-[var(--text-primary)]">{pendingCancelTask?.label}</strong>? It
+            will stop running and be permanently removed.
+          </>
+        }
+        confirmLabel="Cancel Schedule"
+        confirmingLabel="Cancelling…"
+        onConfirm={handleCancel}
+        onCancel={() => setPendingCancelTask(null)}
+      />
     </div>
   );
 }

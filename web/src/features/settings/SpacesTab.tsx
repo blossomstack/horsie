@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, FolderOpen, Monitor, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { Check, Copy, FolderOpen, Monitor, Plus, Trash2 } from "lucide-react";
 import type { AgentTarget, ProviderInfo, Space, ThinkingLevel } from "../../api";
 import {
   updateSpacePermissions,
   type FullSettings,
 } from "../../api/settings";
+import { ConfirmDialog } from "../../components";
 import { useAppStore } from "../../state";
 import { confirmDiscard, useReportDirty } from "./dirtyState";
 import {
@@ -83,7 +84,6 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
   const [ccAllowedApps, setCcAllowedApps] = useState<string[]>([]);
 
   const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -203,19 +203,12 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
   };
 
   const handleDelete = async () => {
-    if (!selectedSpace || selectedSpace.isRoot || deleting) return;
-    setDeleting(true);
+    if (!selectedSpace || selectedSpace.isRoot) return;
     setError(null);
-    try {
-      await api.deleteSpace(selectedSpace.id);
-      await refreshAll();
-      setConfirmDelete(false);
-      setSavedMsg(`Deleted space "${selectedSpace.name}".`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete space.");
-    } finally {
-      setDeleting(false);
-    }
+    await api.deleteSpace(selectedSpace.id);
+    await refreshAll();
+    setConfirmDelete(false);
+    setSavedMsg(`Deleted space "${selectedSpace.name}".`);
   };
 
   const handleCopyPath = async () => {
@@ -482,46 +475,14 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
               title="Danger Zone"
               description="Deleting a space permanently removes its sessions, issues, and maintainer bot."
             >
-              {!confirmDelete ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(true)}
-                  className={BTN_DANGER}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  Delete Space “{selectedSpace.name}”
-                </button>
-              ) : (
-                <div
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"
-                  style={{
-                    backgroundColor: "var(--status-danger-bg)",
-                    borderColor: "var(--status-danger-border)",
-                  }}
-                >
-                  <span className="flex items-center gap-2 text-[0.78125rem] font-medium text-[var(--status-danger-text)]">
-                    <ShieldAlert className="h-4 w-4 shrink-0" />
-                    Permanently delete “{selectedSpace.name}” and all its data?
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete(false)}
-                      className={BTN_SECONDARY}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      disabled={deleting}
-                      onClick={() => void handleDelete()}
-                      className={BTN_DANGER}
-                    >
-                      {deleting ? "Deleting…" : "Confirm Delete"}
-                    </button>
-                  </div>
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className={BTN_DANGER}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete Space “{selectedSpace.name}”
+              </button>
             </SettingsCard>
           )}
         </div>
@@ -530,6 +491,22 @@ export function SpacesTab({ settings, providers, initialSpaceId }: SpacesTabProp
           No spaces found. Create your first space above.
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmDelete && Boolean(selectedSpace && !selectedSpace.isRoot)}
+        title="Delete space?"
+        description={
+          <>
+            This will permanently delete{" "}
+            <strong className="text-[var(--text-primary)]">{selectedSpace?.name}</strong> and all of
+            its sessions, issues, and maintainer bot. This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete Space"
+        confirmingLabel="Deleting…"
+        onConfirm={handleDelete}
+        onCancel={() => setConfirmDelete(false)}
+      />
     </div>
   );
 }

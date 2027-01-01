@@ -11,7 +11,6 @@ import {
   Pencil,
   Shield,
   Trash2,
-  X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type {
@@ -24,7 +23,7 @@ import type {
   ThinkingLevel,
 } from "../../api";
 import type { RuntimeProbeInfo } from "../../api/chat";
-import { BotAvatar, ViewHeader, ViewTitle } from "../../components";
+import { BotAvatar, ConfirmDialog, ViewHeader, ViewTitle } from "../../components";
 import { formatTargetLabel, formatTokenCount } from "./state";
 import type { ChatMode } from "./types";
 
@@ -599,56 +598,20 @@ export function SessionHeader({
         }
       />
 
-      {/* Delete Confirmation Modal */}
-      {confirmDeleteOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Delete session confirmation"
-          onClick={() => setConfirmDeleteOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] p-5 shadow-[var(--shadow-lg)]"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <h2 className="text-[0.9375rem] font-semibold text-[var(--text-primary)]">
-                Delete session?
-              </h2>
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteOpen(false)}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mt-2 text-[0.8125rem] text-[var(--text-secondary)]">
-              This will permanently delete <strong className="text-[var(--text-primary)]">{title}</strong>{" "}
-              and its message history. This cannot be undone.
-            </p>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteOpen(false)}
-                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={busyAction === "delete"}
-                onClick={() => void runMenuAction("delete", onDelete)}
-                className="rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                {busyAction === "delete" ? "Deleting…" : "Delete"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title="Delete session?"
+        description={
+          <>
+            This will permanently delete <strong className="text-[var(--text-primary)]">{title}</strong>{" "}
+            and its message history. This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete"
+        confirmingLabel="Deleting…"
+        onConfirm={() => runMenuAction("delete", onDelete)}
+        onCancel={() => setConfirmDeleteOpen(false)}
+      />
     </>
   );
 }

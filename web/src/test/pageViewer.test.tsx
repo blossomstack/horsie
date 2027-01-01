@@ -390,6 +390,13 @@ describe("PageViewer component", () => {
     fireEvent.click(screen.getByRole("button", { name: /Archive/i }));
     expect(screen.getByRole("dialog", { name: /Archive this page\?/i })).toBeInTheDocument();
 
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(archivePageMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Archive/i }));
+    expect(screen.getByRole("dialog", { name: /Archive this page\?/i })).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "Archive Page" }));
     await waitFor(() => {
       expect(archivePageMock).toHaveBeenCalledWith("pg-rich", expect.anything());

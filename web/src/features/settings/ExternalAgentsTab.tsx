@@ -20,6 +20,7 @@ import {
   type RuntimeProbeInfo,
   type StartSignInResponse,
 } from "../../api/settings";
+import { ConfirmDialog } from "../../components";
 import { useAppStore } from "../../state";
 import { useReportDirty } from "./dirtyState";
 import {
@@ -295,6 +296,7 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
   const [pending, setPending] = useState<StartSignInResponse | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const ops =
@@ -368,13 +370,7 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
               type="button"
               className={BTN_SECONDARY}
               disabled={busy}
-              onClick={() => {
-                if (!window.confirm(`Sign out of ${label}? Turns using it will fail until you sign in again.`)) return;
-                void wrap(async () => {
-                  await ops.signOut();
-                  await refresh();
-                });
-              }}
+              onClick={() => setConfirmSignOut(true)}
             >
               <LogOut className="h-3.5 w-3.5" /> Sign out
             </button>
@@ -459,6 +455,26 @@ export function RuntimeAuthPanel({ runtime, label }: { runtime: "claudeCode" | "
           </div>
         </form>
       )}
+
+      <ConfirmDialog
+        open={confirmSignOut}
+        title={`Sign out of ${label}?`}
+        description={`Turns using ${label} will fail until you sign in again.`}
+        confirmLabel="Sign out"
+        confirmingLabel="Signing out…"
+        onConfirm={async () => {
+          setBusy(true);
+          setError(null);
+          try {
+            await ops.signOut();
+            await refresh();
+            setConfirmSignOut(false);
+          } finally {
+            setBusy(false);
+          }
+        }}
+        onCancel={() => setConfirmSignOut(false)}
+      />
     </div>
   );
 }
