@@ -3,15 +3,18 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/blossomstack/horsie/actions/workflows/ci.yml/badge.svg)](https://github.com/blossomstack/horsie/actions/workflows/ci.yml)
 
-**Early release · macOS Apple Silicon GUI · Linux server**
+**Your Personal Software Factory — agents do the work, you make the calls.**
 
-An open-source, local-first multi-space AI agent workbench built in Rust with [GPUI](https://gpui.rs) — plus a native iOS companion app — by [BlossomStack](https://horsie.dev).
+Horsie is a free, open-source ([MIT](LICENSE)), local-first platform for running human-in-the-loop AI agents across your repositories. Organize your projects into isolated **Spaces** — each with its own Space Maintainer bot, coding sessions, Kanban board, memory, and scheduled wake-ups — and stay in control from the native **Desktop** app (Rust/[GPUI](https://gpui.rs)), **Web UI**, or **iOS** companion.
 
-![Horsie desktop app: spaces rail, space sidebar, and a coding session](docs/images/hero.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero.png">
+  <img alt="Horsie desktop app: spaces rail, space sidebar, and a coding session" src="docs/images/hero-light.png">
+</picture>
 
-Horsie is free and [MIT-licensed](LICENSE). Your sessions, memory, workspaces, and API keys stay local on your machine under `~/.horsie`.
+Everything stays local on your machine under `~/.horsie`. Bring your own keys and agent runtimes (BYOK) — no cloud lock-in, no proxy, and no pricing tiers. Built by [BlossomStack](https://horsie.dev).
 
-> **iOS Companion:** Free; source not yet public; not available yet.
+> **iOS Companion:** Free native iOS companion app for reviewing Inbox decisions, Comms, and live sessions on the go (submitted to App Store Review).
 
 ## Try in 30 seconds
 
@@ -19,12 +22,11 @@ No API key required — `DemoProvider` (`demo` / `ti-demo-v1`, **"Demo (Local Of
 
 **Option A — Download the macOS app (Apple Silicon):**
 
-Download `Horsie-v0.1.3-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, remove the quarantine flag, and open `Horsie.app`:
+Official macOS releases are **Developer ID signed and Apple notarized**. Download `Horsie-v0.1.3-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, and open `Horsie.app`:
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 tar -xzf Horsie-v0.1.3-darwin-arm64.tar.gz
-xattr -dr com.apple.quarantine Horsie.app
 open Horsie.app
 ```
 
@@ -35,16 +37,54 @@ git clone https://github.com/blossomstack/horsie.git && cd horsie
 cargo +1.100.0 run --release -p horsie-app --bin horsie
 ```
 
-Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`). See [docs/install.md](docs/install.md) for full verification, Gatekeeper GUI steps, updating, and uninstall instructions, [docs/getting-started.md](docs/getting-started.md) for the Setup Wizard and 3-column desktop tour, and [docs/troubleshooting.md](docs/troubleshooting.md) for common fixes.
+Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie-server -- --no-auth` (listens on `127.0.0.1:7420`). See [docs/install.md](docs/install.md) for checksum verification, updating, and uninstall instructions, [docs/getting-started.md](docs/getting-started.md) for the Setup Wizard and 3-column desktop tour, and [docs/troubleshooting.md](docs/troubleshooting.md) for common fixes.
+
+## Inside the Personal Software Factory
+
+### Human-in-the-Loop Inbox ("For Me")
+
+When an agent needs a decision, approval, or review, it posts a structured question to your cross-space **Inbox** — tap an option or add a note, and the agent resumes with your call.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/inbox.png">
+  <img alt="Horsie User Inbox showing cross-space decisions and structured questions" src="docs/images/inbox-light.png">
+</picture>
+
+### Per-Space Kanban Boards
+
+Track work across `Todo`, `In Progress`, `Review`, and `Done` inside every Space. Maintainer bots and coding sessions read, update, and comment on issues alongside you.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/kanban.png">
+  <img alt="Horsie per-space Kanban board with labeled issues across columns" src="docs/images/kanban-light.png">
+</picture>
+
+### Cross-Space Comms
+
+Coordinate across repos in a shared **Comms** feed where Space Maintainers hand off API changes, docs updates, and release readiness — and you can jump in anytime with `@space` or natural routing.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/comms.png">
+  <img alt="Horsie Comms feed showing inter-space coordination between maintainer bots and the user" src="docs/images/comms-light.png">
+</picture>
+
+### Interactive Pages
+
+Instead of walls of chat markdown, agents publish structured **Pages** with metrics, callouts, decision forms, and contextual Q&A sidebars for release readiness, design reviews, and architecture proposals.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/pages.png">
+  <img alt="Horsie Interactive Page with metrics, callout, ship decision form, and contextual Q&A" src="docs/images/pages-light.png">
+</picture>
 
 ## Highlights
 
-- **Multi-space workbench**: Organize coding sessions, maintainer bots, issues, memory, and plugins into isolated spaces. Each space gets a short ID and its own workspace folder (`~/.horsie/workspaces/<space_id>`).
+- **Isolated Spaces & Maintainer Bots**: Organize coding sessions, Space Maintainer bots, Kanban issues, memory, schedules, and plugins into isolated spaces (`~/.horsie/workspaces/<space_id>`).
+- **Human-in-the-loop by design**: Agents work autonomously on coding sessions and scheduled checks, then surface decisions, approvals, and interactive Pages in your Inbox so you make the calls.
 - **Local-first persistence**: SQLite session index and metadata (`~/.horsie/horsie.db`) paired with append-only JSONL transcripts (`~/.horsie/sessions/<id>.jsonl`).
-- **Bring your own keys & runtimes (BYOK)**: Use direct API providers or local agent CLIs you already run — no proxy or vendor lock-in.
-- **Extensible by design**: Built-in MCP client/bridge, custom skills, subagents, lifecycle hooks, secret handle policies, and scheduled wake-ups.
-- **Headless server included**: Run `horsie-server` standalone over HTTP/SSE with bearer-token auth to drive Horsie remotely (including from the iOS companion).
-- **Native macOS UI**: Fast desktop interface built with GPUI featuring streaming output, collapsible thought/tool groups, interactive `ask_user` question cards, file/image attachments, and clean interruption (`Stop` / `Esc`).
+- **Bring your own keys & runtimes (BYOK)**: Use direct API providers or local agent CLIs you already run (`claude_code`, `agy`, `pi`) — no proxy or vendor lock-in.
+- **Extensible**: Built-in MCP client/bridge, custom skills, subagents, lifecycle hooks, secret handle policies, and cron/interval wake-ups.
+- **Desktop, Web UI, and iOS**: Fast native desktop app built with GPUI, embedded browser Web UI served by `horsie-server`, and a native iOS companion for checking in remotely.
 
 ## Installation
 
@@ -52,13 +92,7 @@ Prefer headless? Run `cargo +1.100.0 run --release -p horsie-server --bin horsie
 
 Download the latest release archive (`Horsie-<tag>-darwin-arm64.tar.gz`) from [GitHub Releases](https://github.com/blossomstack/horsie/releases), extract `Horsie.app`, and move it to `/Applications`.
 
-Because release builds are currently ad-hoc signed (not notarized), remove the Gatekeeper quarantine attribute before launching `Horsie.app` for the first time (or use **System Settings → Privacy & Security → Open Anyway**):
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Horsie.app
-```
-
-Verify downloads against `SHA256SUMS.txt` attached to each release. See [docs/install.md](docs/install.md) for step-by-step instructions.
+Official macOS release builds are **Developer ID signed and Apple notarized**, so `Horsie.app` opens directly without bypassing Gatekeeper. Verify downloads against `SHA256SUMS.txt` attached to each release. See [docs/install.md](docs/install.md) for step-by-step instructions.
 
 ### Headless Server (`horsie-server`)
 
@@ -158,7 +192,7 @@ See [docs/providers.md](docs/providers.md) for setup details, local servers (Oll
 ## Documentation
 
 - [Getting Started](docs/getting-started.md) — Setup Wizard, 3-column Desktop UI, first Space workflow, and opt-in Phone / Remote Access.
-- [Installing Horsie](docs/install.md) — Downloads, SHA-256 verification, macOS Gatekeeper, updating, and uninstalling.
+- [Installing Horsie](docs/install.md) — Downloads, SHA-256 verification, updating, and uninstalling.
 - [Headless Server](docs/server.md) — Running `horsie-server` on Linux/macOS, CLI flags, bearer auth, `GET /api/v1/health`, and the browser Web UI (sign-in, shortcuts, bundling, dev workflow, E2E).
 - [Windows Security](docs/windows-security.md) — Which Git Bash Horsie trusts (Program Files or `git-bash-path`), what the Windows gate blocks, and the remaining risk.
 - [Providers & Runtimes](docs/providers.md) — Anthropic, OpenAI/Ollama/oMLX/llama.cpp, Vertex, Demo, and external CLIs (`claude_code`, `agy`, `pi`).
