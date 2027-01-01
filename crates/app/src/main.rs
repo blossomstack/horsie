@@ -20,6 +20,7 @@ mod state_guards;
 mod stats_view;
 mod system_tray;
 mod timeline;
+mod updater;
 mod usage;
 mod user_inbox;
 

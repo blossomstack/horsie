@@ -255,6 +255,10 @@ pub struct AppSettings {
     /// Per-lane display sort mode keyed by status (`"todo"`, `"in_progress"`, `"review"`, `"done"`).
     #[serde(default)]
     pub kanban_lane_sorts: HashMap<String, KanbanLaneSort>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -267,6 +271,8 @@ impl Default for AppSettings {
             sidebar_collapsed: false,
             server: ServerConnectionConfig::default(),
             kanban_lane_sorts: HashMap::new(),
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -324,6 +330,26 @@ mod tests {
         assert!(!parsed.sidebar_collapsed);
         assert_eq!(parsed.server, ServerConnectionConfig::default());
         assert_eq!(parsed.server.mode, ServerMode::Local);
+        assert!(parsed.auto_check_updates);
+        assert_eq!(parsed.skipped_update_version, None);
+    }
+
+    #[test]
+    fn round_trips_update_preferences() {
+        let dir = temp_dir("updates");
+        let mut settings = AppSettings::default();
+        assert!(settings.auto_check_updates);
+        assert_eq!(settings.skipped_update_version, None);
+
+        settings.auto_check_updates = false;
+        settings.skipped_update_version = Some("0.2.0".to_string());
+        settings.save(&dir).expect("save settings");
+
+        let loaded = AppSettings::load(&dir);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version.as_deref(), Some("0.2.0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

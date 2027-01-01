@@ -304,6 +304,99 @@ jobs:
           name: SHA256SUMS
           path: dist/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Generate latest.json manifest
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+          HORSIE_UPDATE_SIGNING_KEY: ${{ secrets.HORSIE_UPDATE_SIGNING_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          key_file=""
+          msg_file="$(mktemp)"
+          trap 'rm -f "${key_file}" "${msg_file}"' EXIT
+
+          if [[ -n "${HORSIE_UPDATE_SIGNING_KEY}" ]]; then
+            key_file="$(mktemp)"
+            (
+              umask 077
+              printf '%s\n' "${HORSIE_UPDATE_SIGNING_KEY}" > "${key_file}"
+            )
+            chmod 600 "${key_file}"
+          elif [[ "${IS_RELEASE}" == "true" ]]; then
+            echo "error: HORSIE_UPDATE_SIGNING_KEY secret is required for tagged releases" >&2
+            exit 1
+          else
+            echo "::warning::HORSIE_UPDATE_SIGNING_KEY not configured; generating unsigned latest.json for dry-run."
+          fi
+
+          # Canonical Ed25519 signature message: the exact UTF-8 bytes of the lowercase
+          # 64-character hex SHA-256 digest of the downloaded archive (no trailing newline).
+          sign_sha256() {
+            local sha="$1"
+            if [[ -z "${key_file}" ]]; then
+              printf ''
+              return
+            fi
+            printf '%s' "${sha}" > "${msg_file}"
+            openssl pkeyutl -sign -inkey "${key_file}" -rawin -in "${msg_file}" | base64 -w0
+          }
+
+          base_download="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          pub_date="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          platforms='{}'
+
+          add_platform() {
+            local key="$1"
+            local filename="$2"
+            local filepath="dist/${filename}"
+            if [[ ! -f "${filepath}" ]]; then
+              return
+            fi
+            local sha sig url
+            sha="$(sha256sum "${filepath}" | awk '{print $1}')"
+            sig="$(sign_sha256 "${sha}")"
+            url="${base_download}/${filename}"
+            platforms="$(
+              jq -n \
+                --argjson base "${platforms}" \
+                --arg key "${key}" \
+                --arg url "${url}" \
+                --arg sha "${sha}" \
+                --arg sig "${sig}" \
+                '$base + {($key): {url: $url, sha256: $sha, signature: $sig}}'
+            )"
+          }
+
+          add_platform "darwin-aarch64" "Horsie-${TAG}-darwin-arm64.tar.gz"
+          add_platform "linux-x86_64" "Horsie-${TAG}-linux-x86_64.AppImage"
+          add_platform "windows-x86_64" "Horsie-${TAG}-windows-x86_64.exe"
+
+          jq -n \
+            --arg version "${VERSION}" \
+            --arg tag "${TAG}" \
+            --arg pub_date "${pub_date}" \
+            --arg notes "See full release notes on GitHub." \
+            --arg release_url "${release_url}" \
+            --argjson platforms "${platforms}" \
+            '{
+              version: $version,
+              tag: $tag,
+              pub_date: $pub_date,
+              notes: $notes,
+              release_url: $release_url,
+              platforms: $platforms
+            }' > dist/latest.json
+          cat dist/latest.json
+      - name: Upload latest.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: latest-manifest
+          path: dist/latest.json
+          if-no-files-found: error
       - name: Publish GitHub Release
         if: needs.prepare.outputs.is_release == 'true'
         uses: softprops/action-gh-release@v2
