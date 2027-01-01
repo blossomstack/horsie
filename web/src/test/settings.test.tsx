@@ -192,13 +192,43 @@ describe("misc settings helpers", () => {
 
 // ---- SettingsView component ----
 
-function makeFetch(patches: unknown[]) {
+interface MockSpace {
+  id: string;
+  name: string;
+  isRoot?: boolean;
+  workspaceDir: string;
+  tags: string[];
+  computerControlEnabled: boolean;
+  computerControlAllowedApps: string[];
+}
+
+function makeFetch(patches: unknown[], initialSpaces: MockSpace[] = []) {
+  const spacesList: MockSpace[] = initialSpaces.map((s) => ({ ...s }));
   return vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
     const json = (data: unknown, status = 200) =>
       new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
     if (url.endsWith("/api/v1/auth/status")) return json({ authRequired: false, authenticated: true });
-    if (url.endsWith("/api/v1/spaces")) return json({ spaces: [] });
+    if (url.endsWith("/api/v1/health")) {
+      return json({ status: "ok", version: "0.1.0", computerControlSupported: false });
+    }
+    if (url.endsWith("/api/v1/spaces")) {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { name: string; tags?: string[] };
+        const created: MockSpace = {
+          id: `sp-${spacesList.length + 1}`,
+          name: body.name,
+          isRoot: false,
+          workspaceDir: `/tmp/workspaces/${body.name.toLowerCase()}`,
+          tags: body.tags ?? [],
+          computerControlEnabled: false,
+          computerControlAllowedApps: [],
+        };
+        spacesList.push(created);
+        return json(created, 201);
+      }
+      return json({ spaces: spacesList });
+    }
     if (url.endsWith("/api/v1/bots")) return json({ bots: [] });
     if (url.endsWith("/api/v1/sessions")) return json({ sessions: [] });
     if (url.includes("/api/v1/user-inbox")) return json({ openCount: 0, items: [] });
@@ -263,8 +293,8 @@ function RoutedSettings() {
   return <SettingsView spaceId={route.spaceId} tab={route.tab} />;
 }
 
-function renderSettings(patches: unknown[] = []) {
-  const client = new HorsieApiClient({ fetchImpl: makeFetch(patches) });
+function renderSettings(patches: unknown[] = [], spaces: MockSpace[] = []) {
+  const client = new HorsieApiClient({ fetchImpl: makeFetch(patches, spaces) });
   return render(
     <ThemeProvider>
       <RouterProvider initialRoute={{ kind: "comms" }}>
@@ -332,5 +362,101 @@ describe("SettingsView", () => {
     await screen.findByLabelText("Max Subagents per Session");
     fireEvent.click(screen.getAllByRole("button", { name: /Back/ })[0]);
     await waitFor(() => expect(currentRoute).toEqual({ kind: "comms" }));
+  });
+
+  it("renders grouped Desktop-style sidebar sections and left-aligned content without mx-auto", async () => {
+    renderSettings();
+    fireEvent.click(await screen.findByText("open settings"));
+    await screen.findByLabelText("Max Subagents per Session");
+
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    expect(within(nav).getByText("GENERAL")).toBeInTheDocument();
+    expect(within(nav).getByText("WORKSPACE")).toBeInTheDocument();
+    expect(within(nav).getByText("INSIGHTS")).toBeInTheDocument();
+    expect(within(nav).getByText("ADVANCED")).toBeInTheDocument();
+
+    const content = screen.getByTestId("settings-content-container");
+    expect(content.className).not.toContain("mx-auto");
+
+    fireEvent.click(within(nav).getByRole("button", { name: "General" }));
+    await waitFor(() => expect(currentRoute).toEqual({ kind: "settings", tab: "general" }));
+    expect(screen.getByTestId("settings-content-container").className).not.toContain("mx-auto");
+  });
+
+  it("renders Spaces sidebar list, switches spaces with dirty-state guard, and creates a new space", async () => {
+    const spaces: MockSpace[] = [
+      {
+        id: "__root__",
+        name: "Horsie",
+        isRoot: true,
+        workspaceDir: "/tmp/workspaces/root",
+        tags: [],
+        computerControlEnabled: false,
+        computerControlAllowedApps: [],
+      },
+      {
+        id: "sp-alpha",
+        name: "Alpha",
+        isRoot: false,
+        workspaceDir: "/tmp/workspaces/alpha",
+        tags: ["rust"],
+        computerControlEnabled: false,
+        computerControlAllowedApps: [],
+      },
+      {
+        id: "sp-beta",
+        name: "Beta",
+        isRoot: false,
+        workspaceDir: "/tmp/workspaces/beta",
+        tags: [],
+        computerControlEnabled: false,
+        computerControlAllowedApps: [],
+      },
+    ];
+    renderSettings([], spaces);
+    fireEvent.click(await screen.findByText("open settings"));
+    await screen.findByLabelText("Max Subagents per Session");
+
+    const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Spaces" }));
+    await waitFor(() => expect(currentRoute).toEqual({ kind: "settings", tab: "spaces" }));
+
+    const spacesNav = await screen.findByRole("navigation", { name: "Spaces" });
+    const rootBtn = within(spacesNav).getByRole("button", { name: /Horsie/ });
+    const alphaBtn = within(spacesNav).getByRole("button", { name: "Alpha" });
+    const betaBtn = within(spacesNav).getByRole("button", { name: "Beta" });
+
+    expect(within(rootBtn).getByText("HQ")).toBeInTheDocument();
+    expect(alphaBtn).toHaveAttribute("aria-current", "true");
+    expect(screen.getByTestId("spaces-content-container").className).not.toContain("mx-auto");
+
+    // Clean switch to Beta works without prompting.
+    fireEvent.click(betaBtn);
+    await waitFor(() => expect(betaBtn).toHaveAttribute("aria-current", "true"));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Beta");
+
+    // Dirty switch back to Alpha asks before discarding; declining stays on Beta.
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Beta Edited" } });
+    const confirmMock = vi.spyOn(window, "confirm");
+    confirmMock.mockReturnValueOnce(false);
+    fireEvent.click(alphaBtn);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(betaBtn).toHaveAttribute("aria-current", "true");
+
+    // Accepting discard switches to Alpha.
+    confirmMock.mockReturnValueOnce(true);
+    fireEvent.click(alphaBtn);
+    await waitFor(() => expect(alphaBtn).toHaveAttribute("aria-current", "true"));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Alpha");
+
+    // + New Space flow from the Spaces sidebar header.
+    const sidebarAside = spacesNav.closest("aside")!;
+    fireEvent.click(within(sidebarAside).getByRole("button", { name: /New Space/ }));
+    fireEvent.change(await screen.findByLabelText("Space Name"), { target: { value: "Gamma" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Space" }));
+
+    const gammaBtn = await within(spacesNav).findByRole("button", { name: "Gamma" });
+    await waitFor(() => expect(gammaBtn).toHaveAttribute("aria-current", "true"));
+    expect(await screen.findByText('Created space "Gamma".')).toBeInTheDocument();
   });
 });
