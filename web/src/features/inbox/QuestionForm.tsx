@@ -287,7 +287,14 @@ export function QuestionForm({
                       type="button"
                       aria-expanded={draft.otherOpen}
                       disabled={locked}
-                      onClick={() => updateDraft(q.id, { ...draft, otherOpen: !draft.otherOpen })}
+                      // Collapsing discards the text so it isn't sent.
+                      onClick={() =>
+                        updateDraft(q.id, {
+                          ...draft,
+                          otherOpen: !draft.otherOpen,
+                          otherText: draft.otherOpen ? "" : draft.otherText,
+                        })
+                      }
                       className={`${chipBase} ${draft.otherOpen || draft.otherText.trim() ? chipOn : chipIdle}`}
                     >
                       Other…

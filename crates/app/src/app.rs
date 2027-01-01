@@ -10535,11 +10535,18 @@ impl TiApp {
         }
     }
 
+    /// The form for `target`, (re)built when missing or when the item's questions changed
+    /// (a re-posted item).
     fn form_entry(&mut self, target: &FormTarget) -> &mut QuestionForm {
-        if !self.user_inbox.forms.contains_key(target) {
-            let (questions, answers, _) = self
-                .form_context(target)
-                .unwrap_or_else(|| (Vec::new(), Vec::new(), PromptKind::Question));
+        let (questions, answers, _) = self
+            .form_context(target)
+            .unwrap_or_else(|| (Vec::new(), Vec::new(), PromptKind::Question));
+        let stale = self
+            .user_inbox
+            .forms
+            .get(target)
+            .is_none_or(|f| !f.matches(&questions));
+        if stale {
             self.user_inbox
                 .forms
                 .insert(target.clone(), QuestionForm::new(&questions, &answers));
@@ -10557,6 +10564,7 @@ impl TiApp {
         self.user_inbox
             .forms
             .get(target)
+            .filter(|f| f.matches(questions))
             .cloned()
             .unwrap_or_else(|| QuestionForm::new(questions, answers))
     }
@@ -10565,7 +10573,21 @@ impl TiApp {
         if let FormTarget::Inbox(id) = target {
             self.user_inbox.focused_item_id = Some(id.clone());
         }
-        self.user_inbox_focus.focus(window, cx);
+        self.focus_inbox_keys_unless_typing(window, cx);
+    }
+
+    fn inbox_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        gpui::Focusable::focus_handle(self.user_inbox_note_input.read(cx), cx).is_focused(window)
+            || gpui::Focusable::focus_handle(self.user_inbox_question_input.read(cx), cx)
+                .is_focused(window)
+    }
+
+    /// Give the card the keyboard (1–6, Enter) unless the click landed in a text input,
+    /// which focused itself first (this runs in the bubble phase).
+    fn focus_inbox_keys_unless_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inbox_text_input_focused(window, cx) {
+            self.user_inbox_focus.focus(window, cx);
+        }
     }
 
     fn form_toggle_option(
@@ -10595,18 +10617,20 @@ impl TiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open = {
-            let form = self.form_entry(&target);
-            form.focused_question = Some(question_id.clone());
-            let Some(draft) = form.drafts.get_mut(&question_id) else {
-                return;
-            };
-            draft.other_open = !draft.other_open;
-            draft.other_open
+        let Some(open) = self.form_entry(&target).toggle_other(&question_id) else {
+            return;
         };
         if open {
             self.activate_form_other(target, question_id, window, cx);
         } else {
+            // Closing discards the text; unbind the shared input so it isn't written back.
+            let key = Some((target, question_id));
+            if self.user_inbox.active_other == key {
+                self.user_inbox.active_other = None;
+                self.user_inbox.synced_other = None;
+                self.user_inbox_question_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+            }
             cx.notify();
         }
     }
@@ -10700,7 +10724,7 @@ impl TiApp {
         &mut self,
         target: FormTarget,
         final_: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.flush_form_inputs(cx);
@@ -10725,16 +10749,13 @@ impl TiApp {
             }
             FormTarget::ChatApproval(session_id, request_id) => {
                 if let Some(decision) = approval_decision_from_answers(&inputs, note) {
-                    let target = FormTarget::ChatApproval(session_id.clone(), request_id);
-                    // Drop every chat-approval form of this session (older requests too).
+                    // Keep this request's form (choice + deny reason) so a failed submit that
+                    // restores the approval still shows it; drop older requests' forms.
+                    let current = FormTarget::ChatApproval(session_id.clone(), request_id);
                     self.user_inbox.forms.retain(|t, _| {
                         !matches!(t, FormTarget::ChatApproval(sid, _) if *sid == session_id)
+                            || *t == current
                     });
-                    if self.user_inbox.active_note.as_ref() == Some(&target) {
-                        self.user_inbox.active_note = None;
-                        self.user_inbox_note_input
-                            .update(cx, |state, cx| state.set_value("", window, cx));
-                    }
                     self.submit_approval(&session_id, decision, cx);
                 }
             }
@@ -10846,10 +10867,65 @@ impl TiApp {
                     .item(&item_id)
                     .map(|i| i.title.clone())
                     .unwrap_or_default();
-                self.user_inbox
-                    .record_item_error(&item_id, &title, SubmitError::from_client(&err));
+                let error = SubmitError::from_client(&err);
+                let conflict = error == SubmitError::Conflict;
+                self.user_inbox.record_item_error(&item_id, &title, error);
+                if conflict {
+                    self.refresh_user_inbox(cx);
+                }
             }
         }
+        cx.notify();
+    }
+
+    /// Decline an `ask_user` prompt from the inbox (the agent's turn resumes right away,
+    /// as with Decline in the session view). Dismiss alone doesn't answer the turn.
+    fn decline_user_inbox_question(&mut self, item_id: String, request_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            self.user_inbox
+                .record_item_error(&item_id, "", SubmitError::Offline);
+            cx.notify();
+            return;
+        };
+        if !self.user_inbox.submitting_item_ids.insert(item_id.clone()) {
+            return;
+        }
+        self.user_inbox.item_errors.remove(&item_id);
+        let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let _ = tx.send(client.submit_question_answer(&request_id, &payload).await);
+        });
+        let generation = self.server_generation.current();
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.server_generation.is_current(generation) {
+                    return;
+                }
+                app.user_inbox.submitting_item_ids.remove(&item_id);
+                let title = app
+                    .user_inbox
+                    .item(&item_id)
+                    .map(|i| i.title.clone())
+                    .unwrap_or_default();
+                match res {
+                    // Not delivered: answered elsewhere in the meantime.
+                    Ok(Ok(resp)) if !resp.delivered => {
+                        app.user_inbox
+                            .record_item_error(&item_id, &title, SubmitError::Conflict);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        app.user_inbox
+                            .record_item_error(&item_id, &title, SubmitError::from_client(&err));
+                    }
+                    Err(_) => {}
+                }
+                app.refresh_user_inbox(cx);
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -10866,11 +10942,7 @@ impl TiApp {
             return false;
         }
         // Text fields keep their keys (Enter there is handled by the input subscriptions).
-        let note_focused =
-            gpui::Focusable::focus_handle(self.user_inbox_note_input.read(cx), cx).is_focused(window);
-        let other_focused = gpui::Focusable::focus_handle(self.user_inbox_question_input.read(cx), cx)
-            .is_focused(window);
-        if note_focused || other_focused {
+        if self.inbox_text_input_focused(window, cx) {
             return false;
         }
         let Some(target) = target.or_else(|| {
@@ -10883,11 +10955,17 @@ impl TiApp {
         let Some((questions, _, kind)) = self.form_context(&target) else {
             return false;
         };
+        // Keys follow the controls: nothing while offline, submitting or timed out.
+        if self.server_client.is_none() {
+            return false;
+        }
         if let FormTarget::Inbox(id) = &target {
-            if self
-                .user_inbox
-                .item(id)
-                .is_none_or(|i| !matches!(i.status, UserInboxStatus::Open))
+            if self.user_inbox_offline()
+                || self.user_inbox.is_item_locked(id, chrono::Utc::now())
+                || self
+                    .user_inbox
+                    .item(id)
+                    .is_none_or(|i| !matches!(i.status, UserInboxStatus::Open))
             {
                 return false;
             }
@@ -11091,8 +11169,26 @@ impl TiApp {
             PromptKind::Question | PromptKind::Legacy | PromptKind::Approval | PromptKind::AskUser
         );
         if is_open && answerable && !questions.is_empty() {
-            if kind != PromptKind::Legacy {
-                extras.insert(0, dismiss);
+            match (kind, item.pending_question.as_ref()) {
+                // ask_user: Decline answers the waiting turn (Dismiss would leave it blocked).
+                (PromptKind::AskUser, Some(req)) => {
+                    let id = item_id.clone();
+                    let rid = req.id.clone();
+                    extras.insert(
+                        0,
+                        Button::new(SharedString::from(format!("user-inbox-decline-{item_id}")))
+                            .ghost()
+                            .small()
+                            .label("Decline")
+                            .disabled(is_submitting || offline)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decline_user_inbox_question(id.clone(), rid.clone(), cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                (PromptKind::Legacy, _) => {}
+                _ => extras.insert(0, dismiss),
             }
             return self.render_question_form(
                 FormTarget::Inbox(item_id),
@@ -11448,6 +11544,7 @@ impl TiApp {
                                     .ghost()
                                     .xsmall()
                                     .label(format!("Keep “{}”", answer_summary(&saved)))
+                                    .disabled(locked)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.form_entry(&t).keep_saved(&qid);
                                         cx.notify();
@@ -11958,7 +12055,7 @@ impl TiApp {
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 this.user_inbox.focused_item_id = Some(id_focus.clone());
-                                this.user_inbox_focus.focus(window, cx);
+                                this.focus_inbox_keys_unless_typing(window, cx);
                                 cx.notify();
                             }),
                         )
@@ -31271,7 +31368,7 @@ impl TiApp {
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
-                                            this.user_inbox_focus.focus(window, cx);
+                                            this.focus_inbox_keys_unless_typing(window, cx);
                                         }),
                                     )
                                     .on_key_down(cx.listener(

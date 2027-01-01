@@ -56,6 +56,13 @@ export interface QuestionDraft {
 
 export type Drafts = Record<string, QuestionDraft>;
 
+/** Identifies a question set; a re-posted item with other questions remounts its form. */
+export function questionsSignature(questions: UserInboxQuestion[]): string {
+  return questions
+    .map((q) => `${q.id}|${q.multi}|${q.allowOther}|${q.options.map((o) => o.id).join(",")}`)
+    .join(";");
+}
+
 export function savedAnswer(
   answers: UserInboxAnswer[] | undefined,
   questionId: string,

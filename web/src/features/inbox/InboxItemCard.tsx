@@ -14,7 +14,9 @@ import {
   answerUserInboxItem,
   reopenUserInboxItem,
   resolveUserInboxItem,
+  submitQuestionAnswer,
 } from "../../api/inbox";
+import { ApiError } from "../../api";
 import { BotAvatar } from "../../components/BotAvatar";
 import { MarkdownContent } from "../chat/MarkdownContent";
 import { formatRelativeTimestamp } from "../comms/commsUtils";
@@ -29,8 +31,10 @@ import {
 } from "./inboxUtils";
 import { QuestionForm } from "./QuestionForm";
 import {
+  CONFLICT_MESSAGE,
   answerSummary,
   errorMessage,
+  questionsSignature,
   isConflictError,
   isSystemKind,
   promptKind,
@@ -145,7 +149,7 @@ export function InboxItemCard({
   onConflict,
   onOpenLink,
 }: InboxItemCardProps) {
-  const [busy, setBusy] = useState<"ack" | "dismiss" | "reopen" | "done" | null>(null);
+  const [busy, setBusy] = useState<"ack" | "dismiss" | "reopen" | "done" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const kind = promptKind(item);
@@ -210,6 +214,37 @@ export function InboxItemCard({
     >
       {busy === "dismiss" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
       Dismiss
+    </button>
+  );
+
+  const decline = async () => {
+    const req = item.pendingQuestion;
+    if (!req || busy) return;
+    setBusy("decline");
+    setError(null);
+    try {
+      const res = await submitQuestionAnswer(req.id, { selectedOptions: [], declined: true }, api);
+      if (!res.delivered) {
+        handleError(new ApiError(409, "conflict", CONFLICT_MESSAGE), "");
+      } else {
+        onItemUpdated({ ...item, status: "Dismissed" });
+      }
+    } catch (err) {
+      handleError(err, "Failed to decline.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const declineButton = (
+    <button
+      type="button"
+      disabled={Boolean(busy) || offline}
+      onClick={() => void decline()}
+      className={ghostBtn}
+    >
+      {busy === "decline" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+      Decline
     </button>
   );
 
@@ -318,6 +353,7 @@ export function InboxItemCard({
 
       {isOpen && (kind === "question" || kind === "legacy" || system) && questions.length > 0 ? (
         <QuestionForm
+          key={questionsSignature(questions)}
           formId={item.id}
           kind={kind as "question" | "legacy" | "approval" | "askUser"}
           questions={questions}
@@ -327,7 +363,8 @@ export function InboxItemCard({
           onSubmit={(answers, note) => submitAnswers(answers, note)}
           extraActions={
             <>
-              {kind !== "legacy" && dismissButton}
+              {/* ask_user: Decline answers the waiting turn; Dismiss alone would leave it blocked. */}
+              {kind === "askUser" && item.pendingQuestion ? declineButton : kind !== "legacy" && dismissButton}
               {linkButton}
             </>
           }

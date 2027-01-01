@@ -333,6 +333,66 @@ describe("InboxView v2", () => {
     expect(within(card).getByRole("button", { name: /reopen/i })).toBeInTheDocument();
   });
 
+  it("declines an ask_user item from the inbox through the session question endpoint", async () => {
+    const ASK = base({
+      id: "ask-1",
+      title: "Question from agent",
+      dedupKey: "question:q-req",
+      pendingQuestion: {
+        id: "q-req",
+        sessionId: "s-1",
+        toolCallId: "tc",
+        prompt: "Which color?",
+        options: [{ id: "red", label: "Red" }],
+        allowMultiple: false,
+        allowFreeform: true,
+      },
+      questions: [
+        {
+          id: "answer",
+          prompt: "Which color?",
+          multi: false,
+          allowOther: true,
+          options: [{ id: "red", label: "Red" }],
+        },
+      ],
+    });
+    const { calls } = setup([ASK], (call) =>
+      call.url.includes("/questions/")
+        ? new Response(JSON.stringify({ delivered: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        : undefined,
+    );
+    const card = await screen.findByTestId("inbox-item-ask-1");
+    expect(within(card).queryByRole("button", { name: /dismiss/i })).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: /decline/i }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].url).toContain("/api/v1/questions/q-req/answer");
+    expect(calls[0].body).toEqual({ selectedOptions: [], declined: true });
+  });
+
+  it("collapsing Other… discards its text", async () => {
+    const { calls } = setup([MULTI]);
+    const card = await screen.findByTestId("inbox-item-q-1");
+    fireEvent.click(within(card).getByRole("checkbox", { name: /macos/i }));
+    const other = within(card).getByRole("button", { name: /other/i });
+    fireEvent.click(other);
+    fireEvent.change(within(card).getByLabelText(/other answer for targets/i), {
+      target: { value: "FreeBSD" },
+    });
+    fireEvent.click(other);
+    fireEvent.click(within(card).getByRole("button", { name: /^submit$/i }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({
+      answers: [
+        { questionId: "db", optionIds: ["pg"] },
+        { questionId: "targets", optionIds: ["mac"] },
+      ],
+    });
+  });
+
   it("shows the empty state", async () => {
     setup([]);
     expect(await screen.findByText("All caught up")).toBeInTheDocument();

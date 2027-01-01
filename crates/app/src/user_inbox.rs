@@ -206,6 +206,9 @@ pub struct QuestionForm {
     pub note_open: bool,
     /// The question last clicked; digits pick its options.
     pub focused_question: Option<String>,
+    /// The questions this form was built for; a re-posted item with other questions gets a
+    /// fresh form (see [`QuestionForm::matches`]).
+    pub signature: String,
 }
 
 impl QuestionForm {
@@ -217,8 +220,35 @@ impl QuestionForm {
             .collect();
         Self {
             drafts,
+            signature: Self::signature(questions),
             ..Self::default()
         }
+    }
+
+    pub fn signature(questions: &[UserInboxQuestion]) -> String {
+        questions
+            .iter()
+            .map(|q| {
+                let opts: Vec<&str> = q.options.iter().map(|o| o.id.as_str()).collect();
+                format!("{}|{}|{}|{}", q.id, q.multi, q.allow_other, opts.join(","))
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    pub fn matches(&self, questions: &[UserInboxQuestion]) -> bool {
+        self.signature == Self::signature(questions)
+    }
+
+    /// Opens or closes "Other…". Closing discards the typed text so it isn't sent.
+    pub fn toggle_other(&mut self, question_id: &str) -> Option<bool> {
+        self.focused_question = Some(question_id.to_string());
+        let draft = self.drafts.get_mut(question_id)?;
+        draft.other_open = !draft.other_open;
+        if !draft.other_open {
+            draft.other_text.clear();
+        }
+        Some(draft.other_open)
     }
 
     pub fn toggle(&mut self, q: &UserInboxQuestion, option_id: &str) {
@@ -315,7 +345,7 @@ impl QuestionForm {
     pub fn is_deny_selected(&self) -> bool {
         self.drafts
             .get(APPROVAL_QUESTION_ID)
-            .is_some_and(|d| d.option_ids.iter().any(|id| id == "deny"))
+            .is_some_and(|d| d.option_ids.iter().any(|id| id == APPROVAL_OPTION_DENY))
     }
 
     /// The note to send, per the kind's policy (approvals: only with Deny).
@@ -362,18 +392,22 @@ pub fn selection_hint(q: &UserInboxQuestion) -> &'static str {
     }
 }
 
-pub const APPROVAL_QUESTION_ID: &str = "decision";
+pub use horsie_extensions::{
+    APPROVAL_OPTION_ALLOW_ONCE, APPROVAL_OPTION_ALLOW_SESSION, APPROVAL_OPTION_DENY,
+    APPROVAL_QUESTION_ID,
+};
 
-/// The approval question as the server stores it, for the inline chat approval.
+/// The approval question as the server stores it (same ids as
+/// `horsie_extensions::approval_user_inbox_question`), for the inline chat approval.
 pub fn approval_question() -> UserInboxQuestion {
     let opt = |id: &str, label: &str| UserInboxQuestionOption::new(id.to_string(), label.to_string(), None);
     UserInboxQuestion::new(
         APPROVAL_QUESTION_ID.to_string(),
         "Allow this tool call?".to_string(),
         vec![
-            opt("allow_once", "Allow once"),
-            opt("allow_session", "Allow for session"),
-            opt("deny", "Deny"),
+            opt(APPROVAL_OPTION_ALLOW_ONCE, "Allow once"),
+            opt(APPROVAL_OPTION_ALLOW_SESSION, "Allow for session"),
+            opt(APPROVAL_OPTION_DENY, "Deny"),
         ],
         false,
         false,
@@ -392,9 +426,9 @@ pub fn approval_decision_from_answers(
         .option_ids
         .first()?;
     match choice.as_str() {
-        "allow_once" => Some(horsie_core::ApprovalDecision::AllowOnce),
-        "allow_session" => Some(horsie_core::ApprovalDecision::AllowForSession),
-        "deny" => Some(horsie_core::ApprovalDecision::Deny(
+        APPROVAL_OPTION_ALLOW_ONCE => Some(horsie_core::ApprovalDecision::AllowOnce),
+        APPROVAL_OPTION_ALLOW_SESSION => Some(horsie_core::ApprovalDecision::AllowForSession),
+        APPROVAL_OPTION_DENY => Some(horsie_core::ApprovalDecision::Deny(
             note.unwrap_or_else(|| "User denied tool execution".to_string()),
         )),
         _ => None,
@@ -570,29 +604,42 @@ impl UserInboxState {
         }
         let questions = item.questions.clone().unwrap_or_default();
         let answers = item.answers.clone().unwrap_or_default();
-        Some(
-            self.forms
-                .entry(FormTarget::Inbox(item_id.to_string()))
-                .or_insert_with(|| QuestionForm::new(&questions, &answers)),
-        )
+        let form = self
+            .forms
+            .entry(FormTarget::Inbox(item_id.to_string()))
+            .or_insert_with(|| QuestionForm::new(&questions, &answers));
+        if !form.matches(&questions) {
+            *form = QuestionForm::new(&questions, &answers);
+        }
+        Some(form)
     }
 
-    /// The item digits and Enter act on: the focused card if it is still an open question
-    /// item, else the first visible one.
+    /// The item digits and Enter act on: the card the user last clicked, while it is still
+    /// open. No fallback, so a key never acts on an item the user didn't pick (same as web,
+    /// where keys only reach the focused card).
     pub fn keyboard_item_id(&self) -> Option<String> {
-        let answerable = |item: &UserInboxItem| {
-            matches!(item.status, UserInboxStatus::Open)
-                && !matches!(prompt_kind(item), PromptKind::PreV2)
-        };
-        if let Some(id) = self.focused_item_id.as_deref() {
-            if self.item(id).is_some_and(answerable) {
-                return Some(id.to_string());
-            }
-        }
-        self.visible_items()
-            .into_iter()
-            .find(|i| answerable(i))
-            .map(|i| i.id.clone())
+        let id = self.focused_item_id.as_deref()?;
+        self.item(id)
+            .filter(|item| {
+                matches!(item.status, UserInboxStatus::Open)
+                    && !matches!(prompt_kind(item), PromptKind::PreV2)
+            })
+            .map(|_| id.to_string())
+    }
+
+    /// Whether a form is locked (submission in flight or a timed-out approval); keys are
+    /// ignored then, like the disabled controls.
+    pub fn is_item_locked(&self, item_id: &str, now: DateTime<Utc>) -> bool {
+        self.submitting_item_ids.contains(item_id)
+            || self.item(item_id).is_some_and(|item| {
+                item.pending_approval.is_some()
+                    && item
+                        .expires_at
+                        .as_deref()
+                        .and_then(|ts| format_remaining_countdown(ts, now))
+                        .as_deref()
+                        == Some("Timed out")
+            })
     }
 
     /// Records a failed submission: a 409 also sets the view notice.
@@ -1313,8 +1360,8 @@ mod tests {
         b.created_at = "2027-01-01T11:00:00Z".to_string();
         let mut state = UserInboxState::default();
         state.replace_items(vec![a.clone(), b.clone()], 2);
-        // Newest first.
-        assert_eq!(state.keyboard_item_id().as_deref(), Some("b"));
+        // No card picked yet: keys do nothing.
+        assert_eq!(state.keyboard_item_id(), None);
         state.focused_item_id = Some("a".to_string());
         assert_eq!(state.keyboard_item_id().as_deref(), Some("a"));
 
@@ -1324,8 +1371,56 @@ mod tests {
         a_done.status = UserInboxStatus::Done;
         state.replace_items(vec![a_done, b], 1);
         assert!(state.forms.is_empty());
-        assert_eq!(state.keyboard_item_id().as_deref(), Some("b"));
+        // The answered card no longer takes keys, and nothing else is picked for the user.
+        assert_eq!(state.keyboard_item_id(), None);
         assert!(state.form_mut("a").is_none());
+    }
+
+    #[test]
+    fn form_resets_when_questions_change_and_other_collapse_discards_text() {
+        let db = question("db", false, true, &["pg", "sqlite"], None);
+        let mut item = v2_item("a", UserInboxItemType::Question, vec![db.clone()]);
+        let mut state = UserInboxState::default();
+        state.replace_items(vec![item.clone()], 1);
+        state.form_mut("a").unwrap().toggle(&db, "pg");
+
+        // Re-posted with a different question: the stale draft is replaced.
+        let other = question("other", false, false, &["x", "y"], None);
+        item.questions = Some(vec![other.clone()]);
+        state.upsert_item(item);
+        let form = state.form_mut("a").unwrap();
+        assert!(form.drafts.contains_key("other"));
+        assert!(!form.drafts.contains_key("db"));
+
+        let mut form = QuestionForm::new(&[db.clone()], &[]);
+        assert_eq!(form.toggle_other("db"), Some(true));
+        form.drafts.get_mut("db").unwrap().other_text = "FreeBSD".to_string();
+        assert_eq!(form.toggle_other("db"), Some(false));
+        assert!(form.drafts["db"].other_text.is_empty());
+        assert!(form.answer_inputs(&[db]).is_empty());
+    }
+
+    #[test]
+    fn locked_items_ignore_keys_while_submitting_or_timed_out() {
+        let mut item = v2_item("ap", UserInboxItemType::Question, vec![approval_question()]);
+        item.pending_approval = Some(horsie_api::sessions::ApprovalRequest::new(
+            "r1".to_string(),
+            "s1".to_string(),
+            "tc".to_string(),
+            "bash".to_string(),
+            serde_json::json!({"command": "ls"}),
+            String::new(),
+            horsie_api::common::PolicyDecisionSource::Rule,
+        ));
+        item.expires_at = Some("2027-01-01T10:10:00Z".to_string());
+        let mut state = UserInboxState::default();
+        state.replace_items(vec![item], 1);
+        let before = DateTime::parse_from_rfc3339("2027-01-01T10:05:00Z").unwrap().with_timezone(&Utc);
+        let after = DateTime::parse_from_rfc3339("2027-01-01T10:11:00Z").unwrap().with_timezone(&Utc);
+        assert!(!state.is_item_locked("ap", before));
+        assert!(state.is_item_locked("ap", after));
+        state.submitting_item_ids.insert("ap".to_string());
+        assert!(state.is_item_locked("ap", before));
     }
 
     #[test]
