@@ -24247,7 +24247,8 @@ impl TiApp {
         };
         match crate::updater::spawn_swap_and_relaunch(staged, &target_app, &self.data_dir) {
             Ok(()) => {
-                horsie_core::remove_pid_file(&horsie_core::data_dir(), std::process::id());
+                self.flush_drafts_now();
+                horsie_core::remove_pid_file(&self.data_dir, std::process::id());
                 mark_allow_quit();
                 cx.quit();
             }

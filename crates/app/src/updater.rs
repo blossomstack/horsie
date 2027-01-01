@@ -65,6 +65,9 @@ pub const CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAX_TAR_ENTRIES: usize = 50_000;
 
+/// Maximum allowed update download size (512 MiB).
+pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Returns `false` during tests, headless smoke runs, or when explicitly disabled via env/flag.
 pub fn should_run_background_checks() -> bool {
     if cfg!(test) {
@@ -698,11 +701,20 @@ fn validate_tar_stream_for_app<R: Read>(reader: &mut R) -> Result<()> {
             & !511u64;
 
         match typeflag {
-            b'x' | b'g' => {
+            b'x' => {
                 let data = read_bounded_bytes(reader, size, 1024 * 1024)?;
                 skip_bytes(reader, padded_size - size)?;
-                if typeflag == b'x' {
-                    parse_pax_records(&data, &mut pax_next_path, &mut pax_next_linkpath);
+                parse_pax_records(&data, &mut pax_next_path, &mut pax_next_linkpath)?;
+                continue;
+            }
+            b'g' => {
+                let data = read_bounded_bytes(reader, size, 1024 * 1024)?;
+                skip_bytes(reader, padded_size - size)?;
+                let mut global_path = None;
+                let mut global_linkpath = None;
+                parse_pax_records(&data, &mut global_path, &mut global_linkpath)?;
+                if global_path.is_some() || global_linkpath.is_some() {
+                    bail!("disallowed PAX global header setting path or linkpath");
                 }
                 continue;
             }
@@ -838,30 +850,44 @@ fn parse_pax_records(
     data: &[u8],
     path_out: &mut Option<String>,
     linkpath_out: &mut Option<String>,
-) {
-    let text = String::from_utf8_lossy(data);
-    let mut rest = text.as_ref();
+) -> Result<()> {
+    let mut rest = data;
     while !rest.is_empty() {
-        let Some(space_idx) = rest.find(' ') else {
-            break;
+        let Some(space_idx) = rest.iter().position(|&b| b == b' ') else {
+            bail!("malformed PAX record: missing length delimiter");
         };
-        let Ok(len) = rest[..space_idx].parse::<usize>() else {
-            break;
-        };
-        if len == 0 || len > rest.len() {
-            break;
+        let len_str = std::str::from_utf8(&rest[..space_idx])
+            .map_err(|_| anyhow!("malformed PAX record: non-UTF-8 length"))?;
+        let len: usize = len_str
+            .parse()
+            .map_err(|_| anyhow!("malformed PAX record: invalid length '{len_str}'"))?;
+        if len <= space_idx + 1 || len > rest.len() {
+            bail!("malformed PAX record: out-of-bounds length {len}");
         }
-        let record = &rest[space_idx + 1..len];
-        let record = record.strip_suffix('\n').unwrap_or(record);
-        if let Some((k, v)) = record.split_once('=') {
-            match k {
-                "path" => *path_out = Some(v.to_string()),
-                "linkpath" => *linkpath_out = Some(v.to_string()),
+        let mut record = &rest[space_idx + 1..len];
+        if let Some(stripped) = record.strip_suffix(b"\n") {
+            record = stripped;
+        }
+        if let Some(eq_idx) = record.iter().position(|&b| b == b'=') {
+            let key = &record[..eq_idx];
+            let val = &record[eq_idx + 1..];
+            match key {
+                b"path" => {
+                    let s = std::str::from_utf8(val)
+                        .map_err(|_| anyhow!("PAX path record is not valid UTF-8"))?;
+                    *path_out = Some(s.to_string());
+                }
+                b"linkpath" => {
+                    let s = std::str::from_utf8(val)
+                        .map_err(|_| anyhow!("PAX linkpath record is not valid UTF-8"))?;
+                    *linkpath_out = Some(s.to_string());
+                }
                 _ => {}
             }
         }
         rest = &rest[len..];
     }
+    Ok(())
 }
 
 /// Validates that `raw_path` is a safe relative path rooted at `Horsie.app`.
@@ -1191,6 +1217,10 @@ exit 0
 }
 
 /// Builds a POSIX `/bin/sh` script for Linux AppImage atomic swap + relaunch + rollback.
+///
+/// When `relaunch_cmd_override` is `None`, launches the swapped AppImage in the background
+/// with `nohup` and verifies the spawned process is alive; tests may pass `Some("true")` /
+/// `Some("false")` to exercise success and rollback paths deterministically.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn build_linux_appimage_swap_script(
     pid: u32,
@@ -1198,7 +1228,7 @@ pub fn build_linux_appimage_swap_script(
     staged_appimage: &Path,
     staging_dir: &Path,
     log_path: &Path,
-    relaunch_cmd: &str,
+    relaunch_cmd_override: Option<&str>,
 ) -> String {
     let backup = PathBuf::from(format!("{}.prev", target_appimage.display()));
     let target_q = shell_single_quote(&target_appimage.to_string_lossy());
@@ -1206,6 +1236,25 @@ pub fn build_linux_appimage_swap_script(
     let backup_q = shell_single_quote(&backup.to_string_lossy());
     let staging_dir_q = shell_single_quote(&staging_dir.to_string_lossy());
     let log_q = shell_single_quote(&log_path.to_string_lossy());
+
+    let relaunch_block = match relaunch_cmd_override {
+        Some(cmd) => format!(
+            r#"if ! {cmd}; then
+  echo "horsie-updater: failed to relaunch updated AppImage"
+  rollback
+  exit 1
+fi"#
+        ),
+        None => r#"nohup "$TARGET" >/dev/null 2>&1 &
+CHILD_PID=$!
+sleep 0.2
+if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+  echo "horsie-updater: failed to relaunch updated AppImage"
+  rollback
+  exit 1
+fi"#
+        .to_string(),
+    };
 
     format!(
         r#"#!/bin/sh
@@ -1258,11 +1307,7 @@ fi
 
 chmod 0755 "$TARGET" || true
 
-if ! {relaunch_cmd}; then
-  echo "horsie-updater: failed to relaunch updated AppImage"
-  rollback
-  exit 1
-fi
+{relaunch_block}
 
 echo "horsie-updater: update succeeded; cleaning up backup and staging dir"
 rm -f "$BACKUP"
@@ -1298,13 +1343,19 @@ $StagingDir = {staging_dir_q}
 $Log = {log_q}
 
 function Write-Log($msg) {{
-  Add-Content -Path $Log -Value ("[" + (Get-Date).ToUniversalTime().ToString("s") + "Z] horsie-updater: " + $msg)
+  Add-Content -LiteralPath $Log -Value ("[" + (Get-Date).ToUniversalTime().ToString("s") + "Z] horsie-updater: " + $msg)
 }}
 
 Write-Log "waiting for pid $TargetPid to exit"
-try {{
-  Wait-Process -Id $TargetPid -Timeout 60 -ErrorAction SilentlyContinue
-}} catch {{}}
+$proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+if ($null -ne $proc) {{
+  try {{
+    Wait-Process -Id $TargetPid -Timeout 60 -ErrorAction Stop
+  }} catch {{
+    Write-Log "timed out waiting for pid $TargetPid to exit; aborting"
+    exit 1
+  }}
+}}
 
 if (-not (Test-Path -LiteralPath $Staged -PathType Leaf)) {{
   Write-Log "staged binary missing at $Staged; aborting"
@@ -1542,93 +1593,121 @@ where
     std::fs::create_dir_all(&staging_dir)?;
     set_private_dir_permissions(&staging_dir)?;
 
-    let client = build_trusted_http_client(Duration::from_secs(600))?;
-    let resp = client
-        .get(asset_url)
-        .send()
-        .await
-        .context("failed to start update download")?;
-    if !resp.status().is_success() {
-        bail!(
-            "failed to download update archive (HTTP {})",
-            resp.status().as_u16()
-        );
-    }
-    let total = resp.content_length();
-
-    let part_path = staging_dir.join(format!("{asset_name}.part"));
-    let download_path = staging_dir.join(asset_name);
-
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut out_file = tokio::fs::File::create(&part_path)
+    let stage_result = async {
+        let client = build_trusted_http_client(Duration::from_secs(600))?;
+        let resp = client
+            .get(asset_url)
+            .send()
             .await
-            .context("failed to create staged download file")?;
-        let mut stream = resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        let mut last_reported: u64 = 0;
-        on_phase(DownloadPhase::Downloading {
-            downloaded: 0,
-            total,
-        });
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("error while downloading update archive")?;
-            out_file.write_all(&chunk).await?;
-            downloaded += chunk.len() as u64;
-            if downloaded.saturating_sub(last_reported) >= 128 * 1024
-                || total.is_some_and(|t| downloaded >= t)
-            {
-                last_reported = downloaded;
-                on_phase(DownloadPhase::Downloading { downloaded, total });
+            .context("failed to start update download")?;
+        if !resp.status().is_success() {
+            bail!(
+                "failed to download update archive (HTTP {})",
+                resp.status().as_u16()
+            );
+        }
+        let total = resp.content_length();
+        if let Some(len) = total {
+            if len > MAX_UPDATE_DOWNLOAD_BYTES {
+                bail!(
+                    "update archive size ({len} bytes) exceeds maximum allowed ({MAX_UPDATE_DOWNLOAD_BYTES} bytes)"
+                );
             }
         }
-        out_file.flush().await?;
+
+        let part_path = staging_dir.join(format!("{asset_name}.part"));
+        let download_path = staging_dir.join(asset_name);
+
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut out_file = tokio::fs::File::create(&part_path)
+                .await
+                .context("failed to create staged download file")?;
+            let mut stream = resp.bytes_stream();
+            let mut downloaded: u64 = 0;
+            let mut last_reported: u64 = 0;
+            on_phase(DownloadPhase::Downloading {
+                downloaded: 0,
+                total,
+            });
+
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.context("error while downloading update archive")?;
+                downloaded = downloaded
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| anyhow!("update download size overflow"))?;
+                if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+                    bail!(
+                        "update download exceeded maximum allowed size ({MAX_UPDATE_DOWNLOAD_BYTES} bytes)"
+                    );
+                }
+                out_file.write_all(&chunk).await?;
+                if downloaded.saturating_sub(last_reported) >= 128 * 1024
+                    || total.is_some_and(|t| downloaded >= t)
+                {
+                    last_reported = downloaded;
+                    on_phase(DownloadPhase::Downloading { downloaded, total });
+                }
+            }
+            out_file.flush().await?;
+        }
+        std::fs::rename(&part_path, &download_path)?;
+
+        // Verify SHA-256 + Ed25519 signature + platform-specific extraction / defense-in-depth checks.
+        on_phase(DownloadPhase::Verifying);
+        let staging_dir_clone = staging_dir.clone();
+        let download_path_clone = download_path.clone();
+        let staged_path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            let verified_sha = verify_file_sha256(&download_path_clone, &expected_sha256)?;
+            verify_ed25519_signature(&verified_sha, &signature_b64, &pubkey_b64)?;
+
+            #[cfg(target_os = "macos")]
+            {
+                let extract_dir = staging_dir_clone.join("extracted");
+                let app_path = extract_tar_gz_safely(&download_path_clone, &extract_dir)?;
+                let expected_team = expected_team_id_for_current_app();
+                verify_macos_app_signature(&app_path, &expected_team)?;
+                Ok(app_path)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = &staging_dir_clone;
+                std::fs::set_permissions(
+                    &download_path_clone,
+                    std::fs::Permissions::from_mode(0o755),
+                )?;
+                Ok(download_path_clone)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = &staging_dir_clone;
+                Ok(download_path_clone)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                let _ = (&staging_dir_clone, &download_path_clone);
+                bail!("in-place self-update is not supported on this platform")
+            }
+        })
+        .await
+        .context("verification task panicked")??;
+
+        Ok::<PathBuf, anyhow::Error>(staged_path)
     }
-    std::fs::rename(&part_path, &download_path)?;
+    .await;
 
-    // Verify SHA-256 + Ed25519 signature + platform-specific extraction / defense-in-depth checks.
-    on_phase(DownloadPhase::Verifying);
-    let staging_dir_clone = staging_dir.clone();
-    let download_path_clone = download_path.clone();
-    let staged_path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let verified_sha = verify_file_sha256(&download_path_clone, &expected_sha256)?;
-        verify_ed25519_signature(&verified_sha, &signature_b64, &pubkey_b64)?;
-
-        #[cfg(target_os = "macos")]
-        {
-            let extract_dir = staging_dir_clone.join("extracted");
-            let app_path = extract_tar_gz_safely(&download_path_clone, &extract_dir)?;
-            let expected_team = expected_team_id_for_current_app();
-            verify_macos_app_signature(&app_path, &expected_team)?;
-            Ok(app_path)
+    match stage_result {
+        Ok(staged_path) => Ok(StagedUpdate {
+            release: release.clone(),
+            staging_dir,
+            staged_path,
+        }),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            Err(err)
         }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = &staging_dir_clone;
-            std::fs::set_permissions(&download_path_clone, std::fs::Permissions::from_mode(0o755))?;
-            Ok(download_path_clone)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = &staging_dir_clone;
-            Ok(download_path_clone)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = (&staging_dir_clone, &download_path_clone);
-            bail!("in-place self-update is not supported on this platform")
-        }
-    })
-    .await
-    .context("verification task panicked")??;
-
-    Ok(StagedUpdate {
-        release: release.clone(),
-        staging_dir,
-        staged_path,
-    })
+    }
 }
 
 /// Spawns the detached platform swap-and-relaunch helper for a verified [`StagedUpdate`].
@@ -1688,7 +1767,7 @@ pub fn spawn_swap_and_relaunch(
                 &staged.staged_path,
                 &staged.staging_dir,
                 &log_path,
-                r#"nohup "$TARGET" >/dev/null 2>&1 &"#,
+                None,
             );
             let script_path = staged.staging_dir.join("apply-update.sh");
             std::fs::write(&script_path, script)
@@ -2176,6 +2255,49 @@ Sealed Resources version=2 rules=13 files=5
         let outside = build_test_tar_gz(&[("Other.app/Contents/Info.plist", b'0', "", b"x")]);
         let mut decoder = GzDecoder::new(&outside[..]);
         assert!(validate_tar_stream_for_app(&mut decoder).is_err());
+
+        let make_pax_record = |key: &[u8], val: &[u8]| -> Vec<u8> {
+            let body_len = 1 + key.len() + 1 + val.len() + 1; // " " + key + "=" + val + "\n"
+            let mut total = body_len + 1;
+            while total != total.to_string().len() + body_len {
+                total = total.to_string().len() + body_len;
+            }
+            let mut out = format!("{total} ").into_bytes();
+            out.extend_from_slice(key);
+            out.push(b'=');
+            out.extend_from_slice(val);
+            out.push(b'\n');
+            out
+        };
+
+        // PAX extended header with non-UTF-8 in an ignored comment key must NOT panic
+        // and must parse subsequent path record cleanly.
+        let mut pax_ok = make_pax_record(b"comment", b"\xff\xfe");
+        pax_ok.extend_from_slice(&make_pax_record(b"path", b"Horsie.app/Contents/Info.plist"));
+        let non_utf8_comment_tar = build_test_tar_gz(&[
+            ("PaxHeader", b'x', "", &pax_ok),
+            ("Horsie.app/Contents/Info.plist", b'0', "", b"<plist/>"),
+        ]);
+        let mut decoder = GzDecoder::new(&non_utf8_comment_tar[..]);
+        assert!(validate_tar_stream_for_app(&mut decoder).is_ok());
+
+        // PAX extended header with non-UTF-8 in `path=` must fail closed (never panic).
+        let pax_bad_path = make_pax_record(b"path", b"Horsie.app/\xff");
+        let bad_pax_tar = build_test_tar_gz(&[
+            ("PaxHeader", b'x', "", &pax_bad_path),
+            ("Horsie.app/Contents/Info.plist", b'0', "", b"<plist/>"),
+        ]);
+        let mut decoder = GzDecoder::new(&bad_pax_tar[..]);
+        assert!(validate_tar_stream_for_app(&mut decoder).is_err());
+
+        // PAX global header (`g`) setting `path=` must be rejected.
+        let pax_global_path = make_pax_record(b"path", b"../../evil.txt");
+        let global_pax_tar = build_test_tar_gz(&[
+            ("GlobalHeader", b'g', "", &pax_global_path),
+            ("Horsie.app/Contents/Info.plist", b'0', "", b"<plist/>"),
+        ]);
+        let mut decoder = GzDecoder::new(&global_pax_tar[..]);
+        assert!(validate_tar_stream_for_app(&mut decoder).is_err());
     }
 
     #[test]
@@ -2268,7 +2390,7 @@ Sealed Resources version=2 rules=13 files=5
             &appimage_staged,
             &appimage_staging,
             &dir.join("updater-linux.log"),
-            "true",
+            Some("true"),
         );
         let linux_script_path = dir.join("swap-linux.sh");
         std::fs::write(&linux_script_path, linux_script).unwrap();
@@ -2280,6 +2402,47 @@ Sealed Resources version=2 rules=13 files=5
         assert_eq!(
             std::fs::read_to_string(&appimage_target).unwrap(),
             "new-appimage"
+        );
+
+        // 3. Syntax-check (`sh -n`) both production macOS and Linux swap scripts!
+        let prod_macos_script = build_macos_swap_script(
+            dead_pid,
+            &target,
+            &staged,
+            &staging,
+            &log,
+            r#"open -n "$TARGET""#,
+        );
+        let prod_macos_path = dir.join("prod-macos.sh");
+        std::fs::write(&prod_macos_path, prod_macos_script).unwrap();
+        assert!(
+            std::process::Command::new("/bin/sh")
+                .args(["-n"])
+                .arg(&prod_macos_path)
+                .status()
+                .unwrap()
+                .success(),
+            "production macOS swap script must pass sh -n"
+        );
+
+        let prod_linux_script = build_linux_appimage_swap_script(
+            dead_pid,
+            &appimage_target,
+            &appimage_staged,
+            &appimage_staging,
+            &dir.join("updater-linux.log"),
+            None,
+        );
+        let prod_linux_path = dir.join("prod-linux.sh");
+        std::fs::write(&prod_linux_path, prod_linux_script).unwrap();
+        assert!(
+            std::process::Command::new("/bin/sh")
+                .args(["-n"])
+                .arg(&prod_linux_path)
+                .status()
+                .unwrap()
+                .success(),
+            "production Linux AppImage swap script must pass sh -n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
