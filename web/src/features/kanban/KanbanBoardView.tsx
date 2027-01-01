@@ -28,10 +28,16 @@ import {
   applyOptimisticMove,
   applySseIssueDeleted,
   applySseIssueUpdated,
+  DEFAULT_LANE_SORT,
   filterBoardItems,
   groupByColumn,
   KANBAN_COLUMNS,
+  LANE_SORT_STORAGE_KEY,
+  loadLaneSorts,
   mergeSpaceLabels,
+  saveLaneSorts,
+  type LaneSortMap,
+  type LaneSortMode,
 } from "./boardLogic";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
 import { KanbanColumn, type DragDropTarget } from "./KanbanColumn";
@@ -64,6 +70,9 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
   const [query, setQuery] = useState("");
   const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
   const [labelMatch, setLabelMatch] = useState<LabelMatchMode>("any");
+
+  // Per-lane display-only sort state (persisted in localStorage)
+  const [laneSorts, setLaneSorts] = useState<LaneSortMap>(() => loadLaneSorts());
 
   // Drag-and-drop state
   const [draggingIssueId, setDraggingIssueId] = useState<string | null>(null);
@@ -232,13 +241,36 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
     });
   }, [subscribeToEvents, spaceId, fetchBoard, fetchDetail, navigate]);
 
+  // Sync per-lane sort settings across tabs
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === LANE_SORT_STORAGE_KEY || e.key === null) {
+        setLaneSorts(loadLaneSorts());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  const handleChangeLaneSort = useCallback((status: IssueStatus, mode: LaneSortMode) => {
+    setLaneSorts((prev) => {
+      if (prev[status] === mode) return prev;
+      const next: LaneSortMap = { ...prev, [status]: mode };
+      saveLaneSorts(next);
+      return next;
+    });
+  }, []);
+
   // Filtered & grouped columns
   const filteredItems = useMemo(
     () => filterBoardItems(items, { q: query, labels: selectedLabels, labelMatch }),
     [items, query, selectedLabels, labelMatch],
   );
 
-  const columnsByStatus = useMemo(() => groupByColumn(filteredItems), [filteredItems]);
+  const columnsByStatus = useMemo(
+    () => groupByColumn(filteredItems, laneSorts),
+    [filteredItems, laneSorts],
+  );
   const hasActiveFilter = query.trim().length > 0 || selectedLabels.length > 0;
 
   // Navigation helpers
@@ -356,6 +388,11 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
     [],
   );
 
+  const getIssueStatusById = useCallback((id: string): IssueStatus | null => {
+    const found = itemsRef.current.find((it) => it.issue.id === id);
+    return found ? found.issue.status : null;
+  }, []);
+
   const handleDragOverCard = useCallback(
     (
       e: React.DragEvent<HTMLDivElement>,
@@ -363,10 +400,32 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
       overIssueId: string,
       cardIndex: number,
     ) => {
-      e.preventDefault();
       e.stopPropagation();
-      e.dataTransfer.dropEffect = "move";
       const draggedId = draggingIssueId || e.dataTransfer.getData("text/plain");
+      const sourceStatus = draggedId ? getIssueStatusById(draggedId) : null;
+      const isManualPriority = laneSorts[colStatus] === DEFAULT_LANE_SORT;
+
+      // Disable within-lane reordering when this lane is not sorted by manual priority
+      if (!isManualPriority && sourceStatus === colStatus) {
+        e.dataTransfer.dropEffect = "none";
+        setDropTarget((prev) => (prev?.status === colStatus ? null : prev));
+        return;
+      }
+
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+
+      // Cross-lane drag into a custom-sorted lane: highlight column without a misleading card insertion line
+      if (!isManualPriority) {
+        const colLen = columnsByStatus[colStatus].length;
+        setDropTarget((prev) =>
+          prev && prev.status === colStatus && !prev.overIssueId
+            ? prev
+            : { status: colStatus, index: colLen },
+        );
+        return;
+      }
+
       if (!draggedId || draggedId === overIssueId) {
         setDropTarget({ status: colStatus, index: cardIndex });
         return;
@@ -382,7 +441,7 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
         position: pos,
       });
     },
-    [draggingIssueId, computeCardInsertionIndex],
+    [draggingIssueId, getIssueStatusById, laneSorts, columnsByStatus, computeCardInsertionIndex],
   );
 
   const handleDropOnCard = useCallback(
@@ -397,7 +456,19 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
       const draggedId = draggingIssueId || e.dataTransfer.getData("text/plain");
       setDraggingIssueId(null);
       setDropTarget(null);
-      if (!draggedId || draggedId === overIssueId) return;
+      if (!draggedId) return;
+
+      const sourceStatus = getIssueStatusById(draggedId);
+      const isManualPriority = laneSorts[colStatus] === DEFAULT_LANE_SORT;
+
+      if (!isManualPriority) {
+        // Never reorder within a custom-sorted lane; cross-lane drops move status cleanly without overwriting priorities
+        if (sourceStatus === colStatus) return;
+        void performOptimisticMove(draggedId, colStatus, undefined);
+        return;
+      }
+
+      if (draggedId === overIssueId) return;
 
       const rect = e.currentTarget.getBoundingClientRect();
       const pos: "before" | "after" =
@@ -405,11 +476,21 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
       const insertIdx = computeCardInsertionIndex(draggedId, colStatus, overIssueId, pos);
       void performOptimisticMove(draggedId, colStatus, insertIdx);
     },
-    [draggingIssueId, computeCardInsertionIndex, performOptimisticMove],
+    [draggingIssueId, getIssueStatusById, laneSorts, computeCardInsertionIndex, performOptimisticMove],
   );
 
   const handleDragOverColumn = useCallback(
     (e: React.DragEvent<HTMLElement>, colStatus: IssueStatus) => {
+      const draggedId = draggingIssueId || e.dataTransfer.getData("text/plain");
+      const sourceStatus = draggedId ? getIssueStatusById(draggedId) : null;
+      const isManualPriority = laneSorts[colStatus] === DEFAULT_LANE_SORT;
+
+      if (!isManualPriority && sourceStatus === colStatus) {
+        e.dataTransfer.dropEffect = "none";
+        setDropTarget((prev) => (prev?.status === colStatus ? null : prev));
+        return;
+      }
+
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       const colLen = columnsByStatus[colStatus].length;
@@ -419,7 +500,7 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
           : { status: colStatus, index: colLen },
       );
     },
-    [columnsByStatus],
+    [draggingIssueId, getIssueStatusById, laneSorts, columnsByStatus],
   );
 
   const handleDropOnColumn = useCallback(
@@ -429,9 +510,15 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
       setDraggingIssueId(null);
       setDropTarget(null);
       if (!draggedId) return;
+
+      const sourceStatus = getIssueStatusById(draggedId);
+      if (laneSorts[colStatus] !== DEFAULT_LANE_SORT && sourceStatus === colStatus) {
+        return;
+      }
+
       void performOptimisticMove(draggedId, colStatus, undefined);
     },
-    [draggingIssueId, performOptimisticMove],
+    [draggingIssueId, getIssueStatusById, laneSorts, performOptimisticMove],
   );
 
   // Detail mutations
@@ -636,6 +723,8 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
               key={column.status}
               column={column}
               items={columnsByStatus[column.status]}
+              sortMode={laneSorts[column.status]}
+              onSortModeChange={handleChangeLaneSort}
               hasActiveFilter={hasActiveFilter}
               selectedIssueId={detail?.issue.id ?? issueId}
               draggingIssueId={draggingIssueId}

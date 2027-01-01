@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HorsieApiClient, HorsieEventStream, type SseListener, type SseStreamEvent } from "../api";
 import type { BoardIssueItem, Issue, IssueComment, IssueLabel } from "../api/issues";
 import { KanbanBoardView } from "../features/kanban";
@@ -8,8 +8,12 @@ import {
   applyOptimisticMove,
   applySseIssueDeleted,
   applySseIssueUpdated,
+  compareIssuesForSort,
   filterBoardItems,
   groupByColumn,
+  LANE_SORT_STORAGE_KEY,
+  loadLaneSorts,
+  saveLaneSorts,
 } from "../features/kanban/boardLogic";
 import { MarkdownRenderer } from "../features/kanban/MarkdownRenderer";
 import { AppStoreProvider, RouterProvider, useRouter } from "../state";
@@ -269,33 +273,44 @@ interface MockBoardOptions {
   failMove?: boolean;
   failComment?: boolean;
   failPatch?: boolean;
+  initialIssues?: Issue[];
   onCommentPost?: (comment: IssueComment) => Promise<void>;
 }
 
 function createBoardMockFetch(options: MockBoardOptions = {}) {
-  const { hasBot = true, failMove = false, failComment = false, failPatch = false, onCommentPost } =
-    options;
+  const {
+    hasBot = true,
+    failMove = false,
+    failComment = false,
+    failPatch = false,
+    initialIssues,
+    onCommentPost,
+  } = options;
   let nextNum = 3;
-  const issues: Issue[] = [
-    makeIssue({
-      id: "iss-1",
-      number: 1,
-      title: "Build Kanban board",
-      description: "Initial **markdown** description",
-      status: "Todo",
-      position: 0,
-      labels: [LABEL_UI],
-    }),
-    makeIssue({
-      id: "iss-2",
-      number: 2,
-      title: "Add keyboard shortcuts",
-      description: "",
-      status: "InProgress",
-      position: 0,
-      labels: [LABEL_BUG],
-    }),
-  ];
+  const issues: Issue[] = initialIssues
+    ? initialIssues.map((iss) => ({ ...iss }))
+    : [
+        makeIssue({
+          id: "iss-1",
+          number: 1,
+          title: "Build Kanban board",
+          description: "Initial **markdown** description",
+          status: "Todo",
+          position: 0,
+          labels: [LABEL_UI],
+        }),
+        makeIssue({
+          id: "iss-2",
+          number: 2,
+          title: "Add keyboard shortcuts",
+          description: "",
+          status: "InProgress",
+          position: 0,
+          labels: [LABEL_BUG],
+        }),
+      ];
+  const moveCalls: Array<{ id: string; status: Issue["status"]; position?: number }> = [];
+  const reorderCalls: Array<{ id: string; position: number }> = [];
   const commentsByIssue: Record<string, IssueComment[]> = {
     "iss-1": [
       {
@@ -420,11 +435,23 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
       }
       const id = url.split("/issues/")[1].split("/move")[0];
       const body = JSON.parse(String(init?.body ?? "{}")) as { status: Issue["status"]; position?: number };
+      moveCalls.push({ id, status: body.status, position: body.position });
       const found = issues.find((i) => i.id === id);
       if (found) {
         found.status = body.status;
         if (body.position !== undefined) found.position = body.position;
-        return json(found);
+        return json({ ...found });
+      }
+      return json({ code: "not_found", message: "not found" }, 404);
+    }
+    if (url.includes("/reorder") && method === "POST") {
+      const id = url.split("/issues/")[1].split("/reorder")[0];
+      const body = JSON.parse(String(init?.body ?? "{}")) as { position: number };
+      reorderCalls.push({ id, position: body.position });
+      const found = issues.find((i) => i.id === id);
+      if (found) {
+        found.position = body.position;
+        return json({ ...found });
       }
       return json({ code: "not_found", message: "not found" }, 404);
     }
@@ -484,7 +511,7 @@ function createBoardMockFetch(options: MockBoardOptions = {}) {
     return json({ ok: true });
   });
 
-  return { fetchMock, sentMessages, issues };
+  return { fetchMock, sentMessages, issues, moveCalls, reorderCalls };
 }
 
 function RoutedKanbanBoard() {
@@ -494,7 +521,7 @@ function RoutedKanbanBoard() {
 }
 
 function renderBoard(options: MockBoardOptions = {}, initialIssueId?: string) {
-  const { fetchMock, sentMessages, issues } = createBoardMockFetch(options);
+  const { fetchMock, sentMessages, issues, moveCalls, reorderCalls } = createBoardMockFetch(options);
   const client = new HorsieApiClient({ fetchImpl: fetchMock });
   const stream = new TestEventStream();
   const utils = render(
@@ -506,7 +533,7 @@ function renderBoard(options: MockBoardOptions = {}, initialIssueId?: string) {
       </AppStoreProvider>
     </RouterProvider>,
   );
-  return { ...utils, fetchMock, sentMessages, issues, stream };
+  return { ...utils, fetchMock, sentMessages, issues, moveCalls, reorderCalls, stream };
 }
 
 describe("KanbanBoardView component", () => {
@@ -718,5 +745,463 @@ describe("KanbanBoardView component", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("issue-detail-drawer")).not.toBeInTheDocument();
     });
+  });
+});
+
+describe("boardLogic: per-lane sorting & localStorage persistence", () => {
+  const sampleItems: BoardIssueItem[] = [
+    makeItem({
+      id: "a",
+      number: 10,
+      title: "Alpha",
+      status: "Todo",
+      position: 2,
+      createdAt: "2026-01-03T10:00:00Z",
+      updatedAt: "2026-01-05T10:00:00Z",
+    }),
+    makeItem({
+      id: "b",
+      number: 5,
+      title: "Beta",
+      status: "Todo",
+      position: 0,
+      createdAt: "2026-01-01T10:00:00Z",
+      updatedAt: "2026-01-06T10:00:00Z",
+    }),
+    makeItem({
+      id: "c",
+      number: 20,
+      title: "Gamma",
+      status: "Todo",
+      position: 1,
+      createdAt: "2026-01-03T10:00:00Z",
+      updatedAt: "2026-01-06T10:00:00Z",
+    }),
+  ];
+
+  it("sorts deterministically for every LaneSortMode without mutating positions", () => {
+    const originalPositions = sampleItems.map((it) => it.issue.position);
+
+    const byMode = (mode: Parameters<typeof compareIssuesForSort>[2]) =>
+      sampleItems
+        .slice()
+        .sort((x, y) => compareIssuesForSort(x, y, mode))
+        .map((it) => it.issue.number);
+
+    expect(byMode("priority")).toEqual([5, 20, 10]);
+    // updatedAt ties (2026-01-06) break by number DESC -> 20 before 5
+    expect(byMode("updated_desc")).toEqual([20, 5, 10]);
+    // createdAt ties (2026-01-03) break by number DESC -> 20 before 10
+    expect(byMode("created_desc")).toEqual([20, 10, 5]);
+    // createdAt ties (2026-01-03) break by number ASC -> 10 before 20
+    expect(byMode("created_asc")).toEqual([5, 10, 20]);
+    expect(byMode("number_desc")).toEqual([20, 10, 5]);
+    expect(byMode("number_asc")).toEqual([5, 10, 20]);
+
+    // Positions remain untouched
+    expect(sampleItems.map((it) => it.issue.position)).toEqual(originalPositions);
+  });
+
+  it("sorts each lane independently via groupByColumn", () => {
+    const items: BoardIssueItem[] = [
+      makeItem({
+        id: "t-1",
+        number: 1,
+        title: "Todo low pos",
+        status: "Todo",
+        position: 0,
+        updatedAt: "2026-01-01T00:00:00Z",
+      }),
+      makeItem({
+        id: "t-2",
+        number: 2,
+        title: "Todo higher pos but newer",
+        status: "Todo",
+        position: 1,
+        updatedAt: "2026-01-09T00:00:00Z",
+      }),
+      makeItem({
+        id: "d-1",
+        number: 3,
+        title: "Done older",
+        status: "Done",
+        position: 0,
+        updatedAt: "2026-01-02T00:00:00Z",
+      }),
+      makeItem({
+        id: "d-2",
+        number: 4,
+        title: "Done recently updated",
+        status: "Done",
+        position: 1,
+        updatedAt: "2026-01-10T00:00:00Z",
+      }),
+    ];
+
+    const grouped = groupByColumn(items, { Todo: "priority", Done: "updated_desc" });
+    expect(grouped.Todo.map((i) => i.issue.id)).toEqual(["t-1", "t-2"]);
+    expect(grouped.Done.map((i) => i.issue.id)).toEqual(["d-2", "d-1"]);
+  });
+
+  it("persists, validates, and safely handles storage failures for lane sort settings", () => {
+    const map = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+    };
+
+    saveLaneSorts({ Done: "updated_desc", Review: "number_desc" }, fakeStorage);
+    expect(loadLaneSorts(fakeStorage)).toEqual({
+      Todo: "priority",
+      InProgress: "priority",
+      Review: "number_desc",
+      Done: "updated_desc",
+    });
+
+    // Invalid sort modes and unknown keys fall back to "priority"
+    map.set(
+      LANE_SORT_STORAGE_KEY,
+      JSON.stringify({
+        Todo: "invalid_mode",
+        Done: "created_desc",
+        UnknownLane: "number_asc",
+      }),
+    );
+    expect(loadLaneSorts(fakeStorage)).toEqual({
+      Todo: "priority",
+      InProgress: "priority",
+      Review: "priority",
+      Done: "created_desc",
+    });
+
+    // Malformed JSON and non-object JSON fall back safely
+    map.set(LANE_SORT_STORAGE_KEY, "{not-valid-json");
+    expect(loadLaneSorts(fakeStorage)).toEqual({
+      Todo: "priority",
+      InProgress: "priority",
+      Review: "priority",
+      Done: "priority",
+    });
+    map.set(LANE_SORT_STORAGE_KEY, JSON.stringify(["updated_desc"]));
+    expect(loadLaneSorts(fakeStorage)).toEqual({
+      Todo: "priority",
+      InProgress: "priority",
+      Review: "priority",
+      Done: "priority",
+    });
+
+    // SSR (null storage) and private-mode throwing storage never throw
+    expect(loadLaneSorts(null)).toEqual({
+      Todo: "priority",
+      InProgress: "priority",
+      Review: "priority",
+      Done: "priority",
+    });
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    expect(() => saveLaneSorts({ Done: "updated_desc" }, throwingStorage)).not.toThrow();
+    expect(loadLaneSorts(throwingStorage)).toEqual({
+      Todo: "priority",
+      InProgress: "priority",
+      Review: "priority",
+      Done: "priority",
+    });
+  });
+});
+
+describe("KanbanBoardView: per-lane sorting", () => {
+  beforeEach(() => {
+    window.localStorage.removeItem(LANE_SORT_STORAGE_KEY);
+  });
+
+  afterEach(() => {
+    window.localStorage.removeItem(LANE_SORT_STORAGE_KEY);
+  });
+
+  function getCardNumbersInColumn(status: Issue["status"]): string[] {
+    const col = screen.getByTestId(`kanban-col-${status}`);
+    return Array.from(col.querySelectorAll("[data-testid^='kanban-card-']")).map(
+      (el) => el.getAttribute("data-testid") ?? "",
+    );
+  }
+
+  function makeMultiLaneIssues(): Issue[] {
+    return [
+      makeIssue({
+        id: "t-1",
+        number: 10,
+        title: "Todo top priority",
+        status: "Todo",
+        position: 0,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      }),
+      makeIssue({
+        id: "t-2",
+        number: 30,
+        title: "Todo second priority",
+        status: "Todo",
+        position: 1,
+        createdAt: "2026-01-02T00:00:00Z",
+        updatedAt: "2026-01-05T00:00:00Z",
+      }),
+      makeIssue({
+        id: "p-1",
+        number: 20,
+        title: "In progress task",
+        status: "InProgress",
+        position: 0,
+        createdAt: "2026-01-03T00:00:00Z",
+        updatedAt: "2026-01-03T00:00:00Z",
+      }),
+      makeIssue({
+        id: "d-1",
+        number: 1,
+        title: "Done older update",
+        status: "Done",
+        position: 0,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-02T00:00:00Z",
+      }),
+      makeIssue({
+        id: "d-2",
+        number: 2,
+        title: "Done newest update",
+        status: "Done",
+        position: 1,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-10T00:00:00Z",
+      }),
+    ];
+  }
+
+  it("sorts lanes independently, highlights active non-default sort, closes menu on Escape/outside click, and never calls move/reorder APIs", async () => {
+    const { moveCalls, reorderCalls, issues } = renderBoard({
+      initialIssues: makeMultiLaneIssues(),
+    });
+
+    await screen.findByText("Todo top priority");
+    expect(getCardNumbersInColumn("Todo")).toEqual(["kanban-card-10", "kanban-card-30"]);
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-1", "kanban-card-2"]);
+
+    // Open Done sort menu
+    const doneSortBtn = screen.getByLabelText("Sort Done issues");
+    fireEvent.click(doneSortBtn);
+    const doneMenu = screen.getByTestId("kanban-col-sort-menu-Done");
+    expect(within(doneMenu).getAllByRole("menuitemradio")).toHaveLength(6);
+    expect(
+      within(doneMenu).getByRole("menuitemradio", { name: "Priority (Manual)" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    // Select Recently Updated for Done
+    fireEvent.click(within(doneMenu).getByRole("menuitemradio", { name: "Recently Updated" }));
+
+    // Menu closes on selection
+    expect(screen.queryByTestId("kanban-col-sort-menu-Done")).not.toBeInTheDocument();
+
+    // Done re-orders by updatedAt DESC while Todo stays in Priority order
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-2", "kanban-card-1"]);
+    expect(getCardNumbersInColumn("Todo")).toEqual(["kanban-card-10", "kanban-card-30"]);
+
+    // Active indicator shown on Done, not on Todo
+    expect(screen.getByTestId("kanban-col-sort-active-Done")).toBeInTheDocument();
+    expect(screen.queryByTestId("kanban-col-sort-active-Todo")).not.toBeInTheDocument();
+
+    // Re-open Done sort menu to check hint & Escape close
+    fireEvent.click(doneSortBtn);
+    expect(screen.getByText("Switch to Priority to reorder")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("kanban-col-sort-menu-Done")).not.toBeInTheDocument();
+
+    // Re-open and close on outside click
+    fireEvent.click(doneSortBtn);
+    expect(screen.getByTestId("kanban-col-sort-menu-Done")).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByTestId("kanban-col-sort-menu-Done")).not.toBeInTheDocument();
+
+    // Strictly display-only: zero server move/reorder calls and unchanged positions
+    expect(moveCalls).toHaveLength(0);
+    expect(reorderCalls).toHaveLength(0);
+    expect(issues.find((i) => i.id === "d-1")?.position).toBe(0);
+    expect(issues.find((i) => i.id === "d-2")?.position).toBe(1);
+  });
+
+  it("remembers per-lane sort settings across remount via localStorage", async () => {
+    const first = renderBoard({ initialIssues: makeMultiLaneIssues() });
+    await screen.findByText("Todo top priority");
+
+    fireEvent.click(screen.getByLabelText("Sort Done issues"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Recently Updated" }));
+
+    fireEvent.click(screen.getByLabelText("Sort Todo issues"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Issue # (High → Low)" }));
+
+    expect(getCardNumbersInColumn("Todo")).toEqual(["kanban-card-30", "kanban-card-10"]);
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-2", "kanban-card-1"]);
+
+    const stored = JSON.parse(window.localStorage.getItem(LANE_SORT_STORAGE_KEY) ?? "{}");
+    expect(stored.Todo).toBe("number_desc");
+    expect(stored.Done).toBe("updated_desc");
+
+    first.unmount();
+
+    // Remount fresh board -> remembered sorts apply immediately
+    renderBoard({ initialIssues: makeMultiLaneIssues() });
+    await screen.findByText("Todo top priority");
+
+    expect(getCardNumbersInColumn("Todo")).toEqual(["kanban-card-30", "kanban-card-10"]);
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-2", "kanban-card-1"]);
+    expect(screen.getByTestId("kanban-col-sort-Todo")).toHaveAttribute("data-sort-mode", "number_desc");
+    expect(screen.getByTestId("kanban-col-sort-Done")).toHaveAttribute("data-sort-mode", "updated_desc");
+  });
+
+  it("disables within-lane drag-reorder when sort !== priority while still allowing cross-lane moves", async () => {
+    const { moveCalls, reorderCalls } = renderBoard({ initialIssues: makeMultiLaneIssues() });
+    await screen.findByText("Todo top priority");
+
+    // Sort Todo by Issue # (High → Low) so #30 is above #10
+    fireEvent.click(screen.getByLabelText("Sort Todo issues"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Issue # (High → Low)" }));
+    expect(getCardNumbersInColumn("Todo")).toEqual(["kanban-card-30", "kanban-card-10"]);
+
+    const makeDataTransfer = (id: string) => ({
+      effectAllowed: "move",
+      dropEffect: "move",
+      setData: vi.fn(),
+      getData: () => id,
+    });
+
+    // 1) Within-lane drag in custom-sorted Todo must be ignored (no reorder, no move)
+    const card30 = screen.getByTestId("kanban-card-30");
+    const card10 = screen.getByTestId("kanban-card-10");
+    const todoCol = screen.getByTestId("kanban-col-Todo");
+    const dtSameLane = makeDataTransfer("t-2");
+
+    fireEvent.dragStart(card30, { dataTransfer: dtSameLane });
+    fireEvent.dragOver(card10, { dataTransfer: dtSameLane, clientY: 100 });
+    fireEvent.drop(card10, { dataTransfer: dtSameLane, clientY: 100 });
+    fireEvent.dragOver(todoCol, { dataTransfer: dtSameLane });
+    fireEvent.drop(todoCol, { dataTransfer: dtSameLane });
+    fireEvent.dragEnd(card30);
+
+    expect(reorderCalls).toHaveLength(0);
+    expect(moveCalls).toHaveLength(0);
+
+    // 2) Cross-lane drag from InProgress (#20) into custom-sorted Todo MUST move status cleanly
+    const card20 = screen.getByTestId("kanban-card-20");
+    const dtCrossLane = makeDataTransfer("p-1");
+
+    fireEvent.dragStart(card20, { dataTransfer: dtCrossLane });
+    fireEvent.dragOver(card30, { dataTransfer: dtCrossLane, clientY: 0 });
+    fireEvent.drop(card30, { dataTransfer: dtCrossLane, clientY: 0 });
+    fireEvent.dragEnd(card20);
+
+    await waitFor(() => {
+      expect(moveCalls).toHaveLength(1);
+    });
+    // Appends to end of Todo manual positions (index 2) without rewriting #10 or #30 priorities
+    expect(moveCalls[0]).toEqual({ id: "p-1", status: "Todo", position: 2 });
+    expect(reorderCalls).toHaveLength(0);
+    // Display order in Todo follows number_desc: #30, #20, #10
+    expect(getCardNumbersInColumn("Todo")).toEqual([
+      "kanban-card-30",
+      "kanban-card-20",
+      "kanban-card-10",
+    ]);
+
+    // 3) Switching Todo back to Priority re-enables within-lane drag reorder
+    fireEvent.click(screen.getByLabelText("Sort Todo issues"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Priority (Manual)" }));
+    expect(getCardNumbersInColumn("Todo")).toEqual([
+      "kanban-card-10",
+      "kanban-card-30",
+      "kanban-card-20",
+    ]);
+
+    const dtPriority = makeDataTransfer("t-1");
+    const topCard = screen.getByTestId("kanban-card-10");
+    const bottomCard = screen.getByTestId("kanban-card-20");
+    fireEvent.dragStart(topCard, { dataTransfer: dtPriority });
+    fireEvent.dragOver(bottomCard, { dataTransfer: dtPriority, clientY: 100 });
+    fireEvent.drop(bottomCard, { dataTransfer: dtPriority, clientY: 100 });
+    fireEvent.dragEnd(topCard);
+
+    await waitFor(() => {
+      expect(reorderCalls).toHaveLength(1);
+    });
+    expect(reorderCalls[0]).toEqual({ id: "t-1", position: 2 });
+  });
+
+  it("re-sorts lanes according to their remembered sort mode on live SSE updates", async () => {
+    const { stream, issues } = renderBoard({ initialIssues: makeMultiLaneIssues() });
+    await screen.findByText("Todo top priority");
+
+    // Sort Done by Recently Updated while Todo stays Priority
+    fireEvent.click(screen.getByLabelText("Sort Done issues"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Recently Updated" }));
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-2", "kanban-card-1"]);
+
+    // SSE IssueUpdated bumps d-1's updatedAt above d-2 -> d-1 jumps to top of Done
+    act(() => {
+      stream.push({
+        kind: "event",
+        event: {
+          type: "IssueUpdated",
+          value: {
+            issue: {
+              ...issues.find((i) => i.id === "d-1")!,
+              updatedAt: "2026-01-20T00:00:00Z",
+            },
+          },
+        },
+      });
+    });
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-1", "kanban-card-2"]);
+
+    // SSE IssueUpdated creates a brand-new Done issue with an even newer updatedAt
+    act(() => {
+      stream.push({
+        kind: "event",
+        event: {
+          type: "IssueUpdated",
+          value: {
+            issue: makeIssue({
+              id: "d-3",
+              number: 99,
+              title: "Freshly done via SSE",
+              status: "Done",
+              position: 5,
+              createdAt: "2026-01-25T00:00:00Z",
+              updatedAt: "2026-01-25T00:00:00Z",
+            }),
+          },
+        },
+      });
+    });
+    expect(getCardNumbersInColumn("Done")).toEqual([
+      "kanban-card-99",
+      "kanban-card-1",
+      "kanban-card-2",
+    ]);
+
+    // SSE IssueDeleted removes d-1 and preserves sorted order of remaining Done cards
+    act(() => {
+      stream.push({
+        kind: "event",
+        event: {
+          type: "IssueDeleted",
+          value: { spaceId: "sp-dev", issueId: "d-1" },
+        },
+      });
+    });
+    expect(getCardNumbersInColumn("Done")).toEqual(["kanban-card-99", "kanban-card-2"]);
   });
 });
