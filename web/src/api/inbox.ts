@@ -1,5 +1,5 @@
 import { apiClient, type HorsieApiClient } from "./client";
-import type { UserInboxItem, UserInboxListResponse } from "./types";
+import type { UserInboxAnswerInput, UserInboxItem, UserInboxListResponse } from "./types";
 
 export type ApprovalDecision =
   | { type: "AllowOnce" }
@@ -49,6 +49,44 @@ export function resolveUserInboxItem(
     {
       method: "POST",
       body: JSON.stringify(req),
+    },
+  );
+}
+
+export interface AnswerUserInboxItemRequest {
+  answers: UserInboxAnswerInput[];
+  note?: string;
+}
+
+/**
+ * Saves answers for one or more questions. Partial answers are kept; the item
+ * becomes `Done` once every question is answered. 409 = no longer pending.
+ */
+export function answerUserInboxItem(
+  itemId: string,
+  req: AnswerUserInboxItemRequest,
+  client: HorsieApiClient = apiClient,
+): Promise<UserInboxItem> {
+  return client.request<UserInboxItem>(
+    `/api/v1/user-inbox/${encodeURIComponent(itemId)}/answer`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+}
+
+/** "Got it" for `Fyi` items. */
+export function acknowledgeUserInboxItem(
+  itemId: string,
+  note?: string,
+  client: HorsieApiClient = apiClient,
+): Promise<UserInboxItem> {
+  return client.request<UserInboxItem>(
+    `/api/v1/user-inbox/${encodeURIComponent(itemId)}/acknowledge`,
+    {
+      method: "POST",
+      body: JSON.stringify(note ? { note } : {}),
     },
   );
 }

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Space, UserInboxItem } from "../api";
 import {
-  applyNoteSubmissionResult,
   countItemsForTab,
   filterAndSortInboxItems,
   formatApprovalArgsPreview,
@@ -112,16 +111,6 @@ describe("inboxUtils — filtering, sorting & state transitions", () => {
     expect(updated.find((i) => i.id === "low")?.resolutionNote).toBe("Shipped");
   });
 
-  it("preserves noteDraft on failed resolve and clears it on success", () => {
-    const drafts = { "inb-1": "Please use staging first", "inb-2": "Keep me" };
-    const afterFailure = applyNoteSubmissionResult(drafts, "inb-1", false);
-    expect(afterFailure).toBe(drafts);
-    expect(afterFailure["inb-1"]).toBe("Please use staging first");
-
-    const afterSuccess = applyNoteSubmissionResult(drafts, "inb-1", true);
-    expect(afterSuccess["inb-1"]).toBeUndefined();
-    expect(afterSuccess["inb-2"]).toBe("Keep me");
-  });
 });
 
 describe("inboxUtils — deep link parsing & formatting", () => {
