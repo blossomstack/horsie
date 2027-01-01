@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
@@ -323,23 +323,76 @@ describe("Interactive prompts error recovery", () => {
     render(<ApprovalCard request={request} onDecide={onDecide} />);
 
     expect(screen.getByText("$ rm -rf /tmp/build-cache")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("radio", { name: /allow once/i }));
-    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
+    // One click approves (no separate Submit), like main.
+    expect(screen.queryByRole("button", { name: /^submit$/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /allow once/i }));
+    expect(onDecide).toHaveBeenCalledWith("apr-1", { type: "AllowOnce" });
 
     // Card remains visible with inline error
     expect(await screen.findByRole("alert")).toHaveTextContent("Network timeout");
-    expect(screen.getByRole("radio", { name: /allow once/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /allow once/i })).toBeEnabled();
 
-    // Retry with Allow for Session
+    // Retry with Allow for Session: one click again
     onDecide.mockResolvedValueOnce(undefined);
-    fireEvent.click(screen.getByRole("radio", { name: /allow for session/i }));
-    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
+    fireEvent.click(screen.getByRole("button", { name: /allow for session/i }));
     await waitFor(() => {
       expect(onDecide).toHaveBeenLastCalledWith("apr-1", { type: "AllowForSession" });
     });
   });
 
-  it("ApprovalCard: keyboard 3 picks Deny, the reason is sent, Enter submits", async () => {
+  it("ApprovalCard: key 1 allows at once; Deny asks for an optional reason before sending", async () => {
+    const request: ApprovalRequest = {
+      id: "apr-k",
+      sessionId: "sess-1",
+      toolCallId: "tc-k",
+      toolName: "bash",
+      arguments: { command: "ls" },
+      reason: "",
+      source: "Rule",
+    };
+    const onDecide = vi.fn().mockResolvedValue(undefined);
+    render(<ApprovalCard request={request} onDecide={onDecide} />);
+    fireEvent.keyDown(screen.getByTestId("question-form-approval-apr-k"), { key: "1" });
+    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("apr-k", { type: "AllowOnce" }));
+
+    // Clicking Deny sends nothing yet; Confirm deny with an empty reason uses the default.
+    onDecide.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /deny/i }));
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/reason for denying/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /confirm deny/i }));
+    await waitFor(() =>
+      expect(onDecide).toHaveBeenCalledWith("apr-k", { type: "Deny", value: "Denied by user" }),
+    );
+  });
+
+  it("AskUserCard: a lone single-select question without Other answers on click", async () => {
+    const request: QuestionRequest = {
+      id: "q-one",
+      sessionId: "sess-1",
+      toolCallId: "tc-1",
+      prompt: "Ship now?",
+      options: [
+        { id: "yes", label: "Yes" },
+        { id: "no", label: "No" },
+      ],
+      allowMultiple: false,
+      allowFreeform: false,
+    };
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<AskUserCard request={request} onSubmit={onSubmit} />);
+    expect(screen.queryByRole("button", { name: /^submit$/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^no/i }));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith("q-one", {
+        selectedOptions: ["no"],
+        freeformText: undefined,
+        declined: false,
+      }),
+    );
+  });
+
+  it("ApprovalCard: keyboard 3 opens Deny, the reason is sent, Enter confirms", async () => {
     const request: ApprovalRequest = {
       id: "apr-2",
       sessionId: "sess-1",
@@ -354,11 +407,10 @@ describe("Interactive prompts error recovery", () => {
 
     const form = screen.getByTestId("question-form-approval-apr-2");
     fireEvent.keyDown(form, { key: "3" });
-    expect(screen.getByRole("radio", { name: /deny/i })).toHaveAttribute("aria-checked", "true");
-    fireEvent.change(screen.getByLabelText(/reason for denying/i), {
-      target: { value: "use a PR" },
-    });
-    fireEvent.keyDown(form, { key: "Enter" });
+    expect(onDecide).not.toHaveBeenCalled();
+    const reason = screen.getByLabelText(/reason for denying/i);
+    fireEvent.change(reason, { target: { value: "use a PR" } });
+    fireEvent.keyDown(reason, { key: "Enter" });
     await waitFor(() => {
       expect(onDecide).toHaveBeenCalledWith("apr-2", { type: "Deny", value: "use a PR" });
     });
@@ -378,10 +430,9 @@ describe("Interactive prompts error recovery", () => {
     const onClose = vi.fn();
     render(<ApprovalCard request={request} onDecide={onDecide} onClose={onClose} />);
 
-    fireEvent.click(screen.getByRole("radio", { name: /allow once/i }));
-    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
+    fireEvent.click(screen.getByRole("button", { name: /allow once/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Already answered elsewhere");
-    expect(screen.getByRole("radio", { name: /allow once/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /allow once/i })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: /close/i }));
     expect(onClose).toHaveBeenCalledWith("apr-3");
   });
@@ -779,5 +830,94 @@ describe("ChatView cross-session race isolation", () => {
       "Session B draft",
     );
     expect(readDraft("sess-a")).toBe("Will fail in Session A");
+  });
+});
+
+describe("ChatView inline approval", () => {
+  function jsonResponse(data: unknown, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    if (typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.scrollTo !== "function") {
+      HTMLElement.prototype.scrollTo = () => {};
+    }
+  });
+
+  function renderWithApproval(delivered: boolean) {
+    const sess = makeSession({ id: "sess-ap", title: "Approval session" });
+    const approval: ApprovalRequest = {
+      id: "apr-live",
+      sessionId: "sess-ap",
+      toolCallId: "tc-live",
+      toolName: "bash",
+      arguments: { command: "ls -la" },
+      reason: "Ask mode",
+      source: "Rule",
+    };
+    const decisions: unknown[] = [];
+    const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/status")) return jsonResponse({ authRequired: false, authenticated: true });
+      if (url.endsWith("/api/v1/spaces")) return jsonResponse({ spaces: [] });
+      if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [] });
+      if (url.endsWith("/api/v1/sessions")) return jsonResponse({ sessions: [sess] });
+      if (url.includes("/api/v1/user-inbox")) return jsonResponse({ openCount: 0, items: [] });
+      if (url.endsWith("/api/v1/external-agents/probe")) return jsonResponse({ runtimes: [] });
+      if (url.includes("/api/v1/sessions/sess-ap/view")) {
+        return jsonResponse(makeView(sess, [], { pendingApproval: approval }));
+      }
+      if (url.includes("/api/v1/approvals/")) {
+        decisions.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ delivered });
+      }
+      return jsonResponse({ ok: true });
+    });
+    const client = new HorsieApiClient({ baseUrl: "", fetchImpl: mockFetch });
+    const eventStream = new HorsieEventStream({ url: "/api/v1/events" });
+    vi.spyOn(eventStream, "start").mockImplementation(() => {});
+    vi.spyOn(eventStream, "stop").mockImplementation(() => {});
+    render(
+      <RouterProvider>
+        <AppStoreProvider client={client} stream={eventStream}>
+          <ChatView mode="session" spaceId="sp-1" sessionId="sess-ap" />
+        </AppStoreProvider>
+      </RouterProvider>,
+    );
+    return { decisions };
+  }
+
+  it("typing digits and Enter in the composer never answers the approval", async () => {
+    const { decisions } = renderWithApproval(true);
+    await screen.findByRole("region", { name: /tool approval required/i });
+    const composer = screen.getByRole("textbox", { name: "Message composer" });
+    composer.focus();
+    for (const key of ["1", "2", "3"]) {
+      fireEvent.keyDown(composer, { key });
+    }
+    fireEvent.change(composer, { target: { value: "123" } });
+    expect(screen.queryByLabelText(/reason for denying/i)).toBeNull();
+    // Give any stray async submit a chance to run.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(decisions).toEqual([]);
+    expect(screen.getByRole("button", { name: /allow once/i })).toBeEnabled();
+  });
+
+  it("one click allows, and `delivered: false` shows 'Already answered elsewhere' (409)", async () => {
+    const { decisions } = renderWithApproval(false);
+    const card = await screen.findByRole("region", { name: /tool approval required/i });
+    fireEvent.click(within(card).getByRole("button", { name: /allow once/i }));
+    await waitFor(() => expect(decisions).toEqual([{ decision: { type: "AllowOnce" } }]));
+    expect(await within(card).findByRole("alert")).toHaveTextContent("Already answered elsewhere");
+    fireEvent.click(within(card).getByRole("button", { name: /close/i }));
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: /tool approval required/i })).toBeNull(),
+    );
   });
 });

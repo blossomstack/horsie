@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   HorsieApiClient,
@@ -275,16 +275,128 @@ describe("InboxView v2", () => {
     const { calls } = setup([APPROVAL]);
     const card = await screen.findByTestId("inbox-item-ap-1");
     expect(within(card).getByText("$ rm -rf build")).toBeInTheDocument();
-    fireEvent.click(within(card).getByRole("radio", { name: /deny/i }));
+    // Deny first asks for an (optional) reason; nothing is sent yet.
+    fireEvent.click(within(card).getByRole("button", { name: /deny/i }));
+    expect(calls).toHaveLength(0);
     fireEvent.change(within(card).getByLabelText(/reason for denying/i), {
       target: { value: "use staging" },
     });
-    fireEvent.click(within(card).getByRole("button", { name: /^submit$/i }));
+    fireEvent.click(within(card).getByRole("button", { name: /confirm deny/i }));
     await waitFor(() => expect(calls).toHaveLength(1));
     expect(calls[0].url).toContain("/user-inbox/ap-1/answer");
     expect(calls[0].body).toEqual({
       answers: [{ questionId: "decision", optionIds: ["deny"] }],
       note: "use staging",
+    });
+  });
+
+  it("allows an approval from the inbox with one click (and key 2 = Allow for session)", async () => {
+    const { calls } = setup([APPROVAL, { ...APPROVAL, id: "ap-2", dedupKey: "approval:req-2" }]);
+    const card = await screen.findByTestId("inbox-item-ap-1");
+    expect(within(card).queryByRole("button", { name: /^submit$/i })).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: /allow once/i }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({ answers: [{ questionId: "decision", optionIds: ["allow_once"] }] });
+
+    const second = await screen.findByTestId("inbox-item-ap-2");
+    fireEvent.keyDown(within(second).getByTestId("question-form-ap-2"), { key: "2" });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].body).toEqual({ answers: [{ questionId: "decision", optionIds: ["allow_session"] }] });
+  });
+
+  it("answers a lone single-select ask_user question on click", async () => {
+    const ASK1 = base({
+      id: "ask-one",
+      title: "Pick a color",
+      dedupKey: "question:q1",
+      questions: [
+        {
+          id: "answer",
+          prompt: "Which color?",
+          multi: false,
+          allowOther: false,
+          options: [
+            { id: "red", label: "Red" },
+            { id: "blue", label: "Blue" },
+          ],
+        },
+      ],
+    });
+    const { calls } = setup([ASK1]);
+    const card = await screen.findByTestId("inbox-item-ask-one");
+    expect(within(card).queryByRole("button", { name: /^submit$/i })).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: /^blue/i }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({ answers: [{ questionId: "answer", optionIds: ["blue"] }] });
+  });
+
+  it("Enter on a focused, unselected chip selects it before anything is sent", async () => {
+    const { calls } = setup([MULTI]);
+    const card = await screen.findByTestId("inbox-item-q-1");
+    // Postgres is the default; Tab to SQLite and press Enter: SQLite is selected, and
+    // nothing is sent because "Targets?" is still unanswered.
+    const sqlite = within(card).getByRole("radio", { name: /sqlite/i });
+    sqlite.focus();
+    fireEvent.keyDown(sqlite, { key: "Enter" });
+    expect(sqlite).toHaveAttribute("aria-checked", "true");
+    expect(within(card).getByRole("radio", { name: /postgres/i })).toHaveAttribute("aria-checked", "false");
+    expect(calls).toHaveLength(0);
+
+    // Enter on an unchecked multi-select chip only checks it.
+    const mac = within(card).getByRole("checkbox", { name: /macos/i });
+    fireEvent.keyDown(mac, { key: "Enter" });
+    expect(mac).toHaveAttribute("aria-checked", "true");
+    expect(calls).toHaveLength(0);
+
+    // Now complete: Enter on the unselected Postgres chip selects it and sends Postgres.
+    const pg = within(card).getByRole("radio", { name: /postgres/i });
+    fireEvent.keyDown(pg, { key: "Enter" });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({
+      answers: [
+        { questionId: "db", optionIds: ["pg"] },
+        { questionId: "targets", optionIds: ["mac"] },
+      ],
+    });
+  });
+
+  it("a re-posted item with changed questions gets a fresh, answerable form", async () => {
+    const items = [MULTI];
+    const { calls, stream } = setup(items);
+    const card = await screen.findByTestId("inbox-item-q-1");
+    fireEvent.click(within(card).getByRole("checkbox", { name: /macos/i }));
+
+    // The bot re-posts with a reworded prompt and a new question id.
+    items[0] = {
+      ...MULTI,
+      questions: [
+        { ...MULTI.questions![0], prompt: "Which database?" },
+        {
+          id: "region",
+          prompt: "Region?",
+          multi: false,
+          allowOther: false,
+          options: [
+            { id: "eu", label: "EU" },
+            { id: "us", label: "US" },
+          ],
+        },
+      ],
+    };
+    act(() => stream.push({ kind: "resync", reason: "reconnect" }));
+    const fresh = await screen.findByText("Which database?");
+    const freshCard = fresh.closest("article") as HTMLElement;
+    const submit = within(freshCard).getByRole("button", { name: /^submit$/i });
+    expect(submit).toBeDisabled();
+    fireEvent.click(within(freshCard).getByRole("radio", { name: /^us/i }));
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({
+      answers: [
+        { questionId: "db", optionIds: ["pg"] },
+        { questionId: "region", optionIds: ["us"] },
+      ],
     });
   });
 
@@ -297,8 +409,7 @@ describe("InboxView v2", () => {
     );
     const card = await screen.findByTestId("inbox-item-ap-1");
     const before = listCount();
-    fireEvent.click(within(card).getByRole("radio", { name: /allow once/i }));
-    fireEvent.click(within(card).getByRole("button", { name: /^submit$/i }));
+    fireEvent.click(within(card).getByRole("button", { name: /allow once/i }));
     await waitFor(() => expect(calls).toHaveLength(1));
     expect(await screen.findByTestId("inbox-notice")).toHaveTextContent(/already answered elsewhere/i);
     await waitFor(() => expect(listCount()).toBeGreaterThan(before));

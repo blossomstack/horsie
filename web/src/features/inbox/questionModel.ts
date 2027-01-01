@@ -56,11 +56,82 @@ export interface QuestionDraft {
 
 export type Drafts = Record<string, QuestionDraft>;
 
-/** Identifies a question set; a re-posted item with other questions remounts its form. */
+/**
+ * Identifies a question set. Covers everything the server compares when deciding whether a
+ * re-post keeps saved answers (prompts, labels, descriptions, defaults, flags), so any
+ * re-posted change remounts the form.
+ */
 export function questionsSignature(questions: UserInboxQuestion[]): string {
-  return questions
-    .map((q) => `${q.id}|${q.multi}|${q.allowOther}|${q.options.map((o) => o.id).join(",")}`)
-    .join(";");
+  return JSON.stringify(
+    questions.map((q) => [
+      q.id,
+      q.prompt,
+      q.multi,
+      q.allowOther,
+      q.defaultOptionIds ?? [],
+      q.options.map((o) => [o.id, o.label, o.description ?? ""]),
+    ]),
+  );
+}
+
+/**
+ * Drafts plus a fresh one for every question that has neither a draft nor a saved answer
+ * (e.g. a question that appeared after the form was built), so it can always be answered.
+ */
+export function withMissingDrafts(
+  questions: UserInboxQuestion[],
+  answers: UserInboxAnswer[] | undefined,
+  drafts: Drafts,
+): Drafts {
+  let next: Drafts | null = null;
+  for (const q of questions) {
+    if (q.id in drafts || savedAnswer(answers, q.id)) continue;
+    next ??= { ...drafts };
+    next[q.id] = freshDraft(q);
+  }
+  return next ?? drafts;
+}
+
+/**
+ * One-step prompts, where choosing an option sends it right away (like main's buttons):
+ * - `legacy`: Done / Not now;
+ * - `approval`: Allow once / Allow for session (Deny first asks for an optional reason);
+ * - `single`: `ask_user` with one single-select question, options and no "Other".
+ * Everything else picks options and then uses Submit.
+ */
+export type InstantMode = "legacy" | "approval" | "single" | null;
+
+export function instantMode(kind: PromptKind, questions: UserInboxQuestion[]): InstantMode {
+  if (kind === "legacy") return "legacy";
+  if (kind === "approval") return "approval";
+  if (kind === "askUser" && questions.length === 1) {
+    const q = questions[0];
+    if (!q.multi && !q.allowOther && q.options.length > 0) return "single";
+  }
+  return null;
+}
+
+export const DENY_OPTION_ID = "deny";
+
+/**
+ * Enter on a focused option chip: the chip's selection is what gets sent. An unselected
+ * chip is selected first. Single-select then submits if the form is complete; multi-select
+ * only adds it (a second Enter submits), so Enter never sends a choice the user didn't see.
+ */
+export function enterOnChip(
+  questions: UserInboxQuestion[],
+  answers: UserInboxAnswer[] | undefined,
+  drafts: Drafts,
+  questionId: string,
+  optionId: string,
+): { drafts: Drafts; submit: boolean } {
+  const q = questions.find((x) => x.id === questionId);
+  const draft = drafts[questionId];
+  if (!q || !draft) return { drafts, submit: false };
+  const selected = draft.optionIds.includes(optionId);
+  if (selected) return { drafts, submit: isComplete(questions, answers, drafts) };
+  const next = { ...drafts, [questionId]: toggleOption(q, draft, optionId) };
+  return { drafts: next, submit: !q.multi && isComplete(questions, answers, next) };
 }
 
 export function savedAnswer(

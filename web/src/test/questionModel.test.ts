@@ -7,8 +7,12 @@ import {
   approvalDecisionFromAnswer,
   canSavePartial,
   draftFromAnswer,
+  enterOnChip,
   errorMessage,
   initialDrafts,
+  instantMode,
+  questionsSignature,
+  withMissingDrafts,
   isComplete,
   pickByNumber,
   promptKind,
@@ -133,6 +137,49 @@ describe("questionModel", () => {
       type: "AllowForSession",
     });
     expect(approvalDecisionFromAnswer([])).toBeNull();
+  });
+
+  it("picks one-step modes only for approvals, legacy and a lone plain single-select ask_user", () => {
+    expect(instantMode("approval", [single])).toBe("approval");
+    expect(instantMode("legacy", [single])).toBe("legacy");
+    expect(instantMode("askUser", [single])).toBe("single");
+    expect(instantMode("askUser", [multi])).toBeNull();
+    expect(instantMode("askUser", [freeText])).toBeNull();
+    expect(instantMode("askUser", [single, single])).toBeNull();
+    expect(instantMode("question", [single])).toBeNull();
+  });
+
+  it("Enter on a chip selects it first and only sends what is focused", () => {
+    const drafts = initialDrafts([single, multi], []);
+    // Unselected single-select chip: selected, but not sent while Targets is unanswered.
+    let res = enterOnChip([single, multi], [], drafts, "db", "sqlite");
+    expect(res.drafts.db.optionIds).toEqual(["sqlite"]);
+    expect(res.submit).toBe(false);
+    // Unselected multi chip: checked, never sent in the same keypress.
+    res = enterOnChip([single, multi], [], res.drafts, "t", "mac");
+    expect(res.drafts.t.optionIds).toEqual(["mac"]);
+    expect(res.submit).toBe(false);
+    // Complete now: Enter on the unselected Postgres chip switches to it and sends.
+    res = enterOnChip([single, multi], [], res.drafts, "db", "pg");
+    expect(res.drafts.db.optionIds).toEqual(["pg"]);
+    expect(res.submit).toBe(true);
+    // Enter on an already-selected chip sends as is.
+    expect(enterOnChip([single, multi], [], res.drafts, "t", "mac").submit).toBe(true);
+  });
+
+  it("signature covers prompts and labels; missing questions get fresh drafts", () => {
+    const reworded = { ...single, prompt: "Which DB?" };
+    const relabeled = { ...single, options: [{ id: "pg", label: "PG" }, single.options[1]] };
+    expect(questionsSignature([reworded])).not.toBe(questionsSignature([single]));
+    expect(questionsSignature([relabeled])).not.toBe(questionsSignature([single]));
+    expect(questionsSignature([{ ...single }])).toBe(questionsSignature([single]));
+
+    const drafts = initialDrafts([single], []);
+    const more = withMissingDrafts([single, multi], [], drafts);
+    expect(more.t).toEqual({ optionIds: [], otherText: "", otherOpen: false });
+    // Saved answers don't get a draft; nothing missing returns the same object.
+    const saved = [{ questionId: "t", optionIds: ["mac"], optionLabels: ["macOS"] }];
+    expect(withMissingDrafts([single, multi], saved, drafts)).toBe(drafts);
   });
 
   it("turns 409 and network failures into user-facing messages", () => {

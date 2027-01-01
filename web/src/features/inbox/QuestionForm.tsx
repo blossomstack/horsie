@@ -1,7 +1,18 @@
-import { useState, type KeyboardEvent, type ReactNode } from "react";
-import { AlertCircle, Check, CheckCircle2, Loader2, MessageSquarePlus, Pencil, Send } from "lucide-react";
+import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Loader2,
+  MessageSquarePlus,
+  Pencil,
+  Send,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import type { UserInboxAnswer, UserInboxAnswerInput, UserInboxQuestion } from "../../api";
 import {
+  DENY_OPTION_ID,
   MAX_KEYBOARD_OPTIONS,
   activeQuestionId,
   answerInputs,
@@ -9,7 +20,9 @@ import {
   canSavePartial,
   draftFromAnswer,
   dropSavedDrafts,
+  enterOnChip,
   initialDrafts,
+  instantMode,
   isComplete,
   isDraftAnswered,
   notePolicy,
@@ -17,6 +30,7 @@ import {
   savedAnswer,
   selectionHint,
   toggleOption,
+  withMissingDrafts,
   type Drafts,
   type PromptKind,
   type QuestionDraft,
@@ -37,7 +51,7 @@ export interface QuestionFormProps {
    * drafts (the caller shows the error).
    */
   onSubmit: (answers: UserInboxAnswerInput[], note: string | undefined, final: boolean) => Promise<void>;
-  /** Secondary actions rendered left of Submit (Dismiss, Decline). */
+  /** Secondary actions rendered after the primary ones (Dismiss, Decline, links). */
   extraActions?: ReactNode;
   submitLabel?: string;
 }
@@ -48,11 +62,23 @@ const chipIdle =
   "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]";
 const chipOn =
   "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] ring-1 ring-[var(--accent)]";
+const primaryBtn =
+  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45";
+const secondaryBtn =
+  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50";
+const dangerBtn =
+  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--status-danger-text)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50";
+const kbdClass =
+  "ml-0.5 hidden rounded border border-current/30 px-1 font-mono text-[0.625rem] leading-4 opacity-70 sm:inline";
 
 /**
  * One rendering path for inbox questions, legacy Done / Not now, approvals and
- * `ask_user`, in the Inbox and inline in chat. Keyboard: 1–6 pick an option of
- * the focused (or first unanswered) question, Enter submits.
+ * `ask_user`, in the Inbox and inline in chat.
+ *
+ * One-step prompts (approvals, legacy, a lone single-select `ask_user`) send on click or
+ * keypress; Deny first asks for an optional reason. Other items pick options, then Submit.
+ * Keyboard: 1–6 choose an option of the focused (or first unanswered) question, Enter
+ * submits. Enter on an option chip selects it before anything is sent.
  */
 export function QuestionForm({
   formId,
@@ -65,112 +91,195 @@ export function QuestionForm({
   extraActions,
   submitLabel = "Submit",
 }: QuestionFormProps) {
-  const [drafts, setDrafts] = useState<Drafts>(() => initialDrafts(questions, answers));
+  const [rawDrafts, setRawDrafts] = useState<Drafts>(() => initialDrafts(questions, answers));
   const [note, setNote] = useState("");
   const [noteOpen, setNoteOpen] = useState(false);
-  // "final" | "partial" | a legacy option id while in flight.
+  const [denyOpen, setDenyOpen] = useState(false);
+  const [denyReason, setDenyReason] = useState("");
+  // "final" | "partial" | an instant option id while in flight.
   const [submitting, setSubmitting] = useState<string | null>(null);
   const [focusedQid, setFocusedQid] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
+  // Questions without a draft or saved answer (e.g. added by a re-post) get a fresh draft.
+  const drafts = withMissingDrafts(questions, answers, rawDrafts);
+  const instant = instantMode(kind, questions);
   const policy = notePolicy(kind);
   const locked = disabled || submitting !== null;
   const complete = isComplete(questions, answers, drafts);
-  const partial = canSavePartial(questions, answers, drafts);
-  const denySelected =
-    kind === "approval" && drafts[questions[0]?.id]?.optionIds.includes("deny");
-  const showNote = policy === "optional" ? noteOpen : policy === "denyReason" && denySelected;
-  const noteForSubmit = showNote && note.trim() ? note.trim() : undefined;
+  const partial = !instant && canSavePartial(questions, answers, drafts);
+  const noteForSubmit = policy === "optional" && noteOpen && note.trim() ? note.trim() : undefined;
 
   const updateDraft = (qid: string, next: QuestionDraft) => {
-    setDrafts((prev) => ({ ...prev, [qid]: next }));
+    setRawDrafts((prev) => ({ ...withMissingDrafts(questions, answers, prev), [qid]: next }));
   };
 
-  const submit = async (final: boolean) => {
-    if (locked) return;
-    if (final ? !complete : !partial) return;
-    const inputs = answerInputs(questions, drafts);
-    setSubmitting(final ? "final" : "partial");
+  const send = async (
+    key: string,
+    inputs: UserInboxAnswerInput[],
+    sendNote: string | undefined,
+    final: boolean,
+  ): Promise<boolean> => {
+    if (locked) return false;
+    setSubmitting(key);
     try {
-      await onSubmit(inputs, noteForSubmit, final);
-      if (!final) {
-        setDrafts((prev) => dropSavedDrafts(prev, inputs));
-      }
+      await onSubmit(inputs, sendNote, final);
+      return true;
     } catch {
-      // Keep drafts and note for a retry; the caller renders the error.
+      // Keep drafts and notes for a retry; the caller renders the error.
+      return false;
     } finally {
       setSubmitting(null);
     }
   };
 
-  const submitLegacy = async (optionId: string) => {
-    if (locked) return;
+  const submitWith = async (from: Drafts, final: boolean) => {
+    if (final ? !isComplete(questions, answers, from) : !canSavePartial(questions, answers, from)) {
+      return;
+    }
+    const inputs = answerInputs(questions, from);
+    const ok = await send(final ? "final" : "partial", inputs, noteForSubmit, final);
+    if (ok && !final) {
+      setRawDrafts((prev) => dropSavedDrafts(withMissingDrafts(questions, answers, prev), inputs));
+    }
+  };
+
+  /** One-step prompts: send this option now (Deny opens the reason field instead). */
+  const choose = (optionId: string) => {
+    const q = questions[0];
+    if (!q || locked) return;
+    if (instant === "approval" && optionId === DENY_OPTION_ID) {
+      setDenyOpen(true);
+      return;
+    }
+    void send(optionId, [{ questionId: q.id, optionIds: [optionId] }], instant === "legacy" ? noteForSubmit : undefined, true);
+  };
+
+  const confirmDeny = () => {
     const q = questions[0];
     if (!q) return;
-    setSubmitting(optionId);
-    try {
-      await onSubmit([{ questionId: q.id, optionIds: [optionId] }], noteForSubmit, true);
-    } catch {
-      // Caller shows the error.
-    } finally {
-      setSubmitting(null);
-    }
+    void send(
+      DENY_OPTION_ID,
+      [{ questionId: q.id, optionIds: [DENY_OPTION_ID] }],
+      denyReason.trim() || undefined,
+      true,
+    );
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey) {
+    if (e.defaultPrevented || e.altKey) return;
+    const target = e.target as HTMLElement;
+    const tag = target.tagName;
+    const inTextField = tag === "TEXTAREA" || tag === "INPUT";
+    if (e.metaKey || e.ctrlKey) {
       // Cmd/Ctrl+Enter submits from a text field.
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && kind !== "legacy") {
+      if (e.key === "Enter") {
         e.preventDefault();
-        void submit(true);
+        if (instant === "approval" && denyOpen) confirmDeny();
+        else if (!instant) void submitWith(drafts, true);
       }
       return;
     }
-    const target = e.target as HTMLElement;
-    const inTextField = target.tagName === "TEXTAREA" || target.tagName === "INPUT";
     if (e.key === "Enter") {
-      if (target.tagName === "TEXTAREA") return;
-      // Enter on an option chip submits (Space toggles it); other buttons keep their native Enter.
-      if (target.tagName === "BUTTON" && !target.dataset.chip && !target.dataset.submitOnEnter) {
+      if (tag === "TEXTAREA") return;
+      if (instant) {
+        // Buttons activate natively (the focused option is what gets sent); Enter in the
+        // deny reason confirms the deny.
+        if (instant === "approval" && denyOpen && tag === "INPUT") {
+          e.preventDefault();
+          confirmDeny();
+        }
         return;
       }
-      if (kind === "legacy") return;
+      if (tag === "BUTTON") {
+        const { chipQuestion, chipOption } = target.dataset;
+        if (chipQuestion && chipOption) {
+          e.preventDefault();
+          if (locked) return;
+          const res = enterOnChip(questions, answers, drafts, chipQuestion, chipOption);
+          setRawDrafts(res.drafts);
+          if (res.submit) void submitWith(res.drafts, true);
+          return;
+        }
+        // Other buttons keep their native Enter.
+        if (!target.dataset.submitOnEnter) return;
+      }
       e.preventDefault();
-      void submit(true);
+      void submitWith(drafts, true);
       return;
     }
     if (inTextField || locked) return;
     if (/^[1-9]$/.test(e.key)) {
       const n = Number(e.key);
       if (n > MAX_KEYBOARD_OPTIONS) return;
-      if (kind === "legacy") {
+      if (instant) {
         const opt = questions[0]?.options[n - 1];
         if (opt) {
           e.preventDefault();
-          void submitLegacy(opt.id);
+          choose(opt.id);
         }
         return;
       }
       e.preventDefault();
-      setDrafts((prev) => pickByNumber(questions, prev, focusedQid, n));
+      setRawDrafts(pickByNumber(questions, drafts, focusedQid, n));
     }
   };
 
+  // Safari doesn't focus buttons on click, so keys would never reach the form: take focus
+  // on mouse-down when it is elsewhere (a clicked button or input still focuses itself).
+  const onMouseDown = () => {
+    const el = rootRef.current;
+    if (el && !el.contains(document.activeElement)) el.focus();
+  };
+
   const activeQid = activeQuestionId(questions, drafts, focusedQid);
+  const singleQ = questions[0];
 
   return (
     <div
+      ref={rootRef}
       data-testid={`question-form-${formId}`}
       // Focusable so digits/Enter work after clicking anywhere in the form.
       tabIndex={-1}
       onKeyDown={onKeyDown}
+      onMouseDown={onMouseDown}
       className="mt-3 flex flex-col gap-3 outline-none"
     >
-      {kind !== "legacy" &&
+      {instant === "single" && singleQ && (
+        <div role="group" aria-label={singleQ.prompt}>
+          <div className="mb-1.5 text-[0.8125rem] font-medium text-[var(--text-primary)]">{singleQ.prompt}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {singleQ.options.map((opt, oi) => (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={locked}
+                title={opt.description}
+                onClick={() => choose(opt.id)}
+                className={`${chipBase} ${chipIdle}`}
+              >
+                {submitting === opt.id && <Loader2 className="mt-0.5 h-3.5 w-3.5 animate-spin" />}
+                <span className="min-w-0">
+                  <span className="font-medium">{opt.label}</span>
+                  {opt.description && (
+                    <span className="block text-[0.71875rem] text-[var(--text-secondary)]">{opt.description}</span>
+                  )}
+                </span>
+                {oi < MAX_KEYBOARD_OPTIONS && (
+                  <kbd aria-hidden="true" className={`${kbdClass} mt-px`}>
+                    {oi + 1}
+                  </kbd>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {!instant &&
         questions.map((q, qi) => {
           const saved = savedAnswer(answers, q.id);
           const draft = drafts[q.id];
-          // The approval card's header already says what is being allowed.
-          const showPrompt = kind !== "approval" || questions.length > 1;
           if (!draft && saved) {
             return (
               <div
@@ -207,18 +316,12 @@ export function QuestionForm({
               className={`rounded-lg ${isActive ? "ring-1 ring-[var(--border-strong)] ring-offset-4 ring-offset-[var(--bg-surface-elevated)]" : ""}`}
             >
               <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2">
-                {showPrompt ? (
-                  <span id={promptId} className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
-                    {questions.length > 1 && (
-                      <span className="mr-1 text-[var(--text-muted)] tabular-nums">{qi + 1}.</span>
-                    )}
-                    {q.prompt}
-                  </span>
-                ) : (
-                  <span id={promptId} className="sr-only">
-                    {q.prompt}
-                  </span>
-                )}
+                <span id={promptId} className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
+                  {questions.length > 1 && (
+                    <span className="mr-1 text-[var(--text-muted)] tabular-nums">{qi + 1}.</span>
+                  )}
+                  {q.prompt}
+                </span>
                 <span className="text-[0.6875rem] text-[var(--text-muted)]">{selectionHint(q)}</span>
               </div>
 
@@ -230,36 +333,24 @@ export function QuestionForm({
                 >
                   {q.options.map((opt, oi) => {
                     const on = draft.optionIds.includes(opt.id);
-                    const danger = kind === "approval" && opt.id === "deny";
                     return (
                       <button
                         key={opt.id}
                         type="button"
                         role={q.multi ? "checkbox" : "radio"}
                         aria-checked={on}
-                        data-chip="true"
+                        data-chip-question={q.id}
+                        data-chip-option={opt.id}
                         disabled={locked}
                         title={opt.description}
                         onClick={() => updateDraft(q.id, toggleOption(q, draft, opt.id))}
-                        className={`${chipBase} ${
-                          on
-                            ? danger
-                              ? "border-[var(--status-danger)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] ring-1 ring-[var(--status-danger)]"
-                              : chipOn
-                            : chipIdle
-                        }`}
+                        className={`${chipBase} ${on ? chipOn : chipIdle}`}
                       >
                         <span
                           aria-hidden="true"
                           className={`mt-px inline-flex h-4 w-4 shrink-0 items-center justify-center border text-white ${
                             q.multi ? "rounded" : "rounded-full"
-                          } ${
-                            on
-                              ? danger
-                                ? "border-[var(--status-danger)] bg-[var(--status-danger)]"
-                                : "border-[var(--accent)] bg-[var(--accent)]"
-                              : "border-[var(--border-strong)]"
-                          }`}
+                          } ${on ? "border-[var(--accent)] bg-[var(--accent)]" : "border-[var(--border-strong)]"}`}
                         >
                           {on && <Check className="h-2.5 w-2.5 stroke-[3]" />}
                         </span>
@@ -272,10 +363,7 @@ export function QuestionForm({
                           )}
                         </span>
                         {oi < MAX_KEYBOARD_OPTIONS && (
-                          <kbd
-                            aria-hidden="true"
-                            className="ml-0.5 mt-px hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-kbd)] px-1 font-mono text-[0.625rem] leading-4 text-[var(--text-muted)] sm:inline"
-                          >
+                          <kbd aria-hidden="true" className={`${kbdClass} mt-px`}>
                             {oi + 1}
                           </kbd>
                         )}
@@ -321,7 +409,7 @@ export function QuestionForm({
                   type="button"
                   disabled={locked}
                   onClick={() =>
-                    setDrafts((prev) => {
+                    setRawDrafts((prev) => {
                       const next = { ...prev };
                       delete next[q.id];
                       return next;
@@ -336,16 +424,29 @@ export function QuestionForm({
           );
         })}
 
-      {showNote && (
+      {policy === "optional" && noteOpen && (
         <textarea
           rows={2}
           value={note}
           disabled={locked}
-          autoFocus={policy === "optional"}
-          aria-label={policy === "denyReason" ? "Reason for denying" : "Note"}
-          placeholder={policy === "denyReason" ? "Reason for denying (optional)…" : "Add a note (optional)…"}
+          autoFocus
+          aria-label="Note"
+          placeholder="Add a note (optional)…"
           onChange={(e) => setNote(e.target.value)}
           className="w-full resize-y rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-2 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+        />
+      )}
+
+      {instant === "approval" && denyOpen && (
+        <input
+          type="text"
+          value={denyReason}
+          disabled={locked}
+          autoFocus
+          aria-label="Reason for denying"
+          placeholder="Reason for denying (optional)…"
+          onChange={(e) => setDenyReason(e.target.value)}
+          className="w-full rounded-lg border border-[var(--status-danger-border)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--status-danger)]"
         />
       )}
 
@@ -360,18 +461,14 @@ export function QuestionForm({
       )}
 
       <div className="flex flex-wrap items-center gap-1.5">
-        {kind === "legacy" ? (
-          questions[0]?.options.map((opt, oi) => (
+        {instant === "legacy" &&
+          singleQ?.options.map((opt, oi) => (
             <button
               key={opt.id}
               type="button"
               disabled={locked}
-              onClick={() => void submitLegacy(opt.id)}
-              className={
-                oi === 0
-                  ? "inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                  : "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              }
+              onClick={() => choose(opt.id)}
+              className={oi === 0 ? primaryBtn : secondaryBtn}
             >
               {submitting === opt.id ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -380,14 +477,67 @@ export function QuestionForm({
               ) : null}
               {opt.label}
             </button>
-          ))
-        ) : (
+          ))}
+
+        {instant === "approval" &&
+          singleQ &&
+          (denyOpen ? (
+            <>
+              <button type="button" disabled={locked} onClick={confirmDeny} className={dangerBtn}>
+                {submitting === DENY_OPTION_ID ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <X className="h-3.5 w-3.5" />
+                )}
+                Confirm deny
+              </button>
+              <button
+                type="button"
+                disabled={locked}
+                onClick={() => setDenyOpen(false)}
+                className={secondaryBtn}
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            singleQ.options.map((opt, oi) => {
+              const isDeny = opt.id === DENY_OPTION_ID;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={locked}
+                  onClick={() => choose(opt.id)}
+                  className={isDeny ? dangerBtn : oi === 0 ? primaryBtn : secondaryBtn}
+                >
+                  {submitting === opt.id ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : isDeny ? (
+                    <X className="h-3.5 w-3.5" />
+                  ) : oi === 0 ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                  )}
+                  {isDeny ? "Deny…" : opt.label}
+                  {oi < MAX_KEYBOARD_OPTIONS && (
+                    <kbd aria-hidden="true" className={kbdClass}>
+                      {oi + 1}
+                    </kbd>
+                  )}
+                </button>
+              );
+            })
+          ))}
+
+        {!instant && (
           <button
             type="button"
             data-submit-on-enter="true"
             disabled={locked || !complete}
-            onClick={() => void submit(true)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[0.75rem] font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+            onClick={() => void submitWith(drafts, true)}
+            className={primaryBtn}
           >
             {submitting === "final" ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -399,12 +549,7 @@ export function QuestionForm({
         )}
 
         {partial && (
-          <button
-            type="button"
-            disabled={locked}
-            onClick={() => void submit(false)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[0.75rem] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-          >
+          <button type="button" disabled={locked} onClick={() => void submitWith(drafts, false)} className={secondaryBtn}>
             {submitting === "partial" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Save progress
           </button>
@@ -424,11 +569,15 @@ export function QuestionForm({
 
         {extraActions}
 
-        {kind !== "legacy" && questions.length > 0 && (
+        {questions.length > 0 && (
           <span className="ml-auto hidden text-[0.6875rem] text-[var(--text-muted)] sm:inline">
-            {openQuestionCount(questions, drafts) > 0
-              ? `${answeredDraftCount(questions, drafts)}/${openQuestionCount(questions, drafts)} answered · 1–6 to pick · Enter to submit`
-              : "Enter to submit"}
+            {instant
+              ? instant === "approval" && denyOpen
+                ? "Enter to confirm"
+                : `1–${Math.min(singleQ?.options.length ?? 0, MAX_KEYBOARD_OPTIONS)} to choose`
+              : openQuestionCount(questions, drafts) > 0
+                ? `${answeredDraftCount(questions, drafts)}/${openQuestionCount(questions, drafts)} answered · 1–6 to pick · Enter to submit`
+                : "Enter to submit"}
           </span>
         )}
       </div>

@@ -122,13 +122,14 @@ test("inbox v2: FYI, multi-question and approval answered from the inbox", async
 
       const approval = main
         .getByRole("article")
-        .filter({ has: page.getByRole("radio", { name: "Allow once" }) })
+        .filter({ has: page.getByRole("button", { name: /^Allow once/ }) })
         .filter({ hasText: "ls -la" });
       await expect(approval).toBeVisible({ timeout: 30_000 });
       await expect(approval.getByText("Approval", { exact: true })).toBeVisible();
       await snap("approval");
-      await approval.getByRole("radio", { name: "Allow once" }).click();
-      await approval.getByRole("button", { name: "Submit", exact: true }).click();
+      // One click approves; there is no separate Submit.
+      await expect(approval.getByRole("button", { name: "Submit", exact: true })).toHaveCount(0);
+      await approval.getByRole("button", { name: /^Allow once/ }).click();
       await expect(approval).toHaveCount(0);
 
       const { items } = await api<{ items: InboxItem[] }>(
@@ -155,6 +156,31 @@ test("inbox v2: FYI, multi-question and approval answered from the inbox", async
           { timeout: 30_000 },
         )
         .toBe(true);
+
+      // In chat: the inline approval allows with one click...
+      await page.goto(`${base()}/spaces/${space.id}/sessions/${session.id}`);
+      const composer = main.getByRole("textbox", { name: "Message composer" });
+      const card = main.getByRole("region", { name: "Tool approval required" });
+      await composer.fill("check files again");
+      await composer.press("Enter");
+      await expect(card).toBeVisible({ timeout: 30_000 });
+      // Digits typed in the composer never answer the approval.
+      await composer.fill("1");
+      await expect(card).toBeVisible();
+      await composer.fill("");
+      await snap("chat-approval");
+      await card.getByRole("button", { name: /^Allow once/ }).click();
+      await expect(card).toHaveCount(0);
+      await expect(main.getByText(/Completed\s+bash/).first()).toBeVisible({ timeout: 30_000 });
+      await expect(main.getByRole("button", { name: "Stop generation" })).toHaveCount(0, { timeout: 30_000 });
+
+      // ...and Stop while an approval is pending ends the turn and clears the card.
+      await composer.fill("check files once more");
+      await composer.press("Enter");
+      await expect(card).toBeVisible({ timeout: 30_000 });
+      await main.getByRole("button", { name: "Stop generation" }).click();
+      await expect(card).toHaveCount(0, { timeout: 30_000 });
+      await expect(main.getByRole("button", { name: "Stop generation" })).toHaveCount(0, { timeout: 30_000 });
     } finally {
       await api(page.request, "PATCH", "/api/v1/settings", { permissionMode: settings.permissionMode });
     }
