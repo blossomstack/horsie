@@ -169,9 +169,12 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
   return blocks;
 }
 
-// Combined inline token regex (safe — never interprets raw HTML).
-const INLINE_TOKEN_RE =
-  /`([^`\n]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|((?:horsie|ti):\/\/[^\s<>()[\]"'`]+|https?:\/\/[^\s<>()[\]"'`]+)/g;
+// Combined inline token regex source (safe — never interprets raw HTML).
+// Constructed per `renderInline` call so recursive calls never share mutable `.lastIndex`.
+const INLINE_TOKEN_RE_SOURCE =
+  /`([^`\n]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\*([^*\n]+)\*|((?:horsie|ti):\/\/[^\s<>()[\]"'`]+|https?:\/\/[^\s<>()[\]"'`]+)/.source;
+
+const MAX_INLINE_DEPTH = 8;
 
 function renderInline(
   text: string,
@@ -179,14 +182,19 @@ function renderInline(
   fallbackSpaceId: string | undefined,
   onNavigate?: (route: AppRoute) => void,
   keyPrefix = "in",
+  depth = 0,
 ): ReactNode[] {
+  if (depth >= MAX_INLINE_DEPTH) {
+    return [text];
+  }
+
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let tokenIdx = 0;
-  INLINE_TOKEN_RE.lastIndex = 0;
+  const tokenRe = new RegExp(INLINE_TOKEN_RE_SOURCE, "g");
 
   let match: RegExpExecArray | null;
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+  while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIndex) {
       nodes.push(text.slice(lastIndex, match.index));
     }
@@ -211,21 +219,21 @@ function renderInline(
       // Bold
       nodes.push(
         <strong key={key} className="font-semibold text-[var(--text-primary)]">
-          {renderInline(match[4] ?? match[5], spaces, fallbackSpaceId, onNavigate, key)}
+          {renderInline(match[4] ?? match[5], spaces, fallbackSpaceId, onNavigate, key, depth + 1)}
         </strong>,
       );
     } else if (match[6] !== undefined) {
       // Strikethrough
       nodes.push(
         <del key={key} className="text-[var(--text-muted)] line-through">
-          {renderInline(match[6], spaces, fallbackSpaceId, onNavigate, key)}
+          {renderInline(match[6], spaces, fallbackSpaceId, onNavigate, key, depth + 1)}
         </del>,
       );
     } else if (match[7] !== undefined) {
       // Italic
       nodes.push(
         <em key={key} className="italic">
-          {renderInline(match[7], spaces, fallbackSpaceId, onNavigate, key)}
+          {renderInline(match[7], spaces, fallbackSpaceId, onNavigate, key, depth + 1)}
         </em>,
       );
     } else if (match[8] !== undefined) {
