@@ -10,6 +10,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "playwright test",
+    "demo:record": "playwright test -c playwright.demo.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {

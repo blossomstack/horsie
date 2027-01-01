@@ -7,6 +7,8 @@ import { defineConfig, devices } from "@playwright/test";
  */
 export default defineConfig({
   testDir: "./e2e",
+  // The demo recording has its own config (playwright.demo.config.ts).
+  testIgnore: "demo/**",
   globalSetup: "./e2e/global-setup.ts",
   outputDir: "./e2e-results/artifacts",
   // One shared server and data dir: run the flows in order.

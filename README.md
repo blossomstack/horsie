@@ -22,11 +22,11 @@ No API key required — `DemoProvider` (`demo` / `ti-demo-v1`, **"Demo (Local Of
 
 **Option A — Download the macOS app (Apple Silicon):**
 
-Official macOS releases are **Developer ID signed and Apple notarized**. Download `Horsie-v0.1.3-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, and open `Horsie.app`:
+Official macOS releases are **Developer ID signed and Apple notarized**. Download `Horsie-v0.2.0-darwin-arm64.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/blossomstack/horsie/releases), verify the checksum, and open `Horsie.app`:
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf Horsie-v0.1.3-darwin-arm64.tar.gz
+tar -xzf Horsie-v0.2.0-darwin-arm64.tar.gz
 open Horsie.app
 ```
 
@@ -149,10 +149,10 @@ To connect or switch providers anytime, see [Supported Providers & Runtimes](#su
 
 ```bash
 # Start on loopback (default: 127.0.0.1:7420)
-./horsie-server-v0.1.3-<target>/horsie-server
+./horsie-server-v0.2.0-<target>/horsie-server
 
 # Custom bind address, data directory, and bearer token
-./horsie-server-v0.1.3-<target>/horsie-server \
+./horsie-server-v0.2.0-<target>/horsie-server \
   --bind 0.0.0.0:7420 \
   --data-dir ~/.horsie \
   --token "$HORSIE_SERVER_TOKEN"
@@ -169,7 +169,7 @@ Bearer authentication is required when binding non-loopback; on loopback, a toke
 If migrating from a legacy `~/.ti` directory, a non-destructive copy command is built in:
 
 ```bash
-./horsie-server-v0.1.3-<target>/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
+./horsie-server-v0.2.0-<target>/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
 ```
 
 ## Supported Providers & Runtimes
