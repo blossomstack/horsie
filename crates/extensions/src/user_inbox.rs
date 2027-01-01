@@ -599,11 +599,7 @@ pub struct UserInboxItemRecord {
 impl UserInboxItemRecord {
     /// `true` when every question has an answer (never for unknown formats).
     pub fn all_questions_answered(&self) -> bool {
-        !self.unknown_format
-            && self
-                .questions
-            .iter()
-            .all(|q| self.answers.iter().any(|a| a.question_id == q.id))
+        !self.unknown_format && answers_complete(&self.questions, &self.answers)
     }
 
     /// `true` for system-managed approval / `ask_user` items.
@@ -731,9 +727,7 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
             // the next answer overwrites it.
             if status == UserInboxStatus::Open
                 && !stored_questions.is_empty()
-                && stored_questions
-                    .iter()
-                    .all(|q| answers.iter().any(|a| a.question_id == q.id))
+                && answers_complete(&stored_questions, &answers)
             {
                 answers.clear();
             }
@@ -786,6 +780,13 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
         legacy,
         unknown_format,
     })
+}
+
+/// The single completion rule: every question has an answer.
+fn answers_complete(questions: &[UserInboxQuestion], answers: &[UserInboxAnswer]) -> bool {
+    questions
+        .iter()
+        .all(|q| answers.iter().any(|a| a.question_id == q.id))
 }
 
 /// Current `questions_json` format version.
@@ -1194,15 +1195,23 @@ impl SessionStore {
 
         let note = normalize_opt(note);
         let now = Utc::now().to_rfc3339();
+        // Resolving an open v2 item persists its read view of the answers, so stale answers
+        // hidden by `row_to_record` are really cleared instead of resurfacing once resolved.
+        let answers_json = if was_open && !existing.legacy && !existing.unknown_format {
+            Some(to_json_string(&existing.answers)?)
+        } else {
+            None
+        };
         tx.execute(
             // Keep a note saved with partial answers when resolving without a new note.
             "UPDATE user_inbox_items
              SET status = ?1,
                  resolution_note = COALESCE(?2, resolution_note),
                  resolved_at = ?3,
-                 updated_at = ?4
+                 updated_at = ?4,
+                 answers_json = COALESCE(?6, answers_json)
              WHERE id = ?5",
-            params![status.as_str(), note, now, now, id],
+            params![status.as_str(), note, now, now, id, answers_json],
         )
         .map_err(|e| AgentError::Storage(format!("resolve user_inbox item: {e}")))?;
 
@@ -1304,10 +1313,7 @@ impl SessionStore {
                     .position(|q| q.id == a.question_id)
                     .unwrap_or(usize::MAX)
             });
-            let complete = existing
-                .questions
-                .iter()
-                .all(|q| merged.iter().any(|a| a.question_id == q.id));
+            let complete = answers_complete(&existing.questions, &merged);
             let answers_json = to_json_string(&merged)?;
             tx.execute(
                 "UPDATE user_inbox_items
@@ -1384,7 +1390,10 @@ impl SessionStore {
             tx.execute(
                 "UPDATE user_inbox_items
                  SET status = 'dismissed',
-                     answers_json = COALESCE(answers_json, ?1),
+                     -- Only OPEN rows get here. An open system prompt never holds valid answers
+                     -- (the inbox route records + dismisses in one write), so anything stored
+                     -- is stale and counts as none: overwrite with the real decision.
+                     answers_json = COALESCE(?1, answers_json),
                      resolution_note = COALESCE(resolution_note, ?2),
                      resolved_at = ?3,
                      updated_at = ?3
@@ -1429,7 +1438,9 @@ impl SessionStore {
             "UPDATE user_inbox_items
              SET answers_json = ?1,
                  status = CASE WHEN status = 'open' THEN 'dismissed' ELSE status END,
-                 resolution_note = COALESCE(resolution_note, ?2),
+                 -- The broker accepted this answer: its note replaces one written by a racing
+                 -- closer (orphan sweep 'No longer pending', timeout heuristics).
+                 resolution_note = COALESCE(?2, resolution_note),
                  resolved_at = COALESCE(resolved_at, ?3),
                  updated_at = ?3
              WHERE id = ?4",
@@ -2890,6 +2901,44 @@ mod tests {
         let b = store.get_user_inbox_item(&b.id).unwrap().unwrap();
         assert_eq!(b.answers[0].option_ids, vec![APPROVAL_OPTION_ALLOW_SESSION]);
 
+        // The accepted answer's note replaces a racing orphan-sweep note.
+        let c = approval_item(&store, &space.id, "approval:swept");
+        store
+            .dismiss_open_user_inbox_items_by_ids(&[c.id.clone()], Some("No longer pending"))
+            .unwrap();
+        let c = store
+            .record_transient_user_inbox_answer(
+                &c.id,
+                &ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_ALLOW_ONCE], None),
+                Some("Approval resolved"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.resolution_note.as_deref(), Some("Approval resolved"));
+        assert_eq!(c.answers[0].option_ids, vec![APPROVAL_OPTION_ALLOW_ONCE]);
+
+        // Stale answers on an OPEN system prompt count as none: the real decision overwrites.
+        let d = approval_item(&store, &space.id, "approval:stale");
+        {
+            let conn = store.lock_db();
+            conn.execute(
+                "UPDATE user_inbox_items SET answers_json = ?1 WHERE id = ?2",
+                params![
+                    r#"[{"question_id":"decision","option_ids":["allow_once"],"option_labels":["Allow once"]}]"#,
+                    &d.id
+                ],
+            )
+            .unwrap();
+        }
+        let closed = store
+            .close_transient_user_inbox_item_with_answers(
+                "approval:stale",
+                &[ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_DENY], None)],
+                Some("Approval resolved"),
+            )
+            .unwrap();
+        assert_eq!(closed[0].answers[0].option_ids, vec![APPROVAL_OPTION_DENY]);
+
         // Non-system items are never touched by the recorder.
         let plain = store
             .upsert_user_inbox_item(v2_input(&space.id, "Plain", None))
@@ -3009,6 +3058,28 @@ mod tests {
         let stale = store.get_user_inbox_item(&item.id).unwrap().unwrap();
         assert_eq!(stale.status, UserInboxStatus::Open);
         assert!(stale.answers.is_empty(), "complete answers on an open item are stale");
+
+        // Resolving without answering really clears them (they don't resurface once closed).
+        let dismissed = store
+            .resolve_user_inbox_item(&item.id, None, UserInboxStatus::Dismissed, None)
+            .unwrap();
+        assert!(dismissed.answers.is_empty());
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT answers_json FROM user_inbox_items WHERE id = ?1",
+                params![&item.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("[]"));
+        // Back to the stale state for the answer-path check below.
+        conn.execute(
+            "UPDATE user_inbox_items SET status = 'open', resolved_at = NULL,
+                 answers_json = '[{\"question_id\":\"a\",\"option_ids\":[\"y\"]},{\"question_id\":\"b\",\"option_ids\":[\"n\"]}]'
+             WHERE id = ?1",
+            params![&item.id],
+        )
+        .unwrap();
 
         // Answering one question overwrites the stale set instead of resolving at once.
         let (partial, resolved) = store

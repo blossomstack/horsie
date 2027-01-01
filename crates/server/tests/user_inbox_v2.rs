@@ -761,11 +761,13 @@ async fn inbox_answer_losing_to_the_session_view_records_the_session_decision() 
             .create_session_in_space(&space.id, Some(t.into()), "demo", "demo-1")
             .unwrap()
     };
-    let (s1, s2) = (mk("custom reason"), mk("default reason"));
+    let (s1, s2, s3) = (mk("custom reason"), mk("default reason"), mk("timeout word"));
 
     for (sess, id, reason, recorded_other) in [
         (&s1, "race-custom", "wrong repo", Some("wrong repo")),
         (&s2, "race-default", "User denied tool execution", None),
+        // A user reason mentioning a timeout is still the user's deny, not "Timed out".
+        (&s3, "race-timeout-word", "this will timeout on prod", Some("this will timeout on prod")),
     ] {
         let (task, item) = spawn_approval(&handle, id, &sess.id, None).await;
         // The session view wins the broker...
@@ -792,6 +794,7 @@ async fn inbox_answer_losing_to_the_session_view_records_the_session_decision() 
         assert_eq!(rec.answers.len(), 1, "{id}");
         assert_eq!(rec.answers[0].option_ids, vec!["deny"], "{id}: the real decision");
         assert_eq!(rec.answers[0].other_text.as_deref(), recorded_other, "{id}");
+        assert_eq!(rec.resolution_note.as_deref(), Some("Approval resolved"), "{id}");
     }
     handle.shutdown().await.unwrap();
 }

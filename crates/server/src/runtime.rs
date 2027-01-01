@@ -3263,11 +3263,11 @@ impl ServerState {
     ) {
         let dedup_key = format!("approval:{approval_id}");
         let note = match decision {
+            // Exact match on `ApprovalBroker`'s timeout reason (same rule as
+            // `approval_decision_user_inbox_answer`), so a user's deny reason that merely
+            // mentions a timeout isn't labelled "Timed out".
             horsie_core::ApprovalDecision::Deny(reason)
-                if {
-                    let lower = reason.to_ascii_lowercase();
-                    lower.contains("timed out") || lower.contains("timeout")
-                } =>
+                if reason.trim().eq_ignore_ascii_case("Timed out") =>
             {
                 "Timed out"
             }

@@ -150,13 +150,7 @@ pub async fn resolve_user_inbox_item(
         .resolve_user_inbox_item_with_transition(&item_id, None, status, req.note.as_deref())?;
 
     state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
-    // Old clients only know Done/Dismiss: "Done" on an FYI is its "Got it".
-    let action = if item.item_type == UserInboxItemType::Fyi && status == UserInboxStatus::Done {
-        ResolutionAction::Acknowledged
-    } else {
-        ResolutionAction::Resolved
-    };
-    deliver_user_inbox_resolution(&state, &item, was_open, action);
+    deliver_user_inbox_resolution(&state, &item, was_open, ResolutionAction::Resolved);
 
     Ok(Json(state.to_api_user_inbox_item(&item)))
 }
@@ -237,6 +231,15 @@ fn deliver_user_inbox_resolution(
     action: ResolutionAction,
 ) {
     let status = item.status;
+    // Old clients only know Done/Dismiss: "Done" on an FYI is its "Got it", on every path.
+    let action = if action == ResolutionAction::Resolved
+        && item.item_type == UserInboxItemType::Fyi
+        && status == UserInboxStatus::Done
+    {
+        ResolutionAction::Acknowledged
+    } else {
+        action
+    };
     let target_bot = item
         .bot_id
         .as_deref()
