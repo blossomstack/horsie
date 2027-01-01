@@ -19,7 +19,6 @@ import {
   type IssueDetail,
   type IssueLabel,
   type IssueStatus,
-  type LabelMatchMode,
 } from "../../api/issues";
 import type { Bot } from "../../api/types";
 import { useAppStore, useRouter } from "../../state";
@@ -41,6 +40,7 @@ import {
 } from "./boardLogic";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
 import { KanbanColumn, type DragDropTarget } from "./KanbanColumn";
+import { KanbanFilterBar } from "./KanbanFilterBar";
 import { KanbanToolbar } from "./KanbanToolbar";
 
 interface KanbanBoardViewProps {
@@ -66,10 +66,8 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
-  // Filter state
+  // Filter state (GitHub-style query string)
   const [query, setQuery] = useState("");
-  const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
-  const [labelMatch, setLabelMatch] = useState<LabelMatchMode>("any");
 
   // Per-lane display-only sort state (persisted in localStorage)
   const [laneSorts, setLaneSorts] = useState<LaneSortMap>(() => loadLaneSorts());
@@ -134,8 +132,6 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
   // Reset filters and load board when switching spaces
   useEffect(() => {
     setQuery("");
-    setSelectedLabels([]);
-    setLabelMatch("any");
     setActionError(null);
     setDetail(null);
     void fetchBoard(false);
@@ -262,16 +258,13 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
   }, []);
 
   // Filtered & grouped columns
-  const filteredItems = useMemo(
-    () => filterBoardItems(items, { q: query, labels: selectedLabels, labelMatch }),
-    [items, query, selectedLabels, labelMatch],
-  );
+  const filteredItems = useMemo(() => filterBoardItems(items, query), [items, query]);
 
   const columnsByStatus = useMemo(
     () => groupByColumn(filteredItems, laneSorts),
     [filteredItems, laneSorts],
   );
-  const hasActiveFilter = query.trim().length > 0 || selectedLabels.length > 0;
+  const hasActiveFilter = query.trim().length > 0;
 
   // Navigation helpers
   const handleSelectIssue = useCallback(
@@ -640,41 +633,21 @@ export function KanbanBoardView({ spaceId, issueId }: KanbanBoardViewProps) {
     [api, spaceName, navigate, spaceId],
   );
 
-  const handleToggleFilterLabel = useCallback((name: string) => {
-    setSelectedLabels((prev) => {
-      const exists = prev.some((l) => l.toLowerCase() === name.toLowerCase());
-      return exists
-        ? prev.filter((l) => l.toLowerCase() !== name.toLowerCase())
-        : [...prev, name];
-    });
-  }, []);
-
-  const handleClearLabelFilters = useCallback(() => {
-    setSelectedLabels([]);
-  }, []);
-
-  const handleClearFilters = useCallback(() => {
-    setQuery("");
-    setSelectedLabels([]);
-  }, []);
-
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)]">
       <KanbanToolbar
         spaceName={spaceName}
         totalCount={items.length}
         filteredCount={filteredItems.length}
+        hasActiveFilter={hasActiveFilter}
+        onQuickAdd={handleQuickAdd}
+        creating={creating}
+      />
+
+      <KanbanFilterBar
         query={query}
         onQueryChange={setQuery}
         spaceLabels={spaceLabels}
-        selectedLabels={selectedLabels}
-        labelMatch={labelMatch}
-        onToggleLabel={handleToggleFilterLabel}
-        onLabelMatchChange={setLabelMatch}
-        onClearLabelFilters={handleClearLabelFilters}
-        onClearFilters={handleClearFilters}
-        onQuickAdd={handleQuickAdd}
-        creating={creating}
       />
 
       {/* Error banner for transient move/mutation failures */}
