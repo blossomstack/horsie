@@ -2,6 +2,7 @@ import type { HorsieApiClient } from "./client";
 import type {
   AgentTarget,
   ContentBlock,
+  InterruptSessionResponse,
   OkResponse,
   PermissionMode,
   Session,
@@ -173,8 +174,8 @@ export function sendSessionMessage(
 export function interruptSession(
   client: HorsieApiClient,
   sessionId: string,
-): Promise<OkResponse> {
-  return client.request<OkResponse>(
+): Promise<InterruptSessionResponse> {
+  return client.request<InterruptSessionResponse>(
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/interrupt`,
     { method: "POST" },
   );

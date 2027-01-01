@@ -638,13 +638,17 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     const targetSessionId = resolvedSessionId;
     if (!targetSessionId) return;
     try {
-      await interruptSession(api, targetSessionId);
+      const res = await interruptSession(api, targetSessionId);
+      // Stop dropped queued messages (the server posts a notice naming them): resync the queue.
+      if (res.discardedMessages) {
+        void refreshSession(targetSessionId, { silent: true });
+      }
     } catch (err) {
       if (activeSessionIdRef.current === targetSessionId) {
         setSendError(err instanceof Error ? err.message : "Failed to stop turn");
       }
     }
-  }, [api, resolvedSessionId]);
+  }, [api, refreshSession, resolvedSessionId]);
 
   // Cancel queued pending message
   const handleCancelPending = useCallback(

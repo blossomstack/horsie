@@ -17,8 +17,8 @@ use crate::settings::SettingsService;
 use crate::oversight::{DelegationTurnOutcome, OversightExtension, report_delegations};
 use crate::space_bot_tools::SpaceBotExtension;
 use crate::ti_tools::{
-    MessageDeliveryMode, SessionRunState, SessionStatusSnapshot, TiAdminContext, TiAdminExtension,
-    TiStateChange, classify_message_delivery,
+    MessageDeliveryMode, SessionRunState, SessionStatusSnapshot, SessionStopOutcome,
+    TiAdminContext, TiAdminExtension, TiStateChange, classify_message_delivery,
 };
 use chrono::{DateTime, Local, Utc};
 use horsie_api::bots::BotSummary;
@@ -1402,12 +1402,56 @@ impl ServerState {
         }
     }
 
+    /// Tool-initiated stop (`space_sessions stop`, `ti_bots reset_worker` fallback): interrupts the
+    /// turn like [`Self::halt_session_turn`], then runs the messages queued for the session (e.g.
+    /// sent while the turn waited on an approval) as the next turn, in queue order. It never drops
+    /// them: a paused bot keeps them queued, and a turn that doesn't exit in time starts them
+    /// itself when it does exit (see `run_session_loop`).
+    pub async fn stop_session(self: &Arc<Self>, session_id: &str) -> SessionStopOutcome {
+        // Counted before the turn exits: a cancelled run that exits may start the queue itself.
+        let queued_messages = self
+            .store
+            .pending_message_ids(session_id)
+            .map(|ids| ids.len())
+            .unwrap_or(0);
+        let was_running = self.halt_session_turn(session_id).await;
+        let stopped = self.cancelled_run_exited(session_id);
+        let bot_paused = matches!(
+            self.store.get_bot_by_session_id(session_id),
+            Ok(Some(bot)) if bot.paused
+        );
+        // On a dispatch miss, the exiting run may already have started (or even finished) the
+        // queue: a live run, or fewer queued messages than before, means it did.
+        let queued_resumed = queued_messages > 0
+            && stopped
+            && !bot_paused
+            && (self.dispatch_pending_messages(session_id)
+                || self.is_session_running(session_id)
+                || self
+                    .store
+                    .pending_message_ids(session_id)
+                    .is_ok_and(|ids| ids.len() < queued_messages));
+        if queued_messages > 0 {
+            tracing::info!(
+                session_id = %session_id,
+                queued_messages,
+                queued_resumed,
+                "stop kept queued messages for the next turn"
+            );
+        }
+        SessionStopOutcome {
+            was_running,
+            queued_messages,
+            queued_resumed,
+        }
+    }
+
     /// Interrupts a running turn (or parked background-task CLI) on `session_id`, awaits runtime
     /// resource teardown, and keeps the session unarchived. If a wedged ACP worker ignores
     /// `session/cancel` past the cancel grace window, forcefully kills and evicts it.
     /// Returns `true` if the session was running or waiting on background tasks; safe and
-    /// idempotent when already idle.
-    pub async fn stop_session(&self, session_id: &str) -> bool {
+    /// idempotent when already idle. Leaves queued messages alone.
+    async fn halt_session_turn(&self, session_id: &str) -> bool {
         let token = self
             .active_runs
             .lock()
@@ -1426,7 +1470,7 @@ impl ServerState {
 
         if token.is_some() {
             let grace = self.agy.cancel_grace() + Duration::from_millis(500);
-            if !self.wait_for_session_idle(session_id, grace).await {
+            if !self.wait_for_cancelled_run_exit(session_id, grace).await {
                 tracing::warn!(
                     session_id = %session_id,
                     grace_ms = grace.as_millis() as u64,
@@ -1434,7 +1478,7 @@ impl ServerState {
                 );
                 let _ = self.agy.force_reset_worker(session_id).await;
                 let _ = self
-                    .wait_for_session_idle(session_id, Duration::from_secs(2))
+                    .wait_for_cancelled_run_exit(session_id, Duration::from_secs(2))
                     .await;
             }
         }
@@ -1442,16 +1486,37 @@ impl ServerState {
     }
 
     async fn wait_for_session_idle(&self, session_id: &str, timeout: Duration) -> bool {
+        self.wait_for_run_state(timeout, || !self.is_session_running(session_id))
+            .await
+    }
+
+    /// Waits until the cancelled run of `session_id` has exited: the session is idle, or the run
+    /// now registered is a new one (a cancelled run that exits starts the queued messages itself).
+    async fn wait_for_cancelled_run_exit(&self, session_id: &str, timeout: Duration) -> bool {
+        self.wait_for_run_state(timeout, || self.cancelled_run_exited(session_id))
+            .await
+    }
+
+    /// No cancelled run is left on `session_id` (it's idle, or running a new, live turn).
+    fn cancelled_run_exited(&self, session_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .expect("active_runs mutex poisoned")
+            .get(session_id)
+            .is_none_or(|tok| !tok.is_cancelled())
+    }
+
+    async fn wait_for_run_state(&self, timeout: Duration, done: impl Fn() -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.run_finished_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.is_session_running(session_id) {
+            if done() {
                 return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return !self.is_session_running(session_id);
+                return done();
             }
         }
     }
@@ -1699,7 +1764,7 @@ impl ServerState {
                 if let Some(state) = weak.upgrade() {
                     state.stop_session(&session_id).await
                 } else {
-                    false
+                    SessionStopOutcome::default()
                 }
             })
         }));
@@ -1838,6 +1903,55 @@ impl ServerState {
                 .expect("unreported_cancels mutex poisoned")
                 .insert(session_id.to_string());
         }
+    }
+
+    /// A user's Stop (desktop / web / iOS, `POST /sessions/{id}/interrupt`): interrupts the turn
+    /// and, because the user asked for everything to stop, drops the session's queued messages
+    /// instead of running them. The drop is never silent: it returns one preview per dropped
+    /// message and records a "queued message discarded" notice in the session transcript.
+    /// Tools stop with [`Self::stop_session`] instead, which keeps the queue.
+    pub fn user_interrupt_session(&self, session_id: &str) -> (bool, Vec<String>) {
+        // Drop the queue before cancelling, so the cancelled run can't exit first and start it.
+        // Anything sent after this point runs once the stopped turn exits.
+        let discarded = self.discard_pending_messages(session_id);
+        (self.interrupt_session(session_id), discarded)
+    }
+
+    /// Drops the interactive queued messages of `session_id` (bot wake-ups stay queued so their
+    /// inbox events are redelivered) and records one transcript notice naming them. Returns their
+    /// previews, oldest first.
+    fn discard_pending_messages(&self, session_id: &str) -> Vec<String> {
+        let previews: Vec<String> = self
+            .store
+            .discard_interactive_pending_messages(session_id)
+            .unwrap_or_default()
+            .iter()
+            .map(queued_message_preview)
+            .collect();
+        if previews.is_empty() {
+            return previews;
+        }
+        let notice = discarded_messages_notice(&previews);
+        tracing::info!(
+            session_id = %session_id,
+            discarded = previews.len(),
+            "user stop discarded queued messages"
+        );
+        let _ = self.store.record_error(session_id, &notice);
+        let space_id = self
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.space_id);
+        let _ = self.event_tx.send(to_api_server_event(
+            &AgentEvent::Error {
+                session_id: session_id.to_string(),
+                message: notice,
+            },
+            space_id,
+        ));
+        previews
     }
 
     pub fn interrupt_session(&self, session_id: &str) -> bool {
@@ -2653,13 +2767,35 @@ impl ServerState {
         if let Ok(Some(updated)) = self.store.get_session(&session_id) {
             self.emit_session_updated(&updated);
         } else {
-            self.emit_sessions_updated(Some(space_id), Some(session_id));
+            self.emit_sessions_updated(Some(space_id), Some(session_id.clone()));
         }
         // Only now, so a maintainer woken by these sees the session idle and can message it.
         for msg in reports {
             self.deliver_bot_inbox_event(Some(msg));
         }
+        if cancel.is_cancelled() {
+            self.run_queue_left_by_stop(&session_id);
+        }
         self.live_run_loops.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// A cancelled run pops nothing, so a stop leaves the queue behind. What is still queued when
+    /// it exits was meant to run (a tool stop keeps the queue; a user Stop already dropped the
+    /// earlier messages, so the rest were sent after it): start it now. Bot sessions keep their own
+    /// wake-up handling, and archived / deleted sessions and shutdown start nothing.
+    fn run_queue_left_by_stop(self: &Arc<Self>, session_id: &str) {
+        if self.shutdown.is_cancelled()
+            || matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)))
+            || !matches!(self.store.get_session(session_id), Ok(Some(s)) if s.archived_at.is_none())
+        {
+            return;
+        }
+        if self.dispatch_pending_messages(session_id) {
+            tracing::info!(
+                session_id = %session_id,
+                "stopped turn exited; running the messages queued behind it"
+            );
+        }
     }
 
     /// The newest error recorded for the session's current turn, if any.
@@ -4288,6 +4424,38 @@ enum RunTransition {
     Message(Message, bool),
     Resume,
     Finish,
+}
+
+const QUEUED_PREVIEW_CHARS: usize = 80;
+
+/// A queued message as one short line: its visible text with whitespace collapsed, at most
+/// [`QUEUED_PREVIEW_CHARS`] characters, or `[attachment]` when it has no text.
+fn queued_message_preview(msg: &Message) -> String {
+    let text = horsie_extensions::extract_visible_text(msg);
+    let preview = crate::comms_router::truncate_snippet(&text, QUEUED_PREVIEW_CHARS);
+    if preview.is_empty() {
+        "[attachment]".to_string()
+    } else {
+        preview
+    }
+}
+
+/// Transcript notice for queued messages a user Stop dropped.
+fn discarded_messages_notice(previews: &[String]) -> String {
+    let quoted = previews
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if previews.len() == 1 {
+        "queued message"
+    } else {
+        "queued messages"
+    };
+    format!(
+        "Stop discarded {} {noun} without running: {quoted}",
+        previews.len()
+    )
 }
 
 fn silent_user_turn_notice(turn_messages: &[Message]) -> Option<(&'static str, &'static str)> {

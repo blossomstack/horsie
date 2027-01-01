@@ -1696,6 +1696,53 @@ mod tests {
         assert!(remaining.contains(&delivered.id));
     }
 
+    // #HorsieDev/235: a user Stop drops interactive queued messages (and their Comms mirrors) in
+    // queue order, and leaves unattended rows (bot inbox wake-ups) queued.
+    #[test]
+    fn discard_interactive_pending_messages_keeps_unattended_rows() {
+        let dir = TempDir::new("ti-comms-discard");
+        let store = SessionStore::open(&dir.0).expect("open store");
+        let space = store.create_space("Queue").expect("space");
+        let bot = store
+            .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Medium)
+            .expect("bot");
+        let text = |t: &str| Message::new(Role::User, vec![ContentBlock::Text { text: t.into() }]);
+        let first = text("first");
+        let wake = text("wake-up");
+        let second = text("second");
+        for (msg, unattended) in [(&first, false), (&wake, true), (&second, false)] {
+            store
+                .enqueue_pending_message_with_mode(&bot.session_id, msg, unattended)
+                .expect("enqueue");
+            store
+                .insert_comms_feed_item(&feed_item_for(msg, &bot.session_id))
+                .expect("mirror");
+        }
+
+        let dropped = store
+            .discard_interactive_pending_messages(&bot.session_id)
+            .unwrap();
+        let dropped_ids: Vec<_> = dropped.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(dropped_ids, vec![first.id.clone(), second.id.clone()]);
+        let left = store.list_pending_messages(&bot.session_id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, wake.id);
+        let feed: Vec<String> = store
+            .list_comms_feed(None, None, 50)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert!(!feed.contains(&first.id) && !feed.contains(&second.id));
+        assert!(feed.contains(&wake.id));
+        assert!(
+            store
+                .discard_interactive_pending_messages(&bot.session_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     // A-5 / A-6: extraction is pure and classifies SVG as non-image for both block kinds.
     #[test]
     fn extract_comms_attachments_is_pure_and_rejects_svg_as_image() {

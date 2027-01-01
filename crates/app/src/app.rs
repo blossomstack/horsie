@@ -15854,6 +15854,8 @@ impl TiApp {
             run.pending_question = None;
             run.pending_approval = None;
             run.selected_question_options.clear();
+            // The server drops queued messages on a user Stop (and posts a notice naming them).
+            run.pending_messages.clear();
         }
         if let Some(client) = self.server_client.clone() {
             let sid = session_id.to_string();

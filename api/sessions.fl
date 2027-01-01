@@ -201,6 +201,21 @@ struct SendMessageResponse {
     delivery: Option<String>,
 }
 
+/// Queued messages a user Stop dropped instead of running them.
+struct DiscardedMessages {
+    count: u64,
+    /// One short single-line preview per dropped message, in queue order.
+    previews: Vec<String>,
+}
+
+/// `POST /sessions/{id}/interrupt`. A user Stop also clears the session's queued messages;
+/// `discarded_messages` is set only when it dropped at least one.
+struct InterruptSessionResponse {
+    ok: bool,
+    #[skip_if_none]
+    discarded_messages: Option<DiscardedMessages>,
+}
+
 struct SessionUsageSummary {
     session_id: String,
     context_used: u64,

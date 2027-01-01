@@ -718,7 +718,7 @@ impl Tool for SpaceSessionsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "space_sessions".to_string(),
-            description: "Manage coding sessions within THIS space only: list sessions (with live running/idle/waiting state), inspect a session's recent messages and tool activity (with optional full_text), create a new session (optionally with an initial prompt to start immediately), send/delegate a task prompt to an existing session (reporting started/steered/queued delivery), stop a running turn, rename, open in UI, archive, or delete.".to_string(),
+            description: "Manage coding sessions within THIS space only: list sessions (with live running/idle/waiting state), inspect a session's recent messages and tool activity (with optional full_text), create a new session (optionally with an initial prompt to start immediately), send/delegate a task prompt to an existing session (reporting started/steered/queued delivery), stop a running turn, rename, open in UI, archive, or delete. send_message returns `delivery`: \"started\" (new turn), \"steered\" (fed into the running turn), or \"queued\" (the turn is waiting on a tool approval or question; the prompt runs after it). stop cancels the current turn (a pending approval/question is resolved as cancelled) and KEEPS queued prompts: they run next as a new turn, in the order they were sent (automated wake-ups after them). It returns {was_running, queued_messages, queued_resumed}; queued_resumed=false with queued_messages>0 means the turn hadn't exited yet: they stay queued and start when it does (get shows session.queued_messages), so don't resend them. A user's Stop button in the app drops queued prompts instead, with a notice in the session. Archive and delete drop queued prompts.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -995,6 +995,12 @@ impl Tool for SpaceSessionsTool {
                             "current_turn_started_at": status.current_turn_started_at.map(|dt| dt.to_rfc3339()),
                             "last_activity_at": status.last_activity_at.to_rfc3339(),
                             "updated_at": sess.updated_at.to_rfc3339(),
+                            "queued_messages": self
+                                .admin
+                                .store
+                                .pending_message_ids(&sess.id)
+                                .map(|ids| ids.len())
+                                .unwrap_or(0),
                         },
                         "total_messages": messages.len(),
                         "recent_messages": recent,
@@ -1202,14 +1208,16 @@ impl Tool for SpaceSessionsTool {
 
                 match action {
                     "stop" => {
-                        let was_running = self.admin.stop_session(&sess.id).await;
+                        let stopped = self.admin.stop_session(&sess.id).await;
                         Ok(ToolResult::text(
                             &call.id,
                             &call.name,
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "session_id": sess.id,
-                                "was_running": was_running,
+                                "was_running": stopped.was_running,
+                                "queued_messages": stopped.queued_messages,
+                                "queued_resumed": stopped.queued_resumed,
                             }))
                             .unwrap_or_default(),
                         ))

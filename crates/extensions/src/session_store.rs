@@ -5661,6 +5661,49 @@ impl SessionStore {
         })
     }
 
+    /// Removes every interactive queued message of `session_id` (what a user's Stop drops), with
+    /// the Comms feed items mirrored for them, in one transaction, and returns them oldest first.
+    /// Unattended rows (bot inbox wake-ups, notifications) stay queued.
+    pub fn discard_interactive_pending_messages(&self, session_id: &str) -> Result<Vec<Message>> {
+        self.write(|tx| {
+            let rows = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, id, message_json FROM pending_messages
+                         WHERE session_id = ?1 AND unattended = 0
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(params![session_id], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(storage_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(storage_err)?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (seq, id, raw) in rows {
+                tx.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
+                    .map_err(storage_err)?;
+                tx.execute(
+                    "DELETE FROM comms_feed_items WHERE id = ?1 AND recipient_session_id = ?2",
+                    params![id, session_id],
+                )
+                .map_err(storage_err)?;
+                match serde_json::from_str::<Message>(&raw) {
+                    Ok(msg) => out.push(msg),
+                    Err(err) => warn_unparseable_pending_message(session_id, &id, &raw, &err),
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn clear_pending_messages(&self, session_id: &str) -> Result<()> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(
