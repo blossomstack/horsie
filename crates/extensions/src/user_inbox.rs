@@ -414,9 +414,13 @@ pub fn normalize_user_inbox_content(
         let mut options = Vec::with_capacity(q.options.len());
         for (oi, o) in q.options.into_iter().enumerate() {
             let oid = match o.id.as_str() {
-                id if id.trim().is_empty() => format!("o{}", oi + 1),
-                id if content.system => id.to_string(),
-                id => id.trim().to_string(),
+                // A generated id would mean nothing to the waiting turn.
+                raw if raw.trim().is_empty() && content.system => {
+                    return invalid(format!("question '{id}': system option without an id"));
+                }
+                raw if raw.trim().is_empty() => format!("o{}", oi + 1),
+                raw if content.system => raw.to_string(),
+                raw => raw.trim().to_string(),
             };
             // System prompts keep the agent's option ids verbatim (they go back to the turn).
             if !content.system && !valid_id(&oid) {
@@ -485,13 +489,13 @@ fn build_answer(
     let Some(question) = questions.iter().find(|q| q.id == qid) else {
         return invalid(format!("unknown question id '{qid}'"));
     };
+    // Ids match exactly (system prompts keep the agent's ids verbatim, whitespace included).
     let mut option_ids: Vec<String> = Vec::new();
-    for raw in &input.option_ids {
-        let oid = raw.trim().to_string();
-        if oid.is_empty() || option_ids.contains(&oid) {
+    for oid in &input.option_ids {
+        if oid.trim().is_empty() || option_ids.contains(oid) {
             continue;
         }
-        option_ids.push(oid);
+        option_ids.push(oid.clone());
     }
     let other_text = normalize_opt(input.other_text.as_deref());
     let mut option_labels = Vec::with_capacity(option_ids.len());
@@ -674,13 +678,20 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
     let questions_raw: Option<String> = row.get(19)?;
     let answers_raw: Option<String> = row.get(20)?;
     let stored_type = item_type_raw.as_deref().and_then(UserInboxItemType::parse);
+    let stored_questions: Vec<UserInboxQuestion> = questions_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    // A `question` row whose questions are missing/unreadable falls back to the legacy view so
+    // it can still be answered (Done / Not now) instead of getting stuck.
+    let stored_type = match stored_type {
+        Some(UserInboxItemType::Question) if stored_questions.is_empty() => None,
+        other => other,
+    };
     let (item_type, questions, answers, legacy) = match stored_type {
         Some(t) => (
             t,
-            questions_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default(),
+            stored_questions,
             answers_raw
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
@@ -770,9 +781,10 @@ impl SessionStore {
     }
 
     /// [`Self::upsert_user_inbox_item`] with v2 content (`fyi` / `question` + questions).
-    /// `None` stores a legacy item (read back as a Done / Not now question).
+    /// `None` creates a legacy item (read back as a Done / Not now question), and on a dedup
+    /// update keeps the existing content and answers (e.g. a title-only refresh).
     ///
-    /// A dedup update replaces the content; saved answers are kept only when the type and
+    /// A dedup update with content replaces it; saved answers are kept only when the type and
     /// questions are unchanged.
     pub fn upsert_user_inbox_item_with_content(
         &self,
@@ -843,11 +855,12 @@ impl SessionStore {
                      session_id = COALESCE(?7, session_id),
                      updated_at = ?8,
                      answers_json = CASE
+                         WHEN ?10 IS NULL THEN answers_json
                          WHEN item_type IS ?10 AND questions_json IS ?11 THEN answers_json
                          ELSE NULL
                      END,
-                     item_type = ?10,
-                     questions_json = ?11
+                     item_type = COALESCE(?10, item_type),
+                     questions_json = CASE WHEN ?10 IS NULL THEN questions_json ELSE ?11 END
                  WHERE id = ?9",
                 params![
                     title,
@@ -1094,9 +1107,10 @@ impl SessionStore {
         let note = normalize_opt(note);
         let now = Utc::now().to_rfc3339();
         tx.execute(
+            // Keep a note saved with partial answers when resolving without a new note.
             "UPDATE user_inbox_items
              SET status = ?1,
-                 resolution_note = ?2,
+                 resolution_note = COALESCE(?2, resolution_note),
                  resolved_at = ?3,
                  updated_at = ?4
              WHERE id = ?5",
@@ -2364,6 +2378,26 @@ mod tests {
         assert_eq!(same.id, item.id);
         assert_eq!(same.answers.len(), 1, "unchanged questions keep answers");
 
+        // A content-less (title-only) dedup upsert keeps the v2 content and answers.
+        let title_only = store
+            .upsert_user_inbox_item(v2_input(&space.id, "Two (bumped)", Some("two")))
+            .unwrap();
+        assert_eq!(title_only.title, "Two (bumped)");
+        assert!(!title_only.legacy);
+        assert_eq!(title_only.questions.len(), 2);
+        assert_eq!(title_only.answers.len(), 1);
+
+        // A partial-answer note survives a later resolve without a note.
+        store
+            .answer_user_inbox_item(&item.id, None, &[ans("a", &["n"], None)], Some("prefer no"))
+            .unwrap();
+        let dismissed = store
+            .resolve_user_inbox_item(&item.id, None, UserInboxStatus::Dismissed, None)
+            .unwrap();
+        assert_eq!(dismissed.resolution_note.as_deref(), Some("prefer no"));
+        assert_eq!(dismissed.answers.len(), 1, "partial answers kept on dismiss");
+        let item = store.reopen_user_inbox_item(&item.id, None).unwrap();
+
         let mut changed = questions;
         changed[1].options.push(opt("m", "Maybe"));
         let changed = store
@@ -2685,6 +2719,19 @@ mod tests {
         let store = SessionStore::open(&dir).unwrap();
         let old = store.get_user_inbox_item("old").unwrap().unwrap();
         assert!(old.legacy);
+        // An unreadable `questions_json` on a question row falls back to the legacy view.
+        {
+            let conn = Connection::open(horsie_core::resolve_db_path(&dir)).unwrap();
+            conn.execute(
+                "INSERT INTO user_inbox_items (id, space_id, title, status, created_at, updated_at, item_type, questions_json)
+                 VALUES ('broken', ?1, 'Broken', 'open', 'x', 'x', 'question', '{not json')",
+                params![&space_id],
+            )
+            .unwrap();
+        }
+        let broken = store.get_user_inbox_item("broken").unwrap().unwrap();
+        assert!(broken.legacy);
+        assert_eq!(broken.questions[0].id, LEGACY_QUESTION_ID);
         assert_eq!(old.item_type, UserInboxItemType::Question);
         assert_eq!(old.kind, UserInboxKind::Review);
         let fyi = store

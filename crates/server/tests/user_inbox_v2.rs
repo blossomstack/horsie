@@ -531,6 +531,24 @@ async fn approvals_and_ask_user_answered_through_inbox_reach_the_waiting_turn() 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(approval_broker.get_pending_by_id("appr-v2").is_some());
 
+    // A note only goes with deny (as the reason); ask_user takes free text in otherText.
+    let (status, _) = post(
+        &base,
+        &format!("/user-inbox/{}/answer", appr.id),
+        json!({ "answers": [{ "questionId": "decision", "optionIds": ["allow_once"] }], "note": "ok" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post(
+        &base,
+        &format!("/user-inbox/{}/answer", qi.id),
+        json!({ "answers": [{ "questionId": "answer", "optionIds": ["red"] }], "note": "hi" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(approval_broker.get_pending_by_id("appr-v2").is_some());
+    assert!(question_broker.get_pending("q-inbox").is_some());
+
     // Approval answered in the inbox → the waiting turn gets AllowOnce.
     let (status, body) = post(
         &base,
@@ -606,6 +624,53 @@ async fn approvals_and_ask_user_answered_through_inbox_reach_the_waiting_turn() 
     };
     assert_eq!(qs_after.status, UserInboxStatus::Dismissed);
     assert_eq!(qs_after.answers[0].option_labels, vec!["Blue"]);
+
+    // Deny with a note → the note is the denial reason the turn sees, and is recorded.
+    let sess_deny = new_session("Deny");
+    let deny_task = {
+        let broker = approval_broker.clone();
+        let events = agent_events.clone();
+        let req = ApprovalRequest {
+            id: "appr-deny".into(),
+            session_id: sess_deny.id.clone(),
+            tool_call_id: "tc-deny".into(),
+            tool_name: "bash".into(),
+            arguments: json!({ "command": "rm -rf build" }),
+            reason: "Confirm bash".into(),
+            source: PolicyDecisionSource::Rule,
+        };
+        tokio::spawn(async move { broker.request(req, &events, CancellationToken::new()).await })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deny_item = loop {
+        let open = list(&base, "open").await;
+        if let Some(item) = open
+            .items
+            .into_iter()
+            .find(|i| i.dedup_key.as_deref() == Some("approval:appr-deny"))
+        {
+            break item;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "deny approval never surfaced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let (status, body) = post(
+        &base,
+        &format!("/user-inbox/{}/answer", deny_item.id),
+        json!({ "answers": [{ "questionId": "decision", "optionIds": ["deny"] }], "note": "use the staging DB" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let denied: UserInboxItem = serde_json::from_value(body).unwrap();
+    let recorded = &denied.answers.as_ref().unwrap()[0];
+    assert_eq!(recorded.option_ids, vec!["deny"]);
+    assert_eq!(recorded.other_text.as_deref(), Some("use the staging DB"));
+    let decision = tokio::time::timeout(Duration::from_secs(5), deny_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision, ApprovalDecision::Deny("use the staging DB".into()));
 
     // System prompts never send `user_inbox_resolved` to the maintainer (the turn gets them).
     assert!(resolved_events(&handle, &maintainer.id).is_empty());

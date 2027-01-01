@@ -324,7 +324,7 @@ fn deliver_user_inbox_resolution(
             (_, UserInboxStatus::Open) => "open",
         };
         let title = format!("User inbox item {action_word}: {}", item.title);
-        let mut body = if action_word == "answered" {
+        let mut body = if (action, status) == (ResolutionAction::Answered, UserInboxStatus::Done) {
             format!("The user answered inbox item \"{}\" ({}).", item.title, item.id)
         } else {
             format!(
@@ -397,7 +397,7 @@ pub async fn answer_user_inbox_item(
         .ok_or_else(|| ServerError::not_found(format!("user inbox item not found: {item_id}")))?;
 
     if existing.is_transient() {
-        answer_transient_user_inbox_item(&state, &existing, &inputs)?;
+        answer_transient_user_inbox_item(&state, &existing, &inputs, req.note.as_deref())?;
         let item = state
             .store
             .get_user_inbox_item(&item_id)?
@@ -428,7 +428,9 @@ fn answer_transient_user_inbox_item(
     state: &Arc<ServerState>,
     item: &UserInboxItemRecord,
     inputs: &[UserInboxAnswerInput],
+    note: Option<&str>,
 ) -> Result<(), ServerError> {
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
     if item.status != UserInboxStatus::Open {
         return Err(ServerError::bad_request(format!(
             "item is {}; this prompt can no longer be answered",
@@ -451,37 +453,72 @@ fn answer_transient_user_inbox_item(
 
     if let Some(approval_id) = key.strip_prefix("approval:") {
         let decision = match answer.option_ids.first().map(String::as_str) {
+            Some(APPROVAL_OPTION_ALLOW_ONCE | APPROVAL_OPTION_ALLOW_SESSION) if note.is_some() => {
+                return Err(ServerError::bad_request(
+                    "a note can only go with 'deny' (it becomes the denial reason)",
+                ));
+            }
             Some(APPROVAL_OPTION_ALLOW_ONCE) => ApprovalDecision::AllowOnce,
             Some(APPROVAL_OPTION_ALLOW_SESSION) => ApprovalDecision::AllowForSession,
-            Some(APPROVAL_OPTION_DENY) => ApprovalDecision::Deny("User denied".to_string()),
+            // Same default reason as the web inbox's inline Deny button.
+            Some(APPROVAL_OPTION_DENY) => {
+                ApprovalDecision::Deny(note.unwrap_or("User denied").to_string())
+            }
             _ => return Err(ServerError::bad_request("pick allow_once, allow_session or deny")),
         };
-        let pending = state.agent.approval_broker.get_pending_by_id(approval_id);
-        if !state.agent.approval_broker.submit(approval_id, decision.clone()) {
+        let Some(pending) = state.agent.approval_broker.get_pending_by_id(approval_id) else {
+            return Err(no_longer_pending());
+        };
+        let recorded = UserInboxAnswerInput {
+            other_text: note.map(str::to_string),
+            ..input.clone()
+        };
+        close_transient(state, key, recorded, "Approval resolved");
+        if !state.agent.approval_broker.submit(approval_id, decision) {
             return Err(no_longer_pending());
         }
-        if let Some(req) = pending {
-            state.pi.notify_steer(&req.session_id);
-        }
-        state.dismiss_approval_user_inbox_item(approval_id, &decision);
+        state.pi.notify_steer(&pending.session_id);
     } else if let Some(question_id) = key.strip_prefix("question:") {
+        if note.is_some() {
+            return Err(ServerError::bad_request(
+                "ask_user prompts take no note; put free text in otherText",
+            ));
+        }
         let qa = QuestionAnswer {
             question_id: question_id.to_string(),
             selected_options: answer.option_ids.clone(),
             freeform_text: answer.other_text.clone(),
             declined: false,
         };
-        let pending = state.agent.question_broker.get_pending(question_id);
+        let Some(pending) = state.agent.question_broker.get_pending(question_id) else {
+            return Err(no_longer_pending());
+        };
+        close_transient(state, key, input.clone(), "Question answered");
         if !state.agent.question_broker.submit_answer(qa.clone()) {
             return Err(no_longer_pending());
         }
-        if let Some(req) = pending {
-            state.record_question_answer_comms_feed_item(&req, &qa);
-            state.pi.notify_steer(&req.session_id);
-        }
-        state.dismiss_question_user_inbox_item(&qa);
+        state.record_question_answer_comms_feed_item(&pending, &qa);
+        state.pi.notify_steer(&pending.session_id);
     }
     Ok(())
+}
+
+/// Closes a system prompt's item with the user's exact answer BEFORE the broker is told, so
+/// the event loop's own close (on `ApprovalResolved` / `QuestionAnswered`) is a no-op and
+/// can't record a less precise answer first. If the broker then reports the prompt gone, the
+/// item was an orphan anyway (`GET /user-inbox` dismisses those too).
+fn close_transient(state: &Arc<ServerState>, key: &str, answer: UserInboxAnswerInput, note: &str) {
+    match state
+        .store
+        .close_transient_user_inbox_item_with_answers(key, &[answer], Some(note))
+    {
+        Ok(items) => {
+            for item in items {
+                state.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
+        }
+        Err(err) => tracing::warn!(dedup_key = %key, error = %err, "failed to close answered prompt item"),
+    }
 }
 
 /// `POST /api/v1/user-inbox/{id}/acknowledge`: "Got it" for `fyi` items (body optional:

@@ -3256,7 +3256,7 @@ impl ServerState {
     /// Auto-dismisses the User Inbox item associated with a resolved approval without waking
     /// the space maintainer or emitting a Comms feed item. Records `"Timed out"` when the
     /// decision indicates a timeout.
-    pub(crate) fn dismiss_approval_user_inbox_item(
+    fn dismiss_approval_user_inbox_item(
         &self,
         approval_id: &str,
         decision: &horsie_core::ApprovalDecision,
@@ -3298,7 +3298,7 @@ impl ServerState {
     /// Auto-dismisses the User Inbox item associated with an answered `ask_user` question
     /// (recording the structured answer) without waking the space maintainer or emitting
     /// extra Comms noise.
-    pub(crate) fn dismiss_question_user_inbox_item(&self, answer: &horsie_core::QuestionAnswer) {
+    fn dismiss_question_user_inbox_item(&self, answer: &horsie_core::QuestionAnswer) {
         let dedup_key = format!("question:{}", answer.question_id);
         let answers = question_answer_user_inbox_answer(answer)
             .into_iter()
@@ -4863,13 +4863,13 @@ pub(crate) fn approval_decision_user_inbox_answer(
             (horsie_extensions::APPROVAL_OPTION_ALLOW_SESSION, None)
         }
         horsie_core::ApprovalDecision::Deny(reason) => {
-            let lower = reason.to_ascii_lowercase();
-            if lower.contains("timed out")
-                || lower.contains("timeout")
-                || lower.contains("cancel")
-            {
+            // `ApprovalBroker`'s own denials (timeout, withdrawn prompt) carry no user choice.
+            let reason = reason.trim();
+            if reason.eq_ignore_ascii_case("Timed out") || reason.eq_ignore_ascii_case("Cancelled") {
                 return None;
             }
+            // The reason is a client default, not user text; the inbox route records a
+            // user's deny note itself.
             (horsie_extensions::APPROVAL_OPTION_DENY, None)
         }
     };
