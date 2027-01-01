@@ -4868,9 +4868,16 @@ pub(crate) fn approval_decision_user_inbox_answer(
             if reason.eq_ignore_ascii_case("Timed out") || reason.eq_ignore_ascii_case("Cancelled") {
                 return None;
             }
-            // The reason is a client default, not user text; the inbox route records a
-            // user's deny note itself.
-            (horsie_extensions::APPROVAL_OPTION_DENY, None)
+            // Known client defaults (web/desktop Deny buttons) aren't user text; anything else
+            // is the user's reason and is recorded.
+            const DEFAULT_DENY_REASONS: &[&str] =
+                &["User denied", "Denied by user", "User denied tool execution"];
+            let other_text = (!reason.is_empty()
+                && !DEFAULT_DENY_REASONS
+                    .iter()
+                    .any(|d| reason.eq_ignore_ascii_case(d)))
+            .then(|| reason.to_string());
+            (horsie_extensions::APPROVAL_OPTION_DENY, other_text)
         }
     };
     Some(horsie_extensions::UserInboxAnswerInput {

@@ -158,7 +158,8 @@ impl Tool for TiUserInboxTool {
                 can answer with \"Other…\" free text unless `allow_other` is false. Partial answers are saved; \
                 when every question is answered you get a `user_inbox_resolved` event whose metadata has \
                 `answers: [{question_id, option_ids, option_labels, other_text}]` plus the user's `note`, so \
-                act on the ids, not on prose.\n\
+                act on the ids, not on prose. `action: resolved` with `complete: false` means the user \
+                closed the item without answering (e.g. Done/Dismiss in an older app): ask again or follow up.\n\
                 - `fyi`: status updates the user should see but not answer (one \"Got it\" button; you get \
                 an `acknowledged` event at low priority).\n\
                 Items created without `type`/`questions` are legacy items shown as Done / Not now. \

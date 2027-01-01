@@ -150,7 +150,13 @@ pub async fn resolve_user_inbox_item(
         .resolve_user_inbox_item_with_transition(&item_id, None, status, req.note.as_deref())?;
 
     state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
-    deliver_user_inbox_resolution(&state, &item, was_open, ResolutionAction::Resolved);
+    // Old clients only know Done/Dismiss: "Done" on an FYI is its "Got it".
+    let action = if item.item_type == UserInboxItemType::Fyi && status == UserInboxStatus::Done {
+        ResolutionAction::Acknowledged
+    } else {
+        ResolutionAction::Resolved
+    };
+    deliver_user_inbox_resolution(&state, &item, was_open, action);
 
     Ok(Json(state.to_api_user_inbox_item(&item)))
 }
@@ -422,8 +428,8 @@ pub async fn answer_user_inbox_item(
 }
 
 /// Routes an inbox answer for a system approval / `ask_user` item to its broker (the same path
-/// as `POST /approvals/{id}/decision` and `/questions/{id}/answer`), then closes the item with
-/// the structured answer.
+/// as `POST /approvals/{id}/decision` and `/questions/{id}/answer`). Only if the broker accepts
+/// it is the structured answer recorded on the item; a 409 records nothing.
 fn answer_transient_user_inbox_item(
     state: &Arc<ServerState>,
     item: &UserInboxItemRecord,
@@ -431,13 +437,15 @@ fn answer_transient_user_inbox_item(
     note: Option<&str>,
 ) -> Result<(), ServerError> {
     let note = note.map(str::trim).filter(|n| !n.is_empty());
+    // A closed system prompt is "no longer pending" (answered elsewhere, timed out, expired on
+    // restart): the same 409 as a broker that no longer has it, whichever closed it first.
     if item.status != UserInboxStatus::Open {
-        return Err(ServerError::bad_request(format!(
-            "item is {}; this prompt can no longer be answered",
+        return Err(ServerError::conflict(format!(
+            "this prompt is no longer pending (item is {})",
             item.status.as_str()
         )));
     }
-    if item.legacy {
+    if item.legacy || item.unknown_format {
         return Err(ServerError::bad_request(
             "this prompt has no structured question; answer it in its session",
         ));
@@ -466,18 +474,19 @@ fn answer_transient_user_inbox_item(
             }
             _ => return Err(ServerError::bad_request("pick allow_once, allow_session or deny")),
         };
-        let Some(pending) = state.agent.approval_broker.get_pending_by_id(approval_id) else {
+        let pending = state.agent.approval_broker.get_pending_by_id(approval_id);
+        // The broker decides who wins (inbox vs. session view); record only an accepted answer.
+        if !state.agent.approval_broker.submit(approval_id, decision) {
             return Err(no_longer_pending());
-        };
+        }
+        if let Some(pending) = pending {
+            state.pi.notify_steer(&pending.session_id);
+        }
         let recorded = UserInboxAnswerInput {
             other_text: note.map(str::to_string),
             ..input.clone()
         };
-        close_transient(state, key, recorded, "Approval resolved");
-        if !state.agent.approval_broker.submit(approval_id, decision) {
-            return Err(no_longer_pending());
-        }
-        state.pi.notify_steer(&pending.session_id);
+        record_accepted_answer(state, &item.id, recorded, "Approval resolved");
     } else if let Some(question_id) = key.strip_prefix("question:") {
         if note.is_some() {
             return Err(ServerError::bad_request(
@@ -490,34 +499,38 @@ fn answer_transient_user_inbox_item(
             freeform_text: answer.other_text.clone(),
             declined: false,
         };
-        let Some(pending) = state.agent.question_broker.get_pending(question_id) else {
-            return Err(no_longer_pending());
-        };
-        close_transient(state, key, input.clone(), "Question answered");
+        let pending = state.agent.question_broker.get_pending(question_id);
         if !state.agent.question_broker.submit_answer(qa.clone()) {
             return Err(no_longer_pending());
         }
-        state.record_question_answer_comms_feed_item(&pending, &qa);
-        state.pi.notify_steer(&pending.session_id);
+        if let Some(pending) = pending {
+            state.record_question_answer_comms_feed_item(&pending, &qa);
+            state.pi.notify_steer(&pending.session_id);
+        }
+        record_accepted_answer(state, &item.id, input.clone(), "Question answered");
     }
     Ok(())
 }
 
-/// Closes a system prompt's item with the user's exact answer BEFORE the broker is told, so
-/// the event loop's own close (on `ApprovalResolved` / `QuestionAnswered`) is a no-op and
-/// can't record a less precise answer first. If the broker then reports the prompt gone, the
-/// item was an orphan anyway (`GET /user-inbox` dismisses those too).
-fn close_transient(state: &Arc<ServerState>, key: &str, answer: UserInboxAnswerInput, note: &str) {
+/// Records the inbox answer the broker just ACCEPTED on the item, overwriting whatever the
+/// event loop's close (on `ApprovalResolved` / `QuestionAnswered`) may already have written,
+/// since the inbox answer is more precise (e.g. carries the deny note). On a 409 nothing is
+/// recorded here, so the event loop's close records the answer that actually won.
+fn record_accepted_answer(
+    state: &Arc<ServerState>,
+    item_id: &str,
+    answer: UserInboxAnswerInput,
+    note: &str,
+) {
     match state
         .store
-        .close_transient_user_inbox_item_with_answers(key, &[answer], Some(note))
+        .record_transient_user_inbox_answer(item_id, &answer, Some(note))
     {
-        Ok(items) => {
-            for item in items {
-                state.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
-            }
+        Ok(Some(item)) => state.emit_user_inbox_updated(Some(item.id), Some(item.space_id)),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(item_id = %item_id, error = %err, "failed to record answered prompt")
         }
-        Err(err) => tracing::warn!(dedup_key = %key, error = %err, "failed to close answered prompt item"),
     }
 }
 

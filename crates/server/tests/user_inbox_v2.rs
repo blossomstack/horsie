@@ -576,7 +576,7 @@ async fn approvals_and_ask_user_answered_through_inbox_reach_the_waiting_turn() 
         json!({ "answers": [{ "questionId": "decision", "optionIds": ["deny"] }] }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
 
     // ask_user answered in the inbox → the tool result is the same QuestionAnswer.
     let (status, body) = post(
@@ -678,6 +678,253 @@ async fn approvals_and_ask_user_answered_through_inbox_reach_the_waiting_turn() 
     handle.shutdown().await.unwrap();
 }
 
+/// Spawns a live approval request for `session_id` and waits for its inbox item.
+async fn spawn_approval(
+    handle: &ServerHandle,
+    id: &str,
+    session_id: &str,
+    timeout: Option<Duration>,
+) -> (
+    tokio::task::JoinHandle<Option<horsie_core::ApprovalDecision>>,
+    UserInboxItem,
+) {
+    use horsie_core::{ApprovalRequest, PolicyDecisionSource};
+    use tokio_util::sync::CancellationToken;
+    let broker = handle.state.agent.approval_broker.clone();
+    let events = handle.state.agent.event_sender();
+    let req = ApprovalRequest {
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        tool_call_id: format!("tc-{id}"),
+        tool_name: "bash".into(),
+        arguments: json!({ "command": "echo hi" }),
+        reason: "Confirm bash".into(),
+        source: PolicyDecisionSource::Rule,
+    };
+    let task = tokio::spawn(async move {
+        match timeout {
+            Some(t) => broker
+                .request_with_timeout(req, &events, CancellationToken::new(), t)
+                .await
+                .and_then(|r| r.ok()),
+            None => broker.request(req, &events, CancellationToken::new()).await.ok(),
+        }
+    });
+    let key = format!("approval:{id}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let item = loop {
+        if let Some(item) = list(&handle.base_url(), "open")
+            .await
+            .items
+            .into_iter()
+            .find(|i| i.dedup_key.as_deref() == Some(key.as_str()))
+        {
+            break item;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{key} never surfaced");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    (task, item)
+}
+
+/// Waits until the item leaves `open` (the event loop closes system prompts asynchronously).
+async fn wait_closed(handle: &ServerHandle, id: &str) -> horsie_extensions::UserInboxItemRecord {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rec = handle.state.store.get_user_inbox_item(id).unwrap().unwrap();
+        if rec.status != UserInboxStatus::Open {
+            return rec;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "item {id} never closed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn answer_decision(base: &str, item_id: &str, option: &str, note: Option<&str>) -> StatusCode {
+    let mut body = json!({ "answers": [{ "questionId": "decision", "optionIds": [option] }] });
+    if let Some(note) = note {
+        body["note"] = json!(note);
+    }
+    post(base, &format!("/user-inbox/{item_id}/answer"), body).await.0
+}
+
+#[tokio::test]
+async fn inbox_answer_losing_to_the_session_view_records_the_session_decision() {
+    use horsie_core::ApprovalDecision;
+    let (_dir, handle) = start("horsie-inbox-v2-race").await;
+    let base = handle.base_url();
+    let space = handle.state.store.create_space("Race").unwrap();
+    let mk = |t: &str| {
+        handle
+            .state
+            .store
+            .create_session_in_space(&space.id, Some(t.into()), "demo", "demo-1")
+            .unwrap()
+    };
+    let (s1, s2) = (mk("custom reason"), mk("default reason"));
+
+    for (sess, id, reason, recorded_other) in [
+        (&s1, "race-custom", "wrong repo", Some("wrong repo")),
+        (&s2, "race-default", "User denied tool execution", None),
+    ] {
+        let (task, item) = spawn_approval(&handle, id, &sess.id, None).await;
+        // The session view wins the broker...
+        let (status, body) = post(
+            &base,
+            &format!("/approvals/{id}/decision"),
+            json!({ "decision": { "type": "Deny", "value": reason } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["delivered"], true);
+        let decision = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision, Some(ApprovalDecision::Deny(reason.into())));
+        // ...so the inbox's later Allow is a 409 and records nothing.
+        assert_eq!(
+            answer_decision(&base, &item.id, "allow_once", None).await,
+            StatusCode::CONFLICT
+        );
+        let rec = wait_closed(&handle, &item.id).await;
+        assert_eq!(rec.status, UserInboxStatus::Dismissed);
+        assert_eq!(rec.answers.len(), 1, "{id}");
+        assert_eq!(rec.answers[0].option_ids, vec!["deny"], "{id}: the real decision");
+        assert_eq!(rec.answers[0].other_text.as_deref(), recorded_other, "{id}");
+    }
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn system_prompt_allow_session_validation_timeout_cancel_and_restart() {
+    use horsie_core::ApprovalDecision;
+    let (dir, handle) = start("horsie-inbox-v2-lifecycle").await;
+    let base = handle.base_url();
+    let space = handle.state.store.create_space("Life").unwrap();
+    let mk = |t: &str| {
+        handle
+            .state
+            .store
+            .create_session_in_space(&space.id, Some(t.into()), "demo", "demo-1")
+            .unwrap()
+    };
+
+    // allow_session through the inbox → AllowForSession; validation first, broker untouched.
+    let s = mk("allow session");
+    let (task, item) = spawn_approval(&handle, "a-sess", &s.id, None).await;
+    for bad in [
+        json!({ "answers": [{ "questionId": "nope", "optionIds": ["allow_once"] }] }),
+        json!({ "answers": [{ "questionId": "decision", "optionIds": ["allow_once", "deny"] }] }),
+        json!({ "answers": [{ "questionId": "decision", "optionIds": ["deny"], "otherText": "why" }] }),
+        json!({ "answers": [
+            { "questionId": "decision", "optionIds": ["deny"] },
+            { "questionId": "decision", "optionIds": ["deny"] }
+        ] }),
+    ] {
+        let (status, body) = post(&base, &format!("/user-inbox/{}/answer", item.id), bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} → {body}");
+    }
+    assert!(handle.state.agent.approval_broker.get_pending_by_id("a-sess").is_some());
+    assert_eq!(answer_decision(&base, &item.id, "allow_session", None).await, StatusCode::OK);
+    let decision = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert_eq!(decision, Some(ApprovalDecision::AllowForSession));
+    let rec = wait_closed(&handle, &item.id).await;
+    assert_eq!(rec.answers[0].option_labels, vec!["Allow for session"]);
+
+    // Timeout after the item exists: closed "Timed out", no answer, no longer answerable.
+    let s = mk("timeout");
+    let (task, item) = spawn_approval(&handle, "a-timeout", &s.id, Some(Duration::from_millis(300))).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(), None);
+    let rec = wait_closed(&handle, &item.id).await;
+    assert_eq!(rec.resolution_note.as_deref(), Some("Timed out"));
+    assert!(rec.answers.is_empty());
+    assert_eq!(answer_decision(&base, &item.id, "allow_once", None).await, StatusCode::CONFLICT);
+
+    // Cancel (session stop) after the item exists: closed, no answer recorded.
+    let s = mk("cancel");
+    let (task, item) = spawn_approval(&handle, "a-cancel", &s.id, None).await;
+    handle.state.agent.approval_broker.cancel_session(&s.id);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap();
+    let rec = wait_closed(&handle, &item.id).await;
+    assert_eq!(rec.status, UserInboxStatus::Dismissed);
+    assert!(rec.answers.is_empty(), "a cancelled prompt has no user answer");
+    assert_eq!(answer_decision(&base, &item.id, "deny", None).await, StatusCode::CONFLICT);
+
+    // Restart with a prompt still open: startup expires it; answering is rejected.
+    let s = mk("restart");
+    let (_task, item) = spawn_approval(&handle, "a-restart", &s.id, None).await;
+    handle.shutdown().await.unwrap();
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("restart server");
+    let base = handle.base_url();
+    let rec = handle.state.store.get_user_inbox_item(&item.id).unwrap().unwrap();
+    assert_eq!(rec.status, UserInboxStatus::Dismissed);
+    assert_eq!(rec.resolution_note.as_deref(), Some("Expired on server restart"));
+    assert!(rec.answers.is_empty());
+    assert_eq!(answer_decision(&base, &item.id, "allow_once", None).await, StatusCode::CONFLICT);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn old_client_done_maps_to_acknowledged_for_fyi_and_incomplete_for_questions() {
+    let (_dir, handle) = start("horsie-inbox-v2-old-done").await;
+    let base = handle.base_url();
+    let space = handle.state.store.create_space("Dev").unwrap();
+    let bot = handle
+        .state
+        .store
+        .ensure_space_bot(&space.id, ThinkingLevel::Medium)
+        .unwrap();
+    let fyi = handle
+        .state
+        .store
+        .upsert_user_inbox_item_with_content(
+            input(&space.id, &bot.id, "Deployed", UserInboxUrgency::Normal),
+            Some(UserInboxContent {
+                item_type: UserInboxItemType::Fyi,
+                questions: Vec::new(),
+                system: false,
+            }),
+        )
+        .unwrap();
+    let question_item = handle
+        .state
+        .store
+        .upsert_user_inbox_item_with_content(
+            input(&space.id, &bot.id, "Pick DB", UserInboxUrgency::Normal),
+            Some(UserInboxContent {
+                item_type: UserInboxItemType::Question,
+                questions: vec![question("db", &[("pg", "Postgres"), ("sqlite", "SQLite")], false, false)],
+                system: false,
+            }),
+        )
+        .unwrap();
+    for id in [&fyi.id, &question_item.id] {
+        let (status, body) =
+            post(&base, &format!("/user-inbox/{id}/resolve"), json!({ "status": "done" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let events = resolved_events(&handle, &bot.id);
+    let meta_of = |id: &str| -> (InboxSeverity, Value) {
+        let ev = events.iter().find(|m| m.metadata_json.contains(id)).unwrap();
+        (ev.severity, serde_json::from_str(&ev.metadata_json).unwrap())
+    };
+    let (sev, meta) = meta_of(&fyi.id);
+    assert_eq!(sev, InboxSeverity::Low);
+    assert_eq!(meta["action"], "acknowledged");
+    assert_eq!(meta["acknowledged"], true);
+    let (_, meta) = meta_of(&question_item.id);
+    assert_eq!(meta["action"], "resolved");
+    assert_eq!(meta["complete"], false, "closed without answering");
+    assert_eq!(meta["answers"], json!([]));
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn answering_a_prompt_that_is_no_longer_pending_is_a_conflict() {
     let (_dir, handle) = start("horsie-inbox-v2-orphan").await;
@@ -705,5 +952,14 @@ async fn answering_a_prompt_that_is_no_longer_pending_is_a_conflict() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // Nothing recorded on a 409; the next list dismisses the orphan.
+    let rec = handle.state.store.get_user_inbox_item(&item.id).unwrap().unwrap();
+    assert_eq!(rec.status, UserInboxStatus::Open);
+    assert!(rec.answers.is_empty());
+    let all = list(&base, "all").await;
+    let listed = all.items.iter().find(|i| i.id == item.id).unwrap();
+    assert_eq!(listed.status, ApiStatus::Dismissed);
+    assert_eq!(listed.resolution_note.as_deref(), Some("No longer pending"));
+    assert_eq!(listed.answers.as_deref(), Some(&[][..]));
     handle.shutdown().await.unwrap();
 }

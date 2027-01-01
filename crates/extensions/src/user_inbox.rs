@@ -589,12 +589,19 @@ pub struct UserInboxItemRecord {
     /// `questions`/`answers` are computed.
     #[serde(default)]
     pub legacy: bool,
+    /// `true` when the stored `item_type` or questions `version` is unknown to this server
+    /// (written by a newer one). Such items read as a `question` with no questions and can't
+    /// be answered here; resolve/dismiss still work.
+    #[serde(default)]
+    pub unknown_format: bool,
 }
 
 impl UserInboxItemRecord {
-    /// `true` when every question has an answer.
+    /// `true` when every question has an answer (never for unknown formats).
     pub fn all_questions_answered(&self) -> bool {
-        self.questions
+        !self.unknown_format
+            && self
+                .questions
             .iter()
             .all(|q| self.answers.iter().any(|a| a.question_id == q.id))
     }
@@ -677,27 +684,61 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
     let item_type_raw: Option<String> = row.get(18)?;
     let questions_raw: Option<String> = row.get(19)?;
     let answers_raw: Option<String> = row.get(20)?;
-    let stored_type = item_type_raw.as_deref().and_then(UserInboxItemType::parse);
-    let stored_questions: Vec<UserInboxQuestion> = questions_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    // Formats written by a newer server (unknown `item_type` or questions `version`) are shown
+    // but never answered here: guessing would record answers to questions we can't see.
+    let mut unknown_format = false;
+    let stored_type = match item_type_raw.as_deref() {
+        None => None,
+        Some(raw) => match UserInboxItemType::parse(raw) {
+            Some(t) => Some(t),
+            None => {
+                unknown_format = true;
+                Some(UserInboxItemType::Question)
+            }
+        },
+    };
+    let stored_questions = match stored_type {
+        Some(UserInboxItemType::Question) if !unknown_format => {
+            match parse_stored_questions(questions_raw.as_deref()) {
+                StoredQuestions::Known(qs) => qs,
+                StoredQuestions::UnknownVersion => {
+                    unknown_format = true;
+                    Vec::new()
+                }
+                StoredQuestions::Unreadable => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
     // A `question` row whose questions are missing/unreadable falls back to the legacy view so
     // it can still be answered (Done / Not now) instead of getting stuck.
     let stored_type = match stored_type {
-        Some(UserInboxItemType::Question) if stored_questions.is_empty() => None,
+        Some(UserInboxItemType::Question) if stored_questions.is_empty() && !unknown_format => None,
         other => other,
     };
     let (item_type, questions, answers, legacy) = match stored_type {
-        Some(t) => (
-            t,
-            stored_questions,
-            answers_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default(),
-            false,
-        ),
+        Some(t) => {
+            let mut answers: Vec<UserInboxAnswer> = if unknown_format {
+                Vec::new()
+            } else {
+                answers_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default()
+            };
+            // An OPEN item can't legitimately hold a complete answer set (completion resolves
+            // it); one left by an older server's reopen is stale, so it reads as unanswered and
+            // the next answer overwrites it.
+            if status == UserInboxStatus::Open
+                && !stored_questions.is_empty()
+                && stored_questions
+                    .iter()
+                    .all(|q| answers.iter().any(|a| a.question_id == q.id))
+            {
+                answers.clear();
+            }
+            (t, stored_questions, answers, false)
+        }
         None => {
             // Legacy row: computed on read (no data migration), see `UserInboxItemRecord`.
             let question = legacy_user_inbox_question();
@@ -743,6 +784,53 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
         questions,
         answers,
         legacy,
+        unknown_format,
+    })
+}
+
+/// Current `questions_json` format version.
+pub const USER_INBOX_QUESTIONS_VERSION: u32 = 1;
+
+/// Versioned envelope stored in `questions_json`.
+#[derive(Serialize)]
+struct StoredQuestionsEnvelope<'a> {
+    version: u32,
+    questions: &'a [UserInboxQuestion],
+}
+
+enum StoredQuestions {
+    Known(Vec<UserInboxQuestion>),
+    UnknownVersion,
+    Unreadable,
+}
+
+fn parse_stored_questions(raw: Option<&str>) -> StoredQuestions {
+    let Some(value) = raw.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) else {
+        return StoredQuestions::Unreadable;
+    };
+    let questions = match value {
+        // Bare array: written before the envelope existed; same schema as version 1.
+        serde_json::Value::Array(_) => value,
+        serde_json::Value::Object(mut obj) => {
+            match obj.get("version").and_then(|v| v.as_u64()) {
+                Some(v) if v == u64::from(USER_INBOX_QUESTIONS_VERSION) => {}
+                Some(_) => return StoredQuestions::UnknownVersion,
+                None => return StoredQuestions::Unreadable,
+            }
+            obj.remove("questions").unwrap_or_default()
+        }
+        _ => return StoredQuestions::Unreadable,
+    };
+    match serde_json::from_value(questions) {
+        Ok(qs) => StoredQuestions::Known(qs),
+        Err(_) => StoredQuestions::Unreadable,
+    }
+}
+
+fn encode_questions(questions: &[UserInboxQuestion]) -> Result<String, UserInboxError> {
+    to_json_string(&StoredQuestionsEnvelope {
+        version: USER_INBOX_QUESTIONS_VERSION,
+        questions,
     })
 }
 
@@ -795,7 +883,7 @@ impl SessionStore {
         let item_type = content.as_ref().map(|c| c.item_type.as_str());
         let questions_json = content
             .as_ref()
-            .map(|c| to_json_string(&c.questions))
+            .map(|c| encode_questions(&c.questions))
             .transpose()?;
         let title = input.title.trim().to_string();
         if title.is_empty() {
@@ -1170,6 +1258,11 @@ impl SessionStore {
                 "system approval/question items are answered through their pending prompt".to_string(),
             ));
         }
+        if existing.unknown_format {
+            return Err(UserInboxError::Invalid(
+                "this item was created by a newer Horsie version and can't be answered here; resolve or dismiss it instead".to_string(),
+            ));
+        }
         if existing.item_type == UserInboxItemType::Fyi {
             return Err(UserInboxError::Invalid(
                 "'fyi' items have no questions; acknowledge them instead".to_string(),
@@ -1291,7 +1384,7 @@ impl SessionStore {
             tx.execute(
                 "UPDATE user_inbox_items
                  SET status = 'dismissed',
-                     answers_json = COALESCE(?1, answers_json),
+                     answers_json = COALESCE(answers_json, ?1),
                      resolution_note = COALESCE(resolution_note, ?2),
                      resolved_at = ?3,
                      updated_at = ?3
@@ -1306,6 +1399,47 @@ impl SessionStore {
         tx.commit()
             .map_err(|e| AgentError::Storage(format!("commit user_inbox transient answer: {e}")))?;
         Ok(closed)
+    }
+
+    /// Records the answer the broker ACCEPTED for a system approval / `ask_user` item answered
+    /// from the inbox, overwriting any less precise answer the event loop's
+    /// [`Self::close_transient_user_inbox_item_with_answers`] already wrote (the two race).
+    /// Closes the item like that method if it is still open. Returns `None` for non-system or
+    /// legacy items.
+    pub fn record_transient_user_inbox_answer(
+        &self,
+        id: &str,
+        answer: &UserInboxAnswerInput,
+        note: Option<&str>,
+    ) -> Result<Option<UserInboxItemRecord>, UserInboxError> {
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox record answer tx: {e}")))?;
+        let Some(existing) = get_by_id_conn(&tx, id)? else {
+            return Ok(None);
+        };
+        if !existing.is_transient() || existing.legacy || existing.unknown_format {
+            return Ok(None);
+        }
+        let stored = build_answer(&existing.questions, answer, &now, true)?;
+        let answers_json = to_json_string(&vec![stored])?;
+        tx.execute(
+            "UPDATE user_inbox_items
+             SET answers_json = ?1,
+                 status = CASE WHEN status = 'open' THEN 'dismissed' ELSE status END,
+                 resolution_note = COALESCE(resolution_note, ?2),
+                 resolved_at = COALESCE(resolved_at, ?3),
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![answers_json, note, now, id],
+        )
+        .map_err(|e| AgentError::Storage(format!("record transient user_inbox answer: {e}")))?;
+        let record = get_by_id_conn(&tx, id)?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox record answer: {e}")))?;
+        Ok(record)
     }
 
     /// Reopens a resolved or dismissed item back to `open`.
@@ -2689,6 +2823,201 @@ mod tests {
         let a = &closed[0].answers[0];
         assert_eq!(a.option_labels, vec!["Option 1", "unknown"], "lenient labels");
         assert_eq!(a.other_text.as_deref(), Some("and more"));
+    }
+
+    fn approval_item(store: &SessionStore, space_id: &str, key: &str) -> UserInboxItemRecord {
+        let mut input = v2_input(space_id, "Approval needed: bash", Some(key));
+        input.session_id = Some("sess-1".into());
+        store
+            .upsert_user_inbox_item_with_content(
+                input,
+                Some(UserInboxContent {
+                    item_type: UserInboxItemType::Question,
+                    questions: vec![approval_user_inbox_question("Allow bash?")],
+                    system: true,
+                }),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn v2_transient_answer_ordering_is_deterministic_either_way() {
+        let (_dir, store) = temp_store("v2-transient-race");
+        let space = store.create_space("Dev").unwrap();
+
+        // Event loop closes first (imprecise deny), then the inbox route records the accepted
+        // answer with the deny note: the precise answer wins.
+        let a = approval_item(&store, &space.id, "approval:el-first");
+        store
+            .close_transient_user_inbox_item_with_answers(
+                "approval:el-first",
+                &[ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_DENY], None)],
+                Some("Approval resolved"),
+            )
+            .unwrap();
+        let rec = store
+            .record_transient_user_inbox_answer(
+                &a.id,
+                &ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_DENY], Some("use staging")),
+                Some("Approval resolved"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.status, UserInboxStatus::Dismissed);
+        assert_eq!(rec.resolution_note.as_deref(), Some("Approval resolved"));
+        assert_eq!(rec.answers.len(), 1);
+        assert_eq!(rec.answers[0].other_text.as_deref(), Some("use staging"));
+
+        // Route records first, then the event loop's close: a no-op that keeps the answer.
+        let b = approval_item(&store, &space.id, "approval:route-first");
+        store
+            .record_transient_user_inbox_answer(
+                &b.id,
+                &ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_ALLOW_SESSION], None),
+                Some("Approval resolved"),
+            )
+            .unwrap();
+        assert!(
+            store
+                .close_transient_user_inbox_item_with_answers(
+                    "approval:route-first",
+                    &[ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_DENY], None)],
+                    Some("Approval resolved"),
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let b = store.get_user_inbox_item(&b.id).unwrap().unwrap();
+        assert_eq!(b.answers[0].option_ids, vec![APPROVAL_OPTION_ALLOW_SESSION]);
+
+        // Non-system items are never touched by the recorder.
+        let plain = store
+            .upsert_user_inbox_item(v2_input(&space.id, "Plain", None))
+            .unwrap();
+        assert!(
+            store
+                .record_transient_user_inbox_answer(&plain.id, &ans("status", &["done"], None), None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.get_user_inbox_item(&plain.id).unwrap().unwrap().status,
+            UserInboxStatus::Open
+        );
+    }
+
+    #[test]
+    fn v2_questions_are_versioned_and_unknown_formats_are_not_answerable() {
+        let dir = std::env::temp_dir().join(format!("ti-user-inbox-v2-version-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Dev").unwrap();
+        let item = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Versioned", None),
+                question_content(vec![q("a", &[("y", "Yes"), ("n", "No")], false, false)]),
+            )
+            .unwrap();
+        let conn = Connection::open(horsie_core::resolve_db_path(&dir)).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT questions_json FROM user_inbox_items WHERE id = ?1",
+                params![&item.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(raw["version"], USER_INBOX_QUESTIONS_VERSION);
+        assert_eq!(raw["questions"][0]["id"], "a");
+
+        // A bare array (pre-envelope) still reads as version 1.
+        let set = |id: &str, item_type: &str, questions: &str| {
+            conn.execute(
+                "UPDATE user_inbox_items SET item_type = ?1, questions_json = ?2 WHERE id = ?3",
+                params![item_type, questions, id],
+            )
+            .unwrap();
+        };
+        set(&item.id, "question", r#"[{"id":"a","prompt":"A?","options":[{"id":"y","label":"Yes"},{"id":"n","label":"No"}]}]"#);
+        let bare = store.get_user_inbox_item(&item.id).unwrap().unwrap();
+        assert!(!bare.unknown_format && !bare.legacy);
+        assert_eq!(bare.questions[0].options.len(), 2);
+
+        // Unknown questions version or item_type: shown, not answerable, still resolvable.
+        for (item_type, questions) in [
+            ("question", r#"{"version":2,"questions":[{"id":"a","prompt":"A?","shape":"slider"}]}"#),
+            ("poll", r#"{"version":1,"questions":[]}"#),
+        ] {
+            set(&item.id, item_type, questions);
+            let rec = store.get_user_inbox_item(&item.id).unwrap().unwrap();
+            assert!(rec.unknown_format, "{item_type}");
+            assert!(!rec.legacy, "not treated as legacy");
+            assert_eq!(rec.item_type, UserInboxItemType::Question);
+            assert!(rec.questions.is_empty() && rec.answers.is_empty());
+            assert!(!rec.all_questions_answered());
+            let err = store
+                .answer_user_inbox_item(&item.id, None, &[ans("a", &["y"], None)], None)
+                .unwrap_err();
+            assert!(
+                matches!(&err, UserInboxError::Invalid(m) if m.contains("newer")),
+                "{err:?}"
+            );
+            let err = store
+                .answer_user_inbox_item(&item.id, None, &[ans(LEGACY_QUESTION_ID, &[LEGACY_OPTION_DONE], None)], None)
+                .unwrap_err();
+            assert!(matches!(err, UserInboxError::Invalid(_)), "no legacy fallback");
+        }
+        let done = store
+            .resolve_user_inbox_item(&item.id, None, UserInboxStatus::Done, None)
+            .unwrap();
+        assert_eq!(done.status, UserInboxStatus::Done);
+    }
+
+    #[test]
+    fn v2_open_item_with_complete_stale_answers_reads_unanswered() {
+        let dir = std::env::temp_dir().join(format!("ti-user-inbox-v2-stale-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("Dev").unwrap();
+        let item = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Two", None),
+                question_content(vec![
+                    q("a", &[("y", "Yes"), ("n", "No")], false, false),
+                    q("b", &[("y", "Yes"), ("n", "No")], false, false),
+                ]),
+            )
+            .unwrap();
+        let (done, _) = store
+            .answer_user_inbox_item(
+                &item.id,
+                None,
+                &[ans("a", &["y"], None), ans("b", &["n"], None)],
+                None,
+            )
+            .unwrap();
+        assert_eq!(done.status, UserInboxStatus::Done);
+        // An older server's reopen flips status but leaves answers_json behind.
+        let conn = Connection::open(horsie_core::resolve_db_path(&dir)).unwrap();
+        conn.execute(
+            "UPDATE user_inbox_items SET status = 'open', resolved_at = NULL WHERE id = ?1",
+            params![&item.id],
+        )
+        .unwrap();
+        let stale = store.get_user_inbox_item(&item.id).unwrap().unwrap();
+        assert_eq!(stale.status, UserInboxStatus::Open);
+        assert!(stale.answers.is_empty(), "complete answers on an open item are stale");
+
+        // Answering one question overwrites the stale set instead of resolving at once.
+        let (partial, resolved) = store
+            .answer_user_inbox_item(&item.id, None, &[ans("a", &["n"], None)], None)
+            .unwrap();
+        assert!(!resolved);
+        assert_eq!(partial.status, UserInboxStatus::Open);
+        assert_eq!(partial.answers.len(), 1);
+        assert_eq!(partial.answers[0].option_ids, vec!["n"]);
     }
 
     #[test]
