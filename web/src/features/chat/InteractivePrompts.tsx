@@ -96,13 +96,14 @@ export function AskUserCard({ request, onSubmit, onClose }: AskUserCardProps) {
         disabled={conflict || declining}
         error={error}
         onSubmit={(answers) => submit(answers)}
-        extraActions={
+        extraActions={({ busy }) =>
           conflict && onClose ? (
             <CloseButton onClick={() => onClose(request.id)} />
           ) : (
             <button
               type="button"
-              disabled={declining || conflict}
+              // Also disabled while a (one-click) answer is in flight.
+              disabled={declining || conflict || busy}
               onClick={() => void decline()}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
             >

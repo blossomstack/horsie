@@ -360,6 +360,41 @@ describe("InboxView v2", () => {
     });
   });
 
+  it("multi-select: Enter on an unchecked chip only checks it; a second Enter sends", async () => {
+    const { calls } = setup([MULTI]);
+    const card = await screen.findByTestId("inbox-item-q-1");
+    // db has its default (Postgres), so only Targets is open.
+    const win = within(card).getByRole("checkbox", { name: /windows/i });
+    fireEvent.keyDown(win, { key: "Enter" });
+    expect(win).toHaveAttribute("aria-checked", "true");
+    expect(calls).toHaveLength(0);
+    fireEvent.keyDown(win, { key: "Enter" });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({
+      answers: [
+        { questionId: "db", optionIds: ["pg"] },
+        { questionId: "targets", optionIds: ["win"] },
+      ],
+    });
+  });
+
+  it("multi-question items keep Submit: choosing options never sends on its own", async () => {
+    const { calls } = setup([MULTI]);
+    const card = await screen.findByTestId("inbox-item-q-1");
+    fireEvent.click(within(card).getByRole("radio", { name: /sqlite/i }));
+    fireEvent.click(within(card).getByRole("checkbox", { name: /linux/i }));
+    fireEvent.keyDown(within(card).getByTestId("question-form-q-1"), { key: "1" });
+    expect(calls).toHaveLength(0);
+    const submit = within(card).getByRole("button", { name: /^submit$/i });
+    expect(submit).toBeEnabled();
+    // Double-clicking Submit sends once.
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toHaveLength(1);
+  });
+
   it("a re-posted item with changed questions gets a fresh, answerable form", async () => {
     const items = [MULTI];
     const { calls, stream } = setup(items);

@@ -199,10 +199,11 @@ export function InboxItemCard({
     }
   };
 
-  const dismissButton = (
+  // `formBusy`: an answer from the question form is in flight.
+  const dismissButton = (formBusy = false) => (
     <button
       type="button"
-      disabled={Boolean(busy) || offline}
+      disabled={Boolean(busy) || offline || formBusy}
       onClick={() =>
         void run(
           "dismiss",
@@ -236,10 +237,10 @@ export function InboxItemCard({
     }
   };
 
-  const declineButton = (
+  const declineButton = (formBusy: boolean) => (
     <button
       type="button"
-      disabled={Boolean(busy) || offline}
+      disabled={Boolean(busy) || offline || formBusy}
       onClick={() => void decline()}
       className={ghostBtn}
     >
@@ -361,13 +362,15 @@ export function InboxItemCard({
           disabled={offline || timedOut}
           error={error}
           onSubmit={(answers, note) => submitAnswers(answers, note)}
-          extraActions={
+          extraActions={({ busy: formBusy }) => (
             <>
               {/* ask_user: Decline answers the waiting turn; Dismiss alone would leave it blocked. */}
-              {kind === "askUser" && item.pendingQuestion ? declineButton : kind !== "legacy" && dismissButton}
+              {kind === "askUser" && item.pendingQuestion
+                ? declineButton(formBusy)
+                : kind !== "legacy" && dismissButton(formBusy)}
               {linkButton}
             </>
-          }
+          )}
         />
       ) : (
         <>
@@ -415,7 +418,7 @@ export function InboxItemCard({
                     Done
                   </button>
                 )}
-                {dismissButton}
+                {dismissButton()}
               </>
             )}
             {!isOpen && !system && (

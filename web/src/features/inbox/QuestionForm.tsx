@@ -51,8 +51,11 @@ export interface QuestionFormProps {
    * drafts (the caller shows the error).
    */
   onSubmit: (answers: UserInboxAnswerInput[], note: string | undefined, final: boolean) => Promise<void>;
-  /** Secondary actions rendered after the primary ones (Dismiss, Decline, links). */
-  extraActions?: ReactNode;
+  /**
+   * Secondary actions rendered after the primary ones. A function gets `busy` (an answer
+   * is in flight) so callers can disable their own buttons meanwhile.
+   */
+  extraActions?: ReactNode | ((state: { busy: boolean }) => ReactNode);
   submitLabel?: string;
 }
 
@@ -100,6 +103,7 @@ export function QuestionForm({
   const [submitting, setSubmitting] = useState<string | null>(null);
   const [focusedQid, setFocusedQid] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const inFlight = useRef(false);
 
   // Questions without a draft or saved answer (e.g. added by a re-post) get a fresh draft.
   const drafts = withMissingDrafts(questions, answers, rawDrafts);
@@ -120,7 +124,9 @@ export function QuestionForm({
     sendNote: string | undefined,
     final: boolean,
   ): Promise<boolean> => {
-    if (locked) return false;
+    // The ref also catches a second click/key in the same tick, before `locked` re-renders.
+    if (locked || inFlight.current) return false;
+    inFlight.current = true;
     setSubmitting(key);
     try {
       await onSubmit(inputs, sendNote, final);
@@ -129,6 +135,7 @@ export function QuestionForm({
       // Keep drafts and notes for a retry; the caller renders the error.
       return false;
     } finally {
+      inFlight.current = false;
       setSubmitting(null);
     }
   };
@@ -181,6 +188,8 @@ export function QuestionForm({
       return;
     }
     if (e.key === "Enter") {
+      // Enter that commits an IME composition (e.g. Japanese/Chinese input) isn't a submit.
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (tag === "TEXTAREA") return;
       if (instant) {
         // Buttons activate natively (the focused option is what gets sent); Enter in the
@@ -213,6 +222,8 @@ export function QuestionForm({
       const n = Number(e.key);
       if (n > MAX_KEYBOARD_OPTIONS) return;
       if (instant) {
+        // With the deny box open only Confirm deny / Cancel act; digits must not send Allow.
+        if (instant === "approval" && denyOpen) return;
         const opt = questions[0]?.options[n - 1];
         if (opt) {
           e.preventDefault();
@@ -567,7 +578,7 @@ export function QuestionForm({
           </button>
         )}
 
-        {extraActions}
+        {typeof extraActions === "function" ? extraActions({ busy: submitting !== null }) : extraActions}
 
         {questions.length > 0 && (
           <span className="ml-auto hidden text-[0.6875rem] text-[var(--text-muted)] sm:inline">

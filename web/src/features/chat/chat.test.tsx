@@ -438,6 +438,124 @@ describe("Interactive prompts error recovery", () => {
   });
 });
 
+describe("One-step prompts: guards", () => {
+  const approval: ApprovalRequest = {
+    id: "apr-g",
+    sessionId: "sess-1",
+    toolCallId: "tc-g",
+    toolName: "bash",
+    arguments: { command: "ls" },
+    reason: "",
+    source: "Rule",
+  };
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  it("with the deny box open, digits don't send Allow; only Confirm deny / Cancel act", async () => {
+    const onDecide = vi.fn().mockResolvedValue(undefined);
+    render(<ApprovalCard request={approval} onDecide={onDecide} />);
+    const form = screen.getByTestId("question-form-approval-apr-g");
+    fireEvent.click(screen.getByRole("button", { name: /deny/i }));
+    // Focus moves off the reason field (the keys land on the form itself).
+    for (const key of ["1", "2", "3"]) fireEvent.keyDown(form, { key });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/reason for denying/i)).toBeInTheDocument();
+
+    // Cancel closes the box; digits work again.
+    fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+    fireEvent.keyDown(form, { key: "2" });
+    await waitFor(() => expect(onDecide).toHaveBeenCalledWith("apr-g", { type: "AllowForSession" }));
+  });
+
+  it("Enter that commits an IME composition in the reason field doesn't confirm the deny", async () => {
+    const onDecide = vi.fn().mockResolvedValue(undefined);
+    render(<ApprovalCard request={approval} onDecide={onDecide} />);
+    fireEvent.click(screen.getByRole("button", { name: /deny/i }));
+    const reason = screen.getByLabelText(/reason for denying/i);
+    fireEvent.change(reason, { target: { value: "ステージング" } });
+    fireEvent.keyDown(reason, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(reason, { key: "Enter", keyCode: 229 });
+    expect(onDecide).not.toHaveBeenCalled();
+    fireEvent.keyDown(reason, { key: "Enter" });
+    await waitFor(() =>
+      expect(onDecide).toHaveBeenCalledWith("apr-g", { type: "Deny", value: "ステージング" }),
+    );
+  });
+
+  it("double clicks and repeated keys send one decision", async () => {
+    const d = deferred();
+    const onDecide = vi.fn().mockReturnValue(d.promise);
+    render(<ApprovalCard request={approval} onDecide={onDecide} />);
+    const allow = screen.getByRole("button", { name: /allow once/i });
+    fireEvent.click(allow);
+    fireEvent.click(allow);
+    fireEvent.keyDown(screen.getByTestId("question-form-approval-apr-g"), { key: "2" });
+    fireEvent.click(screen.getByRole("button", { name: /allow for session/i }));
+    expect(onDecide).toHaveBeenCalledTimes(1);
+    expect(onDecide).toHaveBeenCalledWith("apr-g", { type: "AllowOnce" });
+    await act(async () => {
+      d.resolve();
+      await d.promise;
+    });
+    expect(onDecide).toHaveBeenCalledTimes(1);
+  });
+
+  it("Decline is disabled while a one-click ask_user answer is in flight", async () => {
+    const d = deferred();
+    const onSubmit = vi.fn().mockReturnValue(d.promise);
+    const request: QuestionRequest = {
+      id: "q-g",
+      sessionId: "sess-1",
+      toolCallId: "tc",
+      prompt: "Ship?",
+      options: [
+        { id: "yes", label: "Yes" },
+        { id: "no", label: "No" },
+      ],
+      allowMultiple: false,
+      allowFreeform: false,
+    };
+    render(<AskUserCard request={request} onSubmit={onSubmit} />);
+    const decline = screen.getByRole("button", { name: /decline/i });
+    expect(decline).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: /^yes/i }));
+    expect(decline).toBeDisabled();
+    fireEvent.click(decline);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      d.resolve();
+      await d.promise;
+    });
+    expect(decline).toBeEnabled();
+  });
+
+  it("ask_user with Other (or several choices) keeps Submit: clicking an option sends nothing", () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const request: QuestionRequest = {
+      id: "q-o",
+      sessionId: "sess-1",
+      toolCallId: "tc",
+      prompt: "Target?",
+      options: [
+        { id: "a", label: "Alpha" },
+        { id: "b", label: "Beta" },
+      ],
+      allowMultiple: true,
+      allowFreeform: true,
+    };
+    render(<AskUserCard request={request} onSubmit={onSubmit} />);
+    fireEvent.click(screen.getByRole("checkbox", { name: /alpha/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /^submit$/i })).toBeEnabled();
+  });
+});
+
 describe("Composer unified Send <-> Stop UI", () => {
   it("switches from Stop to Send when user types while running, and supports queued cancel", () => {
     const onSend = vi.fn();
