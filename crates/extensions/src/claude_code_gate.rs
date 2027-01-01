@@ -8187,6 +8187,8 @@ mod tests {
             format!("cd {} && cat secret.txt", ws_b.display()),
             format!("cd {} && cat ../{}/secret.txt", ws_a.display(), space_b.id),
             format!("cd {x}; gh pr view 1"),
+            format!("cd ./nope && true; cat ../{}/secret.txt", space_b.id),
+            format!("cd '~/x' && cat ../{}/secret.txt", space_b.id),
             // gh mutations.
             "gh pr merge 1".to_string(),
             "gh pr create --title x --body y".to_string(),

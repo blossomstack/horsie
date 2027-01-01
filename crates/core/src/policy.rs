@@ -1830,7 +1830,8 @@ pub fn split_leading_read_only_cd(raw_cmd: &str, working_dir: &Path) -> Option<(
     let head: String = chars[..at].iter().collect();
     let rest: String = chars[at + 2..].iter().collect();
     let rest = rest.trim();
-    if rest.is_empty() {
+    if rest.is_empty() || has_unquoted_semicolon(rest) {
+        // `cd D && a; b` runs `b` from the ORIGINAL cwd when the `cd` fails.
         return None;
     }
     let words = tokenize_shell_words(&head)?;
@@ -1838,6 +1839,11 @@ pub fn split_leading_read_only_cd(raw_cmd: &str, working_dir: &Path) -> Option<(
         return None;
     };
     if cd != "cd" || target.is_empty() {
+        return None;
+    }
+    // Bash expands only an unquoted, unescaped `~` (`cd '~/x'` enters `./~/x`).
+    let raw_target = head.trim_start()[2..].trim();
+    if target.starts_with('~') && raw_target != target {
         return None;
     }
     let anchored = target == "~"
@@ -1855,6 +1861,25 @@ pub fn split_leading_read_only_cd(raw_cmd: &str, working_dir: &Path) -> Option<(
         return None;
     }
     Some((dir, rest.to_string()))
+}
+
+/// Whether `cmd` has a `;` outside quotes and escapes.
+fn has_unquoted_semicolon(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') | (None, '\\') => {
+                chars.next();
+            }
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';') => return true,
+            (None, _) => {}
+        }
+    }
+    false
 }
 
 /// Splits a read-only shell command across `&&`/`;` chains and single-pipe `|` stages, after
@@ -1922,24 +1947,47 @@ fn is_strictly_read_only_simple_command(
     working_dir: &Path,
     bot_dir: Option<&Path>,
 ) -> bool {
-    let Some(tokens) = split_shell_tokens(cmd) else {
+    let Some(words) = tokenize_shell_words(cmd) else {
         return false;
     };
+    let mut tokens = Vec::with_capacity(words.len());
+    // Whether each token's glob/brace characters were all quoted (so the shell passes them on
+    // literally).
+    let mut quoted_metachars = Vec::with_capacity(words.len());
+    for word in words {
+        match word {
+            WordExpr::Dynamic(_) => return false,
+            WordExpr::Literal(s) => {
+                quoted_metachars.push(has_glob_or_brace_metachar(&s));
+                tokens.push(s);
+            }
+            WordExpr::HasGlobOrBrace(s) => {
+                quoted_metachars.push(false);
+                tokens.push(s);
+            }
+        }
+    }
     let Some(prog) = tokens.first().map(String::as_str) else {
         return false;
     };
     let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
-    // Which words carry UNQUOTED glob/brace metacharacters: a quoted `'{t: .a, f: .b}'` (a
-    // `--jq` program) reaches the program literally, so it is not read as a shell pattern.
-    let Some(words) = tokenize_shell_words(cmd) else {
-        return false;
-    };
 
     for (idx, &arg) in args.iter().enumerate() {
         if !arg.starts_with('-') {
-            let quoted_metachars = has_glob_or_brace_metachar(arg)
-                && matches!(words.get(idx + 1), Some(WordExpr::Literal(_)));
-            let sensitive = if quoted_metachars {
+            // Quoted text that is a program, not a path, is read literally: a `gh --jq`/
+            // `--template` expression (`'{t: .title}'`) or an `rg` EXCLUDE glob
+            // (`-g '!**/build/**'`). Other quoted patterns can still be expanded by the program
+            // itself (`git grep -- '.en[v]'`, `rg -g '.env*'`), so they stay patterns.
+            let prev = idx.checked_sub(1).map(|i| args[i]);
+            let literal = quoted_metachars[idx + 1]
+                && match prog {
+                    "gh" => matches!(prev, Some("--jq" | "-q" | "--template" | "-t")),
+                    "rg" => {
+                        matches!(prev, Some("-g" | "--glob" | "--iglob")) && arg.starts_with('!')
+                    }
+                    _ => false,
+                };
+            let sensitive = if literal {
                 is_sensitive_secret_literal_path(&resolve_literal_path(working_dir, arg))
             } else {
                 is_sensitive_secret_path(&resolve_path(working_dir, arg))
@@ -1980,7 +2028,11 @@ fn is_strictly_read_only_simple_command(
         "curl" => is_read_only_curl_command(&args),
         "gh" => is_read_only_gh_command(&args),
         // Network inspection: no write modes (`lsof -r` only repeats the listing).
-        "lsof" | "dig" => true,
+        "lsof" => true,
+        // `dig -f <file>` (batch) and `-k <keyfile>` read files and echo their contents.
+        "dig" => !args
+            .iter()
+            .any(|a| a.starts_with("-f") || a.starts_with("-k")),
         // macOS `ipconfig`: only the `get*`/`ifcount` queries (`set`, `setverbose` change state).
         "ipconfig" => matches!(
             args.first().copied(),
@@ -2583,11 +2635,15 @@ pub fn is_read_only_git_command(args: &[&str]) -> bool {
         | "rev-list" | "for-each-ref" => true,
         // `git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` (or any unique prefix, e.g.
         // `--op`) runs a program on the matches.
-        "grep" => !rest.iter().any(|a| {
-            let name = a.split_once('=').map_or(*a, |(k, _)| k);
-            (a.starts_with('-') && !a.starts_with("--") && a.contains('O'))
-                || (name.len() >= 4 && "--open-files-in-pager".starts_with(name))
-        }),
+        // `-f <file>` reads patterns from a file (as for grep/rg).
+        "grep" => {
+            !has_file_input_flag(rest)
+                && !rest.iter().any(|a| {
+                    let name = a.split_once('=').map_or(*a, |(k, _)| k);
+                    (a.starts_with('-') && !a.starts_with("--") && a.contains('O'))
+                        || (name.len() >= 4 && "--open-files-in-pager".starts_with(name))
+                })
+        }
         // `git worktree` allows only `list` (blocks add/remove/prune/move/lock/unlock/repair).
         "worktree" => {
             matches!(rest.first().copied(), Some("list"))
@@ -2645,10 +2701,15 @@ pub fn is_read_only_gh_command(args: &[&str]) -> bool {
     let Some((&group, rest)) = args.split_first() else {
         return false;
     };
+    // `-w` alone or in a bundle of short flags (`-cw`); values like `-label:wontfix` are not.
     if args.iter().any(|a| {
         *a == "--web"
             || a.starts_with("--web=")
-            || (a.starts_with('-') && !a.starts_with("--") && a.contains('w'))
+            || a.strip_prefix('-').is_some_and(|s| {
+                !s.starts_with('-')
+                    && s.contains('w')
+                    && s.chars().all(|c| c.is_ascii_alphabetic())
+            })
     }) {
         return false;
     }
@@ -5842,6 +5903,8 @@ mod tests {
             "ipconfig getifaddr en0",
             "dig +short horsie.tthh.ca",
             "dig +short horsie.tthh.ca @1.1.1.1",
+            "gh pr list --search \"-label:wontfix\"",
+            "rg -n foo -g '!**/build/**' --glob '!**/DerivedData/**' .",
         ];
         let denied = [
             // chains/redirections that write or hide a mutation
@@ -5900,6 +5963,15 @@ mod tests {
             "cat /et{c,x}/passwd",
             "cat '.env'",
             "cat .en[v]",
+            // programs that expand quoted patterns themselves, or read files
+            "git grep --no-index -h . -- '.en[v]'",
+            "rg --hidden -g '.env*' KEY .",
+            "git grep -f /tmp/patterns foo",
+            "git grep -nf /tmp/patterns",
+            "dig -f /tmp/names",
+            "dig -f/tmp/names",
+            "dig -k /tmp/key example.com",
+            "gh pr view 1 -cw",
             // sqlite3 stays denied (see is_strictly_read_only_simple_command)
             "sqlite3 -readonly /tmp/x.db \"select 1\"",
             "sqlite3 /tmp/x.db \"delete from t\"",
@@ -5935,6 +6007,10 @@ mod tests {
         for cmd in [
             "cd sub && ls",               // CDPATH-searched
             "cd ./sub; ls",               // `;` runs `ls` even if cd failed
+            "cd ./nope && true; ls",      // ... also after `&& …`
+            "cd '~/x' && ls",             // quoted/escaped `~` is not expanded
+            "cd \"~\" && ls",
+            "cd \\~/x && ls",
             "cd ./sub",                   // nothing after
             "cd ./sub && ",
             "cd $HOME && ls",
