@@ -561,6 +561,8 @@ impl UserInboxState {
     }
 
     /// The form for an open question item, created from its questions and saved answers.
+    /// (The app goes through `TiApp::form_entry`, which also covers chat approvals.)
+    #[cfg(test)]
     pub fn form_mut(&mut self, item_id: &str) -> Option<&mut QuestionForm> {
         let item = self.items.iter().find(|i| i.id == item_id)?;
         if !matches!(item.status, UserInboxStatus::Open) {
