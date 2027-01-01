@@ -1,5 +1,6 @@
 use crate::system_tray::GlobalHotkeyPreset;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -176,6 +177,65 @@ impl ServerConnectionConfig {
     }
 }
 
+/// Display-only sort mode for a single Kanban lane (`Todo`, `In Progress`, `Review`, `Done`).
+///
+/// Sorting only affects how issues are ordered in the UI and never mutates persisted issue
+/// `position` / priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KanbanLaneSort {
+    #[default]
+    Priority,
+    UpdatedDesc,
+    CreatedDesc,
+    CreatedAsc,
+    NumberDesc,
+    NumberAsc,
+}
+
+impl KanbanLaneSort {
+    pub const ALL: [Self; 6] = [
+        Self::Priority,
+        Self::UpdatedDesc,
+        Self::CreatedDesc,
+        Self::CreatedAsc,
+        Self::NumberDesc,
+        Self::NumberAsc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Priority => "Priority (Manual)",
+            Self::UpdatedDesc => "Recently Updated",
+            Self::CreatedDesc => "Newest First",
+            Self::CreatedAsc => "Oldest First",
+            Self::NumberDesc => "Issue # (High → Low)",
+            Self::NumberAsc => "Issue # (Low → High)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Priority => "Priority",
+            Self::UpdatedDesc => "Updated",
+            Self::CreatedDesc => "Newest",
+            Self::CreatedAsc => "Oldest",
+            Self::NumberDesc => "# High",
+            Self::NumberAsc => "# Low",
+        }
+    }
+
+    pub fn is_default(self) -> bool {
+        self == Self::Priority
+    }
+
+    /// Within-lane manual reordering is only enabled when viewing a lane in its persisted
+    /// `Priority` order, so date/number sorting can never overwrite manual priority positions.
+    pub fn allows_manual_reorder(self) -> bool {
+        self == Self::Priority
+    }
+}
+
 /// Desktop-only preferences. Everything the server uses (providers, thinking level, ...) lives
 /// on the server and is edited through its API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +252,9 @@ pub struct AppSettings {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub server: ServerConnectionConfig,
+    /// Per-lane display sort mode keyed by status (`"todo"`, `"in_progress"`, `"review"`, `"done"`).
+    #[serde(default)]
+    pub kanban_lane_sorts: HashMap<String, KanbanLaneSort>,
 }
 
 impl Default for AppSettings {
@@ -203,11 +266,23 @@ impl Default for AppSettings {
             onboarding_completed: false,
             sidebar_collapsed: false,
             server: ServerConnectionConfig::default(),
+            kanban_lane_sorts: HashMap::new(),
         }
     }
 }
 
+pub fn resolve_kanban_lane_sort(
+    sorts: &HashMap<String, KanbanLaneSort>,
+    status_key: &str,
+) -> KanbanLaneSort {
+    sorts.get(status_key).copied().unwrap_or_default()
+}
+
 impl AppSettings {
+    pub fn set_kanban_lane_sort(&mut self, status_key: &str, sort: KanbanLaneSort) {
+        self.kanban_lane_sorts.insert(status_key.to_string(), sort);
+    }
+
     pub fn file_path(data_dir: &Path) -> PathBuf {
         data_dir.join("app-settings.json")
     }
@@ -439,6 +514,85 @@ mod tests {
         let url = handle.remote_base_url().await.expect("url");
         assert!(health_ok(&url, Some(&token)).await);
         handle.shutdown().await.expect("shutdown");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kanban_lane_sort_serde_and_labels() {
+        let cases = [
+            (KanbanLaneSort::Priority, "\"priority\"", "Priority (Manual)"),
+            (KanbanLaneSort::UpdatedDesc, "\"updated_desc\"", "Recently Updated"),
+            (KanbanLaneSort::CreatedDesc, "\"created_desc\"", "Newest First"),
+            (KanbanLaneSort::CreatedAsc, "\"created_asc\"", "Oldest First"),
+            (KanbanLaneSort::NumberDesc, "\"number_desc\"", "Issue # (High → Low)"),
+            (KanbanLaneSort::NumberAsc, "\"number_asc\"", "Issue # (Low → High)"),
+        ];
+        assert_eq!(KanbanLaneSort::ALL.len(), cases.len());
+        assert_eq!(KanbanLaneSort::default(), KanbanLaneSort::Priority);
+
+        for (variant, expected_json, expected_label) in cases {
+            let json = serde_json::to_string(&variant).expect("serialize");
+            assert_eq!(json, expected_json);
+            let parsed: KanbanLaneSort = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(parsed, variant);
+            assert_eq!(variant.label(), expected_label);
+            assert_eq!(variant.allows_manual_reorder(), variant == KanbanLaneSort::Priority);
+        }
+    }
+
+    #[test]
+    fn kanban_lane_sorts_backward_compat_and_round_trip() {
+        // Legacy app-settings.json without `kanban_lane_sorts` deserializes cleanly
+        // and defaults every lane to `Priority`.
+        let legacy: AppSettings = serde_json::from_str(
+            r#"{"theme":"dark","sidebar_collapsed":false}"#,
+        )
+        .expect("parse legacy settings");
+        assert!(legacy.kanban_lane_sorts.is_empty());
+        assert_eq!(
+            resolve_kanban_lane_sort(&legacy.kanban_lane_sorts, "todo"),
+            KanbanLaneSort::Priority
+        );
+        assert_eq!(
+            resolve_kanban_lane_sort(&legacy.kanban_lane_sorts, "in_progress"),
+            KanbanLaneSort::Priority
+        );
+        assert_eq!(
+            resolve_kanban_lane_sort(&legacy.kanban_lane_sorts, "review"),
+            KanbanLaneSort::Priority
+        );
+        assert_eq!(
+            resolve_kanban_lane_sort(&legacy.kanban_lane_sorts, "done"),
+            KanbanLaneSort::Priority
+        );
+
+        // Save and reload per-lane sorts independently per lane.
+        let dir = temp_dir("kanban-lane-sorts");
+        let mut settings = AppSettings::default();
+        settings.set_kanban_lane_sort("todo", KanbanLaneSort::Priority);
+        settings.set_kanban_lane_sort("in_progress", KanbanLaneSort::UpdatedDesc);
+        settings.set_kanban_lane_sort("review", KanbanLaneSort::NumberDesc);
+        settings.set_kanban_lane_sort("done", KanbanLaneSort::CreatedAsc);
+        settings.save(&dir).expect("save settings");
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(
+            resolve_kanban_lane_sort(&loaded.kanban_lane_sorts, "todo"),
+            KanbanLaneSort::Priority
+        );
+        assert_eq!(
+            resolve_kanban_lane_sort(&loaded.kanban_lane_sorts, "in_progress"),
+            KanbanLaneSort::UpdatedDesc
+        );
+        assert_eq!(
+            resolve_kanban_lane_sort(&loaded.kanban_lane_sorts, "review"),
+            KanbanLaneSort::NumberDesc
+        );
+        assert_eq!(
+            resolve_kanban_lane_sort(&loaded.kanban_lane_sorts, "done"),
+            KanbanLaneSort::CreatedAsc
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
