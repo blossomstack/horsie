@@ -27,6 +27,7 @@ import {
   type PageBlockResponse,
   type PageStatus,
 } from "../../api/pages";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { ViewHeader, ViewTitle } from "../../components/ViewHeader";
 import { useAppStore, useRouter } from "../../state";
 import { PageBlockRenderer } from "./PageBlocks";
@@ -107,7 +108,6 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
   const [savingDraft, setSavingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [reopening, setReopening] = useState(false);
-  const [archiving, setArchiving] = useState(false);
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
 
   const [actionError, setActionError] = useState<string | null>(null);
@@ -339,23 +339,15 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
   };
 
   const handleConfirmArchive = async () => {
-    if (!page || archiving) return;
-    setArchiving(true);
+    if (!page) return;
     setActionError(null);
-    try {
-      const updated = await archivePage(page.id, api);
-      setArchiveConfirmOpen(false);
-      setPage(updated);
-      setDraft(buildInitialDraft(updated));
-      setDirty(false);
-      setValidationErrors({});
-      showToast("Page archived");
-    } catch (err) {
-      setArchiveConfirmOpen(false);
-      setActionError(err instanceof Error ? err.message : "Failed to archive page");
-    } finally {
-      setArchiving(false);
-    }
+    const updated = await archivePage(page.id, api);
+    setArchiveConfirmOpen(false);
+    setPage(updated);
+    setDraft(buildInitialDraft(updated));
+    setDirty(false);
+    setValidationErrors({});
+    showToast("Page archived");
   };
 
   const progress = useMemo(
@@ -914,50 +906,21 @@ export function PageViewer({ pageId, spaceId }: PageViewerProps) {
       />
 
       {/* Archive Confirmation Modal */}
-      {archiveConfirmOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="archive-page-title"
-          onClick={() => !archiving && setArchiveConfirmOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-5 shadow-[var(--shadow-lg)]"
-          >
-            <h2
-              id="archive-page-title"
-              className="text-[0.96875rem] font-semibold text-[var(--text-primary)]"
-            >
-              Archive this page?
-            </h2>
-            <p className="mt-1.5 text-[0.8125rem] leading-relaxed text-[var(--text-secondary)]">
-              &ldquo;{page.title}&rdquo; will be marked as archived and become read-only. Its
-              responses are kept, and you can reopen it later.
-            </p>
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={archiving}
-                onClick={() => setArchiveConfirmOpen(false)}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={archiving}
-                onClick={() => void handleConfirmArchive()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[0.78125rem] font-medium text-white hover:opacity-90 disabled:opacity-50"
-              >
-                {archiving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Archive Page
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={archiveConfirmOpen}
+        title="Archive this page?"
+        description={
+          <>
+            &ldquo;{page.title}&rdquo; will be marked as archived and become read-only. Its
+            responses are kept, and you can reopen it later.
+          </>
+        }
+        confirmLabel="Archive Page"
+        confirmingLabel="Archiving…"
+        tone="primary"
+        onConfirm={handleConfirmArchive}
+        onCancel={() => setArchiveConfirmOpen(false)}
+      />
     </div>
   );
 }

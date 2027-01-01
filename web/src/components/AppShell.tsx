@@ -32,6 +32,7 @@ import {
   type AppRoute,
 } from "../state";
 import { BotAvatar } from "./BotAvatar";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { CreateSpaceModal } from "./CreateSpaceModal";
 import { HorsieLogo } from "./HorsieLogo";
@@ -83,6 +84,10 @@ export function AppShell() {
   const [creatingSession, setCreatingSession] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<{
+    id: string;
+    title: string;
+  } | null>(null);
 
   const activeSpaceId = getRouteSpaceId(route);
   const activeSpace = useMemo(
@@ -195,13 +200,13 @@ export function AppShell() {
     }
   };
 
-  const handleDeleteSession = async (sessionId: string) => {
-    if (busySessionId) return;
-    setBusySessionId(sessionId);
+  const handleConfirmDeleteSession = async () => {
+    if (!pendingDeleteSession || busySessionId) return;
+    setBusySessionId(pendingDeleteSession.id);
+    setSessionError(null);
     try {
-      await deleteSession(sessionId);
-    } catch (err) {
-      setSessionError(err instanceof Error ? err.message : "Could not delete session.");
+      await deleteSession(pendingDeleteSession.id);
+      setPendingDeleteSession(null);
     } finally {
       setBusySessionId(null);
     }
@@ -655,7 +660,12 @@ export function AppShell() {
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void handleDeleteSession(session.id)}
+                          onClick={() =>
+                            setPendingDeleteSession({
+                              id: session.id,
+                              title: session.title || "Untitled session",
+                            })
+                          }
                           title="Delete session"
                           aria-label={`Delete ${session.title || "session"}`}
                           className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger)] cursor-pointer"
@@ -838,6 +848,21 @@ export function AppShell() {
         </main>
       </ViewHeaderContext.Provider>
 
+      <ConfirmDialog
+        open={pendingDeleteSession !== null}
+        title="Delete session?"
+        description={
+          <>
+            This will permanently delete{" "}
+            <strong className="text-[var(--text-primary)]">{pendingDeleteSession?.title}</strong>{" "}
+            and its message history. This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete"
+        confirmingLabel="Deleting…"
+        onConfirm={handleConfirmDeleteSession}
+        onCancel={() => setPendingDeleteSession(null)}
+      />
       <CreateSpaceModal />
       <QuickSwitcher />
       <SetupWizard />

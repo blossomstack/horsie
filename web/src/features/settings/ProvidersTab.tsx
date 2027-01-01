@@ -16,6 +16,7 @@ import {
   type ProviderKind,
   type UpdateProviderConfigRequest,
 } from "../../api/settings";
+import { ConfirmDialog } from "../../components";
 import { useAppStore } from "../../state";
 import { useReportDirty } from "./dirtyState";
 import {
@@ -258,6 +259,9 @@ function ProviderCard({
   const [notice, setNotice] = useState<string | null>(null);
   const [newModel, setNewModel] = useState("");
   const [discovered, setDiscovered] = useState<string[]>([]);
+  const [pendingAction, setPendingAction] = useState<
+    { kind: "delete-provider" } | { kind: "remove-model"; modelId: string } | null
+  >(null);
   // Set when a save moved the base URL to another host and the server dropped the saved key.
   const [keyDropped, setKeyDropped] = useState(false);
   const needsKey = keyDropped && !provider.apiKeySet;
@@ -370,13 +374,7 @@ function ProviderCard({
               type="button"
               className={BTN_DANGER}
               disabled={busy !== null}
-              onClick={() => {
-                if (!window.confirm(`Delete provider “${provider.name}”?`)) return;
-                void run("delete", async () => {
-                  await deleteCustomProvider(api, provider.id);
-                  onDeleted();
-                });
-              }}
+              onClick={() => setPendingAction({ kind: "delete-provider" })}
             >
               <Trash2 className="h-3.5 w-3.5" />
               Delete
@@ -562,12 +560,7 @@ function ProviderCard({
                   type="button"
                   aria-label={`Remove model ${m}`}
                   disabled={busy !== null}
-                  onClick={() =>
-                    void run("model", async () => {
-                      const next = await removeProviderModel(api, provider.id, m);
-                      onUpdated(next);
-                    })
-                  }
+                  onClick={() => setPendingAction({ kind: "remove-model", modelId: m })}
                   className="text-[var(--text-muted)] hover:text-[var(--status-danger-text)] cursor-pointer"
                 >
                   <X className="h-3 w-3" />
@@ -613,6 +606,52 @@ function ProviderCard({
           </form>
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingAction !== null}
+        title={pendingAction?.kind === "remove-model" ? "Remove model?" : "Delete provider?"}
+        description={
+          pendingAction?.kind === "remove-model" ? (
+            <>
+              Remove{" "}
+              <strong className="text-[var(--text-primary)]">{pendingAction.modelId}</strong> from{" "}
+              <strong className="text-[var(--text-primary)]">{provider.name}</strong>? You can add
+              it back later.
+            </>
+          ) : (
+            <>
+              This will permanently delete provider{" "}
+              <strong className="text-[var(--text-primary)]">{provider.name}</strong> and its
+              configuration. This cannot be undone.
+            </>
+          )
+        }
+        confirmLabel={pendingAction?.kind === "remove-model" ? "Remove" : "Delete"}
+        confirmingLabel={pendingAction?.kind === "remove-model" ? "Removing…" : "Deleting…"}
+        onConfirm={async () => {
+          if (!pendingAction) return;
+          if (pendingAction.kind === "delete-provider") {
+            setBusy("delete");
+            try {
+              await deleteCustomProvider(api, provider.id);
+              setPendingAction(null);
+              onDeleted();
+            } finally {
+              setBusy(null);
+            }
+          } else {
+            const { modelId } = pendingAction;
+            setBusy("model");
+            try {
+              const next = await removeProviderModel(api, provider.id, modelId);
+              onUpdated(next);
+              setPendingAction(null);
+            } finally {
+              setBusy(null);
+            }
+          }
+        }}
+        onCancel={() => setPendingAction(null)}
+      />
     </SettingsCard>
   );
 }
