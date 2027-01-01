@@ -17,6 +17,8 @@ import { AssistantTextItem, TimelineItemView, UserMessageItem } from "./MessageI
 import {
   activityErrorCount,
   activitySummary,
+  applyLiveTimeline,
+  buildCommittedTimeline,
   buildNotificationPreview,
   buildTimeline,
   compactPreview,
@@ -390,6 +392,228 @@ describe("buildTimeline", () => {
     expect(items[2]).toMatchObject({ prompt: "Pick one", status: { kind: "answered", answer: "Alpha" } });
     expect(formatAskUserResult("User declined to answer", [])).toEqual({ kind: "declined" });
     expect(formatAskUserResult("(no response)", [])).toEqual({ kind: "declined" });
+  });
+
+  it("renders live ask_user tool calls as standalone AskUserRecord items matching committed id", () => {
+    const base = [msg("u1", "User", [text("hi")])];
+    const askCall = call("q1", "mcp__ti__ask_user", {
+      prompt: "Proceed?",
+      options: [{ id: "yes", label: "Yes" }],
+    });
+    const live = buildTimeline({
+      messages: base,
+      streaming: {
+        thinking: "Checking first",
+        text: "",
+        toolCalls: [
+          { call: call("c1", "bash", { command: "ls" }), result: result("c1", "ok"), startedAt: 1, finishedAt: 2 },
+          { call: askCall, startedAt: 3 },
+        ],
+        startedAt: 0,
+      },
+      isRunning: true,
+    });
+    // Live ask_user flushes preceding activity into its own group and sits standalone (no trailing Working… box).
+    expect(live.map((i) => i.type)).toEqual(["user", "activity", "askUser"]);
+    expect(live[2]).toEqual({
+      type: "askUser",
+      id: "ask-q1",
+      prompt: "Proceed?",
+      status: { kind: "pending" },
+    });
+
+    // When the assistant message commits (still waiting on user), id and shape stay identical.
+    const committed = buildTimeline({
+      messages: [
+        ...base,
+        msg("a1", "Assistant", [
+          thinking("Checking first"),
+          toolCallBlock("c1", "bash", { command: "ls" }),
+          toolCallBlock("q1", "mcp__ti__ask_user", {
+            prompt: "Proceed?",
+            options: [{ id: "yes", label: "Yes" }],
+          }),
+        ]),
+        toolMsg("t1", result("c1", "ok")),
+      ],
+      isRunning: true,
+    });
+    expect(committed.map((i) => i.type)).toEqual(["user", "activity", "askUser"]);
+    expect(committed[2]).toEqual(live[2]);
+
+    // If a live ask_user already received a result before commit, it shows answered + Working… placeholder.
+    const liveAnswered = buildTimeline({
+      messages: base,
+      streaming: {
+        thinking: "",
+        text: "",
+        toolCalls: [
+          { call: askCall, result: result("q1", "User answered: yes", false, "ask_user"), startedAt: 1, finishedAt: 2 },
+        ],
+        startedAt: 0,
+      },
+      isRunning: true,
+    });
+    expect(liveAnswered.map((i) => i.type)).toEqual(["user", "askUser", "activity"]);
+    expect(liveAnswered[1]).toEqual({
+      type: "askUser",
+      id: "ask-q1",
+      prompt: "Proceed?",
+      status: { kind: "answered", answer: "Yes" },
+    });
+    expect((liveAnswered[2] as Extract<TimelineItem, { type: "activity" }>).entries).toHaveLength(0);
+  });
+
+  it("keeps Working… placeholder when streaming text is whitespace-only", () => {
+    const base = [msg("u1", "User", [text("go")])];
+    const wsOnly = buildTimeline({
+      messages: base,
+      streaming: { thinking: "", text: "  \n\n\t ", toolCalls: [], startedAt: 0 },
+      isRunning: true,
+    });
+    expect(wsOnly.map((i) => i.type)).toEqual(["user", "activity"]);
+    expect((wsOnly[1] as Extract<TimelineItem, { type: "activity" }>).entries).toHaveLength(0);
+    expect((wsOnly[1] as Extract<TimelineItem, { type: "activity" }>).inProgress).toBe(true);
+
+    const withText = buildTimeline({
+      messages: base,
+      streaming: { thinking: "", text: "\n\nHello", toolCalls: [], startedAt: 0 },
+      isRunning: true,
+    });
+    expect(withText.map((i) => i.type)).toEqual(["user", "assistant"]);
+  });
+
+  it("keeps the trailing ActivityGroup spinning between ToolResult commit and next streaming delta", () => {
+    const afterToolResult = [
+      msg("u1", "User", [text("go")]),
+      msg("a1", "Assistant", [toolCallBlock("c1", "bash", { command: "ls" })]),
+      toolMsg("t1", result("c1", "ok")),
+    ];
+
+    // streaming was cleared to null when a1 committed, but isRunning is still true
+    const betweenRounds = buildTimeline({
+      messages: afterToolResult,
+      streaming: null,
+      isRunning: true,
+    });
+    const activeGroup = betweenRounds[1] as Extract<TimelineItem, { type: "activity" }>;
+    expect(activeGroup.inProgress).toBe(true);
+    expect(activeGroup.liveStatus).toBe("Working…");
+
+    // Once the turn ends, spinner stops.
+    const ended = buildTimeline({ messages: afterToolResult, streaming: null, isRunning: false });
+    const doneGroup = ended[1] as Extract<TimelineItem, { type: "activity" }>;
+    expect(doneGroup.inProgress).toBe(false);
+    expect(doneGroup.liveStatus).toBeNull();
+
+    // If committed assistant text follows the activity group, the earlier group is not spinning.
+    const withTextAfter = buildTimeline({
+      messages: [...afterToolResult, msg("a2", "Assistant", [text("Done")])],
+      streaming: null,
+      isRunning: true,
+    });
+    expect((withTextAfter[1] as Extract<TimelineItem, { type: "activity" }>).inProgress).toBe(false);
+  });
+
+  it("preserves referential identity of committed items across streaming deltas without mutating committed state", () => {
+    const messages = [
+      msg("u1", "User", [text("Turn 1")]),
+      msg("a1", "Assistant", [thinking("hmm"), toolCallBlock("c1", "bash", { command: "ls" }), text("Answer 1")]),
+      toolMsg("t1", result("c1", "ok")),
+      msg("u2", "User", [text("Turn 2")]),
+      msg("a2", "Assistant", [toolCallBlock("c2", "read", { path: "a.ts" })]),
+      toolMsg("t2", result("c2", "contents")),
+    ];
+    const committed = buildCommittedTimeline(messages);
+
+    // Idle returns committed.items directly.
+    expect(applyLiveTimeline(committed, { streaming: null, isRunning: false })).toBe(committed.items);
+
+    const delta1 = applyLiveTimeline(committed, {
+      streaming: { thinking: "", text: "Hel", toolCalls: [], startedAt: 1 },
+      isRunning: true,
+    });
+    const delta2 = applyLiveTimeline(committed, {
+      streaming: { thinking: "", text: "Hello world", toolCalls: [], startedAt: 1 },
+      isRunning: true,
+    });
+    const betweenToolRounds = applyLiveTimeline(committed, {
+      streaming: null,
+      isRunning: true,
+    });
+
+    // All historical items (Turn 1 + Turn 2 user + completed activity when followed by live text) keep exact references.
+    for (let i = 0; i < committed.items.length; i++) {
+      expect(delta1[i]).toBe(committed.items[i]);
+      expect(delta2[i]).toBe(committed.items[i]);
+    }
+    // Between tool rounds clones only the trailing activity group; earlier items stay identical and committed is unmutated.
+    for (let i = 0; i < committed.items.length - 1; i++) {
+      expect(betweenToolRounds[i]).toBe(committed.items[i]);
+    }
+    expect((betweenToolRounds[committed.items.length - 1] as Extract<TimelineItem, { type: "activity" }>).inProgress).toBe(true);
+    expect((committed.items[committed.items.length - 1] as Extract<TimelineItem, { type: "activity" }>).inProgress).toBe(false);
+  });
+
+  it("skips re-rendering historical TimelineItemView components across streaming deltas", () => {
+    const messages = [
+      msg("u1", "User", [text("Turn 1")]),
+      msg("a1", "Assistant", [toolCallBlock("c1", "bash", { command: "ls" }), text("Historical answer")]),
+      toolMsg("t1", result("c1", "ok")),
+      msg("u2", "User", [text("Turn 2")]),
+    ];
+    const committed = buildCommittedTimeline(messages);
+    const historicalActivity = committed.items[1] as Extract<TimelineItem, { type: "activity" }>;
+    const historicalAssistant = committed.items[2] as Extract<TimelineItem, { type: "assistant" }>;
+    const activityEntriesFilterSpy = vi.spyOn(historicalActivity.entries, "filter");
+    const assistantBlocksMapSpy = vi.spyOn(historicalAssistant.blocks, "map");
+    const onOpenLightbox = () => {};
+
+    function TimelineHarness({ items }: { items: TimelineItem[] }) {
+      return (
+        <>
+          {items.map((item) => (
+            <TimelineItemView
+              key={item.id}
+              item={item}
+              spaceId="sp-1"
+              canFork
+              onOpenLightbox={onOpenLightbox}
+            />
+          ))}
+        </>
+      );
+    }
+
+    const step1 = applyLiveTimeline(committed, {
+      streaming: { thinking: "", text: "H", toolCalls: [], startedAt: 1 },
+      isRunning: true,
+    });
+    const { rerender } = render(
+      <RouterProvider>
+        <TimelineHarness items={step1} />
+      </RouterProvider>,
+    );
+    const initialActivityRenders = activityEntriesFilterSpy.mock.calls.length;
+    const initialAssistantRenders = assistantBlocksMapSpy.mock.calls.length;
+    expect(initialActivityRenders).toBeGreaterThan(0);
+    expect(initialAssistantRenders).toBeGreaterThan(0);
+    expect(screen.getByText("H")).toBeInTheDocument();
+
+    const step2 = applyLiveTimeline(committed, {
+      streaming: { thinking: "", text: "Hello", toolCalls: [], startedAt: 1 },
+      isRunning: true,
+    });
+    rerender(
+      <RouterProvider>
+        <TimelineHarness items={step2} />
+      </RouterProvider>,
+    );
+    // Historical items kept their object identity, so React.memo prevented re-renders.
+    expect(activityEntriesFilterSpy.mock.calls.length).toBe(initialActivityRenders);
+    expect(assistantBlocksMapSpy.mock.calls.length).toBe(initialAssistantRenders);
+    // Live streaming tail updated.
+    expect(screen.getByText("Hello")).toBeInTheDocument();
   });
 
   it("skips system messages without text and empty assistant messages", () => {

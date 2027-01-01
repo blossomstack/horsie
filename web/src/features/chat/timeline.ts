@@ -520,34 +520,44 @@ function liveToolStatus(call: ToolCall): string {
   return brief ? `${name}: ${brief}` : name;
 }
 
-export interface BuildTimelineInput {
-  messages: Message[];
-  optimisticIds?: ReadonlySet<string>;
+export interface CommittedTimeline {
+  readonly items: readonly TimelineItem[];
+  /** Index of the first item belonging to the current (latest) turn. */
+  readonly currentTurnStartIdx: number;
+  readonly anchor: string;
+  readonly groupCount: number;
+  readonly textCount: number;
+  readonly committedToolIds: ReadonlySet<string>;
+  /** Unresolved ask_user items in the current turn, keyed by item id (`ask-${call.id}`). */
+  readonly unresolvedAskUsers: ReadonlyMap<string, { callId: string; options: AskUserOption[] }>;
+}
+
+export interface LiveTimelineInput {
   streaming?: StreamingTurn | null;
   /** The session turn is running (tool calls without results in the current turn spin). */
   isRunning?: boolean;
 }
 
+export interface BuildTimelineInput extends LiveTimelineInput {
+  messages: Message[];
+  optimisticIds?: ReadonlySet<string>;
+}
+
 /**
- * Converts the transcript (committed messages + live streaming buffers) into timeline items.
- *
- * Item ids are anchored on the turn's user message so a live activity group/text keeps its React
- * key (and expand state) when the turn commits.
+ * Projects committed transcript messages into timeline items independent of live streaming deltas.
+ * Memoize this on `(messages, optimisticIds)` so historical items keep stable object references
+ * across streaming updates.
  */
-export function buildTimeline({
-  messages,
-  optimisticIds,
-  streaming = null,
-  isRunning = false,
-}: BuildTimelineInput): TimelineItem[] {
+export function buildCommittedTimeline(
+  messages: Message[],
+  optimisticIds?: ReadonlySet<string>,
+): CommittedTimeline {
   const toolResults = new Map<string, ToolResult>();
   for (const msg of messages) {
     for (const block of msg.content) {
       if (block.type === "ToolResult") toolResults.set(block.value.toolCallId, block.value);
     }
   }
-  const liveCalls = new Map((streaming?.toolCalls ?? []).map((tc) => [tc.call.id, tc]));
-  const turnActive = isRunning || streaming != null;
 
   // Index of the last user message: tool calls after it belong to the current turn.
   let lastUserIdx = -1;
@@ -556,10 +566,12 @@ export function buildTimeline({
   });
 
   const items: TimelineItem[] = [];
+  let currentTurnStartIdx = 0;
   let anchor = "start";
   let groupCount = 0;
   let textCount = 0;
   const committedToolIds = new Set<string>();
+  const unresolvedAskUsers = new Map<string, { callId: string; options: AskUserOption[] }>();
 
   const startTurn = (id: string) => {
     anchor = id;
@@ -635,9 +647,10 @@ export function buildTimeline({
         const entry = { message: msg, event, optimistic };
         if (last?.type === "events") last.events.push(entry);
         else items.push({ type: "events", id: `events-${msg.id}`, events: [entry] });
-        return;
+      } else {
+        items.push({ type: "user", id: `user-${msg.id}`, message: msg, optimistic });
       }
-      items.push({ type: "user", id: `user-${msg.id}`, message: msg, optimistic });
+      if (msgIdx === lastUserIdx) currentTurnStartIdx = items.length;
       return;
     }
 
@@ -668,21 +681,21 @@ export function buildTimeline({
             const result = toolResults.get(call.id);
             const status: AskUserStatus = result
               ? formatAskUserResult(toolResultText(result), options)
-              : turnActive && inCurrentTurn
-                ? { kind: "pending" }
-                : { kind: "declined" };
-            items.push({ type: "askUser", id: `ask-${call.id}`, prompt, status });
+              : { kind: "declined" };
+            const id = `ask-${call.id}`;
+            if (!result && inCurrentTurn) {
+              unresolvedAskUsers.set(id, { callId: call.id, options });
+            }
+            items.push({ type: "askUser", id, prompt, status });
             return;
           }
-          const result = toolResults.get(call.id) ?? liveCalls.get(call.id)?.result;
-          const live = liveCalls.get(call.id);
+          const result = toolResults.get(call.id);
           entries.push({
             kind: "tool",
             id: call.id || `${msg.id}-tc-${blockIdx}`,
             call,
             result,
-            running: !result && turnActive && inCurrentTurn,
-            durationMs: live?.finishedAt != null ? live.finishedAt - live.startedAt : undefined,
+            running: false,
           });
           return;
         }
@@ -713,6 +726,131 @@ export function buildTimeline({
     }
   });
 
+  // Finalize page cards and per-turn page ID deduplication across committed history.
+  let turnSeen = new Set<string>();
+  for (const item of items) {
+    if (item.type === "user" || item.type === "events") {
+      turnSeen = new Set();
+      continue;
+    }
+    if (item.type === "assistant") {
+      // Only link pages not already shown earlier in the turn (desktop `page_ids_seen_earlier_in_turn`).
+      item.pageIds = item.pageIds.filter((pid) => !turnSeen.has(pid));
+      for (const pid of item.pageIds) turnSeen.add(pid);
+      continue;
+    }
+    if (item.type !== "activity") continue;
+
+    const cards: PageCardRef[] = [];
+    for (const e of item.entries) {
+      if (e.kind !== "tool") continue;
+      const card = extractPageCardFromTool(e.call, e.result);
+      if (card && !turnSeen.has(card.pageId)) {
+        turnSeen.add(card.pageId);
+        cards.push(card);
+      }
+    }
+    item.pageCards = cards;
+  }
+
+  return {
+    items,
+    currentTurnStartIdx,
+    anchor,
+    groupCount,
+    textCount,
+    committedToolIds,
+    unresolvedAskUsers,
+  };
+}
+
+/**
+ * Overlays live streaming state onto a memoized committed timeline without mutating any committed
+ * items. Historical items (and unchanged items in the current turn) keep exact object identity so
+ * `React.memo` skips re-rendering them on every streaming delta.
+ */
+export function applyLiveTimeline(
+  committed: CommittedTimeline,
+  { streaming = null, isRunning = false }: LiveTimelineInput = {},
+): TimelineItem[] {
+  const turnActive = isRunning || streaming != null;
+  if (!turnActive) {
+    return committed.items as TimelineItem[];
+  }
+
+  const liveCalls = new Map((streaming?.toolCalls ?? []).map((tc) => [tc.call.id, tc]));
+  const items: TimelineItem[] = [...committed.items];
+  const clonedIndices = new Set<number>();
+  const isFresh = (idx: number) => idx >= committed.items.length || clonedIndices.has(idx);
+
+  let groupCount = committed.groupCount;
+  let textCount = committed.textCount;
+  const anchor = committed.anchor;
+
+  // Update unresolved committed items in the current turn without mutating `committed.items`.
+  for (let idx = committed.currentTurnStartIdx; idx < committed.items.length; idx++) {
+    const item = items[idx];
+    if (item.type === "askUser") {
+      const unresolved = committed.unresolvedAskUsers.get(item.id);
+      if (!unresolved) continue;
+      const liveResult = liveCalls.get(unresolved.callId)?.result;
+      const status: AskUserStatus = liveResult
+        ? formatAskUserResult(toolResultText(liveResult), unresolved.options)
+        : { kind: "pending" };
+      items[idx] = { ...item, status };
+      clonedIndices.add(idx);
+      continue;
+    }
+    if (item.type === "activity") {
+      let entriesChanged = false;
+      const nextEntries = item.entries.map((entry) => {
+        if (entry.kind !== "tool") return entry;
+        const live = liveCalls.get(entry.call.id);
+        const result = entry.result ?? live?.result;
+        const running = !result;
+        const durationMs =
+          live?.finishedAt != null ? live.finishedAt - live.startedAt : entry.durationMs;
+        if (
+          result !== entry.result ||
+          running !== entry.running ||
+          durationMs !== entry.durationMs
+        ) {
+          entriesChanged = true;
+          return { ...entry, result, running, durationMs };
+        }
+        return entry;
+      });
+      if (entriesChanged) {
+        items[idx] = { ...item, entries: nextEntries };
+        clonedIndices.add(idx);
+      }
+    }
+  }
+
+  const flushLiveEntries = (entries: ActivityEntry[]) => {
+    if (entries.length === 0) return;
+    const lastIdx = items.length - 1;
+    const last = lastIdx >= 0 ? items[lastIdx] : undefined;
+    if (last?.type === "activity") {
+      if (isFresh(lastIdx)) {
+        last.entries.push(...entries);
+      } else {
+        items[lastIdx] = { ...last, entries: [...last.entries, ...entries] };
+        clonedIndices.add(lastIdx);
+      }
+    } else {
+      items.push({
+        type: "activity",
+        id: `activity-${anchor}-${groupCount++}`,
+        entries: [...entries],
+        inProgress: false,
+        liveStatus: null,
+        pageCards: [],
+      });
+    }
+    entries.length = 0;
+  };
+
   // ---- Live streaming turn ----
   if (streaming) {
     const liveEntries: ActivityEntry[] = [];
@@ -725,7 +863,16 @@ export function buildTimeline({
       });
     }
     for (const tc of streaming.toolCalls) {
-      if (committedToolIds.has(tc.call.id)) continue;
+      if (committed.committedToolIds.has(tc.call.id)) continue;
+      if (isAskUserToolName(tc.call.name)) {
+        flushLiveEntries(liveEntries);
+        const { prompt, options } = parseAskUserArgs(tc.call.arguments);
+        const status: AskUserStatus = tc.result
+          ? formatAskUserResult(toolResultText(tc.result), options)
+          : { kind: "pending" };
+        items.push({ type: "askUser", id: `ask-${tc.call.id}`, prompt, status });
+        continue;
+      }
       liveEntries.push({
         kind: "tool",
         id: tc.call.id,
@@ -735,11 +882,12 @@ export function buildTimeline({
         durationMs: tc.finishedAt != null ? tc.finishedAt - tc.startedAt : undefined,
       });
     }
-    flushEntries(liveEntries);
+    flushLiveEntries(liveEntries);
 
-    const hasText = streaming.text.length > 0;
-    const last = lastItem();
-    if (!hasText && last?.type !== "activity") {
+    const hasText = streaming.text.trim().length > 0;
+    const last = items[items.length - 1];
+    const waitingOnUser = last?.type === "askUser" && last.status.kind === "pending";
+    if (!hasText && last?.type !== "activity" && !waitingOnUser) {
       // Nothing streamed yet: an empty in-progress group holds the spot the activity will use.
       items.push({
         type: "activity",
@@ -751,36 +899,52 @@ export function buildTimeline({
       });
     }
     if (hasText) {
-      flushBlocks(undefined, [{ type: "Text", value: { text: streaming.text } }], true);
+      const pageIds: string[] = [];
+      for (const pid of extractPageIdsFromText(streaming.text)) {
+        if (!pageIds.includes(pid)) pageIds.push(pid);
+      }
+      items.push({
+        type: "assistant",
+        id: `text-${anchor}-${textCount++}`,
+        message: undefined,
+        blocks: [{ type: "Text", value: { text: streaming.text } }],
+        showMeta: false,
+        streaming: true,
+        pageIds,
+      });
     }
   }
 
-  // ---- Finalize activity groups: in-progress state, live status, page cards ----
-  let turnSeen = new Set<string>();
+  // ---- Finalize current turn: in-progress state, live status, page cards ----
+  const turnSeen = new Set<string>();
   const lastIdx = items.length - 1;
-  items.forEach((item, idx) => {
-    if (item.type === "user" || item.type === "events") {
-      turnSeen = new Set();
-      return;
-    }
+  for (let idx = committed.currentTurnStartIdx; idx <= lastIdx; idx++) {
+    const item = items[idx];
     if (item.type === "assistant") {
-      // Only link pages not already shown earlier in the turn (desktop `page_ids_seen_earlier_in_turn`).
-      item.pageIds = item.pageIds.filter((pid) => !turnSeen.has(pid));
-      for (const pid of item.pageIds) turnSeen.add(pid);
-      return;
-    }
-    if (item.type !== "activity") return;
-
-    const cards: PageCardRef[] = [];
-    for (const e of item.entries) {
-      if (e.kind !== "tool") continue;
-      const card = extractPageCardFromTool(e.call, e.result);
-      if (card && !turnSeen.has(card.pageId)) {
-        turnSeen.add(card.pageId);
-        cards.push(card);
+      if (item.streaming) {
+        item.pageIds = item.pageIds.filter((pid) => !turnSeen.has(pid));
       }
+      for (const pid of item.pageIds) turnSeen.add(pid);
+      continue;
     }
-    item.pageCards = cards;
+    if (item.type !== "activity") continue;
+
+    const fresh = isFresh(idx);
+    let pageCards = item.pageCards;
+    if (fresh) {
+      const cards: PageCardRef[] = [];
+      for (const e of item.entries) {
+        if (e.kind !== "tool") continue;
+        const card = extractPageCardFromTool(e.call, e.result);
+        if (card && !turnSeen.has(card.pageId)) {
+          turnSeen.add(card.pageId);
+          cards.push(card);
+        }
+      }
+      pageCards = cards;
+    } else {
+      for (const card of item.pageCards) turnSeen.add(card.pageId);
+    }
 
     let running: ToolCall | null = null;
     let liveThought: string | null = null;
@@ -788,19 +952,49 @@ export function buildTimeline({
       if (e.kind === "tool" && e.running) running = e.call;
       else if (e.kind === "thought" && e.streaming) liveThought = e.text;
     }
+    let inProgress = false;
+    let liveStatus: string | null = null;
     if (running) {
-      item.inProgress = true;
-      item.liveStatus = liveToolStatus(running);
+      inProgress = true;
+      liveStatus = liveToolStatus(running);
     } else if (liveThought != null) {
-      item.inProgress = true;
-      item.liveStatus = `Thinking: ${compactPreview(liveThought, 64)}`;
+      inProgress = true;
+      liveStatus = `Thinking: ${compactPreview(liveThought, 64)}`;
     } else if (item.entries.length === 0) {
-      item.inProgress = true;
-    } else if (streaming && idx === lastIdx) {
-      item.inProgress = true;
-      item.liveStatus = item.liveStatus ?? "Working…";
+      inProgress = true;
+      liveStatus = item.liveStatus;
+    } else if (idx === lastIdx) {
+      // Keep the trailing activity group spinning while the turn is still running (including
+      // between a ToolResult commit and the next streaming delta when `streaming` is null).
+      inProgress = true;
+      liveStatus = item.liveStatus ?? "Working…";
     }
-  });
+
+    if (fresh) {
+      item.pageCards = pageCards;
+      item.inProgress = inProgress;
+      item.liveStatus = liveStatus;
+    } else if (inProgress !== item.inProgress || liveStatus !== item.liveStatus) {
+      items[idx] = { ...item, inProgress, liveStatus };
+      clonedIndices.add(idx);
+    }
+  }
 
   return items;
+}
+
+/**
+ * Converts the transcript (committed messages + live streaming buffers) into timeline items.
+ *
+ * Item ids are anchored on the turn's user message so a live activity group/text keeps its React
+ * key (and expand state) when the turn commits.
+ */
+export function buildTimeline({
+  messages,
+  optimisticIds,
+  streaming = null,
+  isRunning = false,
+}: BuildTimelineInput): TimelineItem[] {
+  const committed = buildCommittedTimeline(messages, optimisticIds);
+  return applyLiveTimeline(committed, { streaming, isRunning });
 }
