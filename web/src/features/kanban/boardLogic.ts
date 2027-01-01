@@ -6,6 +6,7 @@ import type {
   IssueStatus,
   LabelMatchMode,
 } from "../../api/issues";
+import { matchesParsedQuery, parseIssueQuery } from "./queryParser";
 
 export interface KanbanColumnMeta {
   status: IssueStatus;
@@ -81,20 +82,22 @@ export function normalizeHexColor(raw: string): string {
 
 export interface BoardFilterState {
   q: string;
-  labels: string[];
-  labelMatch: LabelMatchMode;
+  labels?: string[];
+  labelMatch?: LabelMatchMode;
 }
 
 export function filterBoardItems(
   items: readonly BoardIssueItem[],
-  filter: BoardFilterState,
+  filter: string | BoardFilterState,
 ): BoardIssueItem[] {
-  const q = filter.q.trim().toLowerCase();
-  const numericQuery = q.startsWith("#") ? q.slice(1) : q;
-  const isNumeric = /^\d+$/.test(numericQuery);
-  const selectedLabels = filter.labels
-    .map((l) => l.trim().toLowerCase())
-    .filter(Boolean);
+  const queryText = typeof filter === "string" ? filter : filter.q;
+  const parsed = parseIssueQuery(queryText);
+  const selectedLabels =
+    typeof filter === "string"
+      ? []
+      : (filter.labels ?? []).map((l) => l.trim().toLowerCase()).filter(Boolean);
+  const labelMatch: LabelMatchMode =
+    typeof filter === "string" ? "any" : (filter.labelMatch ?? "any");
 
   return items.filter((item) => {
     const { issue } = item;
@@ -103,7 +106,7 @@ export function filterBoardItems(
       const issueLabelNames = new Set(
         (issue.labels ?? []).map((l) => l.name.trim().toLowerCase()),
       );
-      if (filter.labelMatch === "all") {
+      if (labelMatch === "all") {
         if (!selectedLabels.every((name) => issueLabelNames.has(name))) {
           return false;
         }
@@ -114,22 +117,7 @@ export function filterBoardItems(
       }
     }
 
-    if (q.length > 0) {
-      const titleMatch = issue.title.toLowerCase().includes(q);
-      const descMatch = issue.description.toLowerCase().includes(q);
-      const numberMatch =
-        isNumeric && String(issue.number) === numericQuery
-          ? true
-          : `#${issue.number}`.includes(q);
-      const labelMatch = (issue.labels ?? []).some((l) =>
-        l.name.toLowerCase().includes(q),
-      );
-      if (!titleMatch && !descMatch && !numberMatch && !labelMatch) {
-        return false;
-      }
-    }
-
-    return true;
+    return matchesParsedQuery(issue, parsed);
   });
 }
 

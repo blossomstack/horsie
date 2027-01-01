@@ -172,15 +172,21 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
           await expect(page.getByTestId("view-header-overflow")).toBeHidden();
         }
         if (vp.name === "phone" && view.name === "issues") {
-          // `/` still reaches the search field when it is collapsed into the menu.
+          // `/` focuses the dedicated Kanban filter bar directly on phone.
           await page.locator("body").click({ position: { x: 5, y: vp.height - 5 } });
           await page.keyboard.press("/");
           await expect(page.getByRole("textbox", { name: "Search issues" })).toBeFocused();
-          // An on-screen keyboard shrinks the viewport height: the menu must stay open.
+          await page.keyboard.press("Escape");
+          await page.keyboard.press("Escape");
+          // Open the overflow menu (quick-add) and verify on-screen keyboard height shrink keeps it open.
+          await more.click();
+          await expect(page.getByTestId("view-header-overflow")).toBeVisible();
+          const quickAdd = page.getByRole("textbox", { name: "Quick add issue to Todo" });
+          await quickAdd.focus();
           await page.setViewportSize({ width: vp.width, height: 480 });
           await page.waitForTimeout(150);
           await expect(page.getByTestId("view-header-overflow")).toBeVisible();
-          await expect(page.getByRole("textbox", { name: "Search issues" })).toBeFocused();
+          await expect(quickAdd).toBeFocused();
           // Crossing to a wide bar closes it, so narrowing again doesn't bring back a stale menu.
           await page.setViewportSize({ width: 1440, height: vp.height });
           await expect(header.getByRole("button", { name: "More actions" })).toBeHidden();

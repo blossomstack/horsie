@@ -713,23 +713,35 @@ describe("KanbanBoardView component", () => {
     });
   });
 
-  it("preserves search query when clicking 'Clear label filters' and closes numeric-route drawer on IssueDeleted SSE", async () => {
+  it("filters via GitHub-style query qualifiers, updates header count badge, and closes numeric-route drawer on IssueDeleted SSE", async () => {
     const { stream } = renderBoard({}, "1");
 
     const drawer = await screen.findByTestId("issue-detail-drawer");
     expect(await within(drawer).findByText("Build Kanban board")).toBeInTheDocument();
 
-    // Set a search query and select a label filter
     const searchInput = screen.getByLabelText("Search issues") as HTMLInputElement;
-    fireEvent.change(searchInput, { target: { value: "Kanban" } });
+    expect(screen.getByTestId("kanban-issue-count")).toHaveTextContent("2");
 
-    fireEvent.click(screen.getByLabelText("Filter by labels"));
-    fireEvent.click(screen.getByRole("button", { name: "ui" }));
-    fireEvent.click(screen.getByRole("button", { name: "Clear label filters" }));
+    // Structured label + status query filters across lanes and updates count badge
+    fireEvent.change(searchInput, { target: { value: "label:ui status:todo" } });
+    expect(screen.getByTestId("kanban-issue-count")).toHaveTextContent("1 of 2");
+    expect(within(screen.getByTestId("kanban-col-Todo")).getByText("Build Kanban board")).toBeInTheDocument();
+    expect(screen.queryByText("Add keyboard shortcuts")).not.toBeInTheDocument();
 
-    // Search query is preserved while label filter is cleared
-    expect(searchInput.value).toBe("Kanban");
-    expect(screen.queryByText(/Matching any:/)).not.toBeInTheDocument();
+    // Negated qualifier excludes Todo
+    fireEvent.change(searchInput, { target: { value: "-status:todo" } });
+    expect(screen.getByTestId("kanban-issue-count")).toHaveTextContent("1 of 2");
+    expect(
+      within(screen.getByTestId("kanban-col-Todo")).queryByText("Build Kanban board"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("kanban-col-InProgress")).getByText("Add keyboard shortcuts"),
+    ).toBeInTheDocument();
+
+    // Clear button restores full board
+    fireEvent.click(screen.getByLabelText("Clear search"));
+    expect(searchInput.value).toBe("");
+    expect(screen.getByTestId("kanban-issue-count")).toHaveTextContent("2");
 
     // IssueDeleted SSE with UUID closes the drawer even though it was opened via numeric route "1"
     act(() => {
