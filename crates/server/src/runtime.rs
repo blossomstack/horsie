@@ -4027,7 +4027,7 @@ impl ServerState {
         retry_at
     }
 
-    /// Overrides the base delay before a failed bot wake-up is retried (default 60 s).
+    /// Overrides the base delay before a failed bot wake-up is retried ([`WAKE_RETRY_BASE`]).
     pub fn set_wake_retry_base(&self, base: Duration) {
         self.wake_retry_base_ms
             .store(base.as_millis() as u64, Ordering::Relaxed);
@@ -4222,11 +4222,25 @@ impl ServerState {
     }
 
     fn wake_failing_dedup_key(bot: &BotMeta) -> String {
-        format!("bot_wake_failing:{}", bot.id)
+        format!("{}{}", horsie_extensions::BOT_WAKE_FAILING_DEDUP_PREFIX, bot.id)
+    }
+
+    fn wake_failing_alert_open(&self, bot: &BotMeta) -> bool {
+        let key = Self::wake_failing_dedup_key(bot);
+        self.store
+            .list_user_inbox_items(
+                Some(horsie_extensions::UserInboxStatus::Open),
+                Some(&bot.space_id),
+                None,
+                Some(10_000),
+            )
+            .is_ok_and(|items| items.iter().any(|i| i.dedup_key.as_deref() == Some(key.as_str())))
     }
 
     /// A bot's wake-up turns have been failing for over [`WAKE_FAILING_ALERT_AFTER`]: one User
-    /// Inbox item per bot, updated in place on each further failure.
+    /// Inbox item per bot, updated in place on each further failure. Once the user dismisses or
+    /// resolves it, it stays closed for the rest of this failure streak (flag on the backoff
+    /// row, which a finished turn clears).
     fn alert_wake_failing(
         &self,
         bot: &BotMeta,
@@ -4234,6 +4248,9 @@ impl ServerState {
         retry_at: DateTime<Utc>,
         error: &str,
     ) {
+        if self.store.bot_wake_alerted(&bot.id).unwrap_or(false) && !self.wake_failing_alert_open(bot) {
+            return;
+        }
         let pending = self
             .store
             .list_unnotified_bot_inbox_messages(&bot.id)
@@ -4257,7 +4274,10 @@ impl ServerState {
                 link: Some(format!("horsie://session/{}", bot.session_id)),
                 dedup_key: Some(Self::wake_failing_dedup_key(bot)),
             }) {
-            Ok(item) => self.emit_user_inbox_updated(Some(item.id), Some(item.space_id)),
+            Ok(item) => {
+                let _ = self.store.mark_bot_wake_alerted(&bot.id);
+                self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
             Err(err) => tracing::warn!(
                 bot_id = %bot.id,
                 error = %err,
@@ -6167,11 +6187,23 @@ mod wake_tests {
                 15,
                 "all events kept after attempt {attempt}"
             );
+            // The alert appears at the 8th failure; once the user dismisses it (after the 9th),
+            // it isn't re-created for the rest of this streak.
             let alerts = open_failing_alerts(&state, &bot);
-            assert_eq!(alerts.len(), usize::from(attempt >= 8), "alerts after attempt {attempt}");
+            assert_eq!(
+                alerts.len(),
+                usize::from((8..=9).contains(&attempt)),
+                "alerts after attempt {attempt}"
+            );
             if let Some(alert) = alerts.first() {
                 assert!(alert.summary.contains(&format!("last {attempt} wake-up turns")));
                 assert!(alert.summary.contains(error), "{}", alert.summary);
+            }
+            if attempt == 9 {
+                state
+                    .store
+                    .dismiss_user_inbox_by_dedup_key(&ServerState::wake_failing_dedup_key(&bot), None)
+                    .unwrap();
             }
             t = retry_at;
         }
@@ -6195,6 +6227,48 @@ mod wake_tests {
         assert_eq!(take_queued(&state, &bot).len(), 1);
         state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
         assert_eq!((backoff_until(&state, &bot) - t).num_seconds(), 30);
+        // This new streak may alert again (at its 8th failure).
+        for attempt in 2..=8u32 {
+            t = backoff_until(&state, &bot);
+            state.process_bot_inbox_wakeups(t);
+            assert_eq!(take_queued(&state, &bot).len(), 1);
+            state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+            assert_eq!(
+                open_failing_alerts(&state, &bot).len(),
+                usize::from(attempt == 8),
+                "new streak, attempt {attempt}"
+            );
+        }
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting a maintainer (with its space) removes its open "keeps failing" alert.
+    /// (`delete_bot`, for legacy root-space bots, dismisses it in the same transaction.)
+    #[tokio::test]
+    async fn deleting_a_maintainer_removes_its_failing_alert() {
+        let (state, bot, dir) = backoff_fixture("delete");
+        enqueue_failed_session(&state, &bot, "A");
+        let mut t = now_whole_second();
+        for _ in 0..8 {
+            state.process_bot_inbox_wakeups(t);
+            assert_eq!(take_queued(&state, &bot).len(), 1);
+            state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+            t = backoff_until(&state, &bot);
+        }
+        assert_eq!(open_failing_alerts(&state, &bot).len(), 1);
+        state.active_runs.lock().unwrap().remove(&bot.session_id);
+        state.store.delete_space(&bot.space_id).unwrap();
+        assert!(
+            state
+                .store
+                .list_user_inbox_items(None, None, None, Some(10_000))
+                .unwrap()
+                .iter()
+                .all(|i| i.dedup_key.as_deref()
+                    != Some(ServerState::wake_failing_dedup_key(&bot).as_str()))
+        );
 
         state.graceful_shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
