@@ -44,6 +44,11 @@ use horsie_core::policy::{
     is_within_own_custom_plugins_safe_subdir, resolve_literal_path, resolve_path,
     split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
 };
+use horsie_core::native_path::{
+    fs_guided_backslash_reading, is_unresolvable, is_windows_unparsed_shell, normalized_for_search,
+    program_basename, scan_native_paths, shell_words, windows_backslash_readings,
+    word_has_separator, word_is_absolute,
+};
 use horsie_core::{
     AgentError, AgentEvent, AgentRunConfig, ApprovalBroker, ApprovalDecision, ApprovalRequest,
     BotMeta, PermissionMode, PolicyDecisionSource, Result, new_id,
@@ -115,7 +120,8 @@ impl ClaudeCodeGatePluginDir {
         .map_err(|e| AgentError::Provider(format!("failed to write gate plugin.json: {e}")))?;
 
         let script_path = hooks_dir.join("pre_tool_use.sh");
-        let script = build_hook_script(gate_url, gate_token);
+        let curl = horsie_core::git_bash::trusted_curl(&horsie_core::paths::data_dir());
+        let script = build_hook_script(gate_url, gate_token, curl.as_deref());
         write_file_with_mode(&script_path, script.as_bytes(), 0o700).map_err(|e| {
             AgentError::Provider(format!("failed to write gate pre_tool_use.sh: {e}"))
         })?;
@@ -125,7 +131,7 @@ impl ClaudeCodeGatePluginDir {
             "hooks": {
                 "PreToolUse": [
                     {
-                        "matcher": CLAUDE_CODE_GATE_TOOL_MATCHER,
+                        "matcher": gate_tool_matcher(),
                         "hooks": [
                             {
                                 "type": "command",
@@ -194,15 +200,24 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn build_hook_script(gate_url: &str, gate_token: &str) -> String {
+/// The gate hook. It runs no program found through PATH: `curl` is the absolute `curl` given
+/// here (fixed when Horsie writes the script, see `git_bash::trusted_curl`), and the response is
+/// split with shell parameter expansion, not `tail`/`sed`. Without a trusted curl every call
+/// is blocked.
+fn build_hook_script(gate_url: &str, gate_token: &str, curl: Option<&Path>) -> String {
     let url = shell_single_quote(gate_url);
     let token = shell_single_quote(gate_token);
+    let Some(curl) = curl else {
+        return "#!/bin/sh\necho \"Horsie security gate: no trusted curl found; blocking tool call.\" >&2\nexit 2\n".to_string();
+    };
+    // `C:/...` works in Git Bash, quoted or not; `\` would need care.
+    let curl_bin = shell_single_quote(&curl.to_string_lossy().replace('\\', "/"));
     format!(
         r#"#!/bin/sh
 ALLOW=0
 trap 'if [ "$ALLOW" != "1" ]; then exit 2; fi' EXIT
 set -eu
-CURL_BIN=$(command -v curl 2>/dev/null || echo /usr/bin/curl)
+CURL_BIN={curl_bin}
 URL={url}
 TOKEN={token}
 CURL_RC=0
@@ -221,8 +236,10 @@ if [ "$CURL_RC" -ne 0 ]; then
   fi
   exit 2
 fi
-HTTP_CODE=$(printf '%s\n' "$RESP" | tail -n 1)
-BODY=$(printf '%s\n' "$RESP" | sed '$d')
+NL='
+'
+HTTP_CODE=${{RESP##*"$NL"}}
+BODY=${{RESP%"$NL"*}}
 if [ "$HTTP_CODE" = "200" ]; then
   ALLOW=1
   exit 0
@@ -411,49 +428,223 @@ enum GateDecision {
     RequireApproval(String),
 }
 
-/// Claude Code tools (lower-cased) that take no local path or shell command, so the gate can
-/// judge them without its Unix path policy.
-const PATH_FREE_TOOLS: &[&str] = &[
-    "webfetch",
-    "websearch",
-    "todowrite",
-    "todoread",
-    "exitplanmode",
-    "enterplanmode",
-    "askuserquestion",
-    "bashoutput",
-    "killshell",
-    "killbash",
-    "task",
-    "agent",
-    "subagent",
-    "skill",
-    "slashcommand",
-    "listmcpresourcestool",
-    "readmcpresourcetool",
+/// Reason for blocking Claude Code's PowerShell tool on Windows (#HorsieDev/214): Git Bash is the
+/// shell there, and the gate does not parse PowerShell.
+const POWERSHELL_BLOCKED: &str = "The PowerShell tool is blocked by the Horsie gate: Horsie only checks Bash (Git Bash) commands on Windows. Use the Bash tool instead.";
+
+/// Windows shells and script hosts inside a Bash command that the gate can't parse
+/// (`cmd /c ...`, `powershell -c ...`): blocked like the PowerShell tool.
+fn windows_unparsed_shell_block(program: &str) -> GateDecision {
+    GateDecision::Block(format!(
+        "'{program}' is blocked by the Horsie gate: it runs commands the gate can't check. Use Git Bash commands instead."
+    ))
+}
+
+/// Windows: blocks changes to the Git for Windows install Horsie runs the gate hook and shell
+/// with (#HorsieDev/214 N2): swapping `usr\bin\bash.exe` or `mingw64\bin\curl.exe` would turn
+/// the gate off. Unresolvable paths are left to the other checks (they already block).
+fn git_root_block(path: &Path, use_: GitRootUse) -> Option<GateDecision> {
+    let root = horsie_core::git_bash::protected_git_root()?;
+    if is_unresolvable(path) {
+        return None;
+    }
+    let admin_only = horsie_core::git_bash::git_root_is_admin_only();
+    let hit = match use_ {
+        // A Write/Edit target: always (precise, no false positives).
+        GitRootUse::WriteTarget => could_reach_dir(path, root),
+        // A shell command's cwd or path mention: only for a user-named root outside Program
+        // Files (agent-writable). A Program Files root is admin-only, and Git Bash maps ordinary
+        // text like `/usr/bin/env` into it, so blocking mentions would be all false positives
+        // (M3). Mentions also cover the root's ancestors: renaming `…\Programs` swaps it (M1).
+        // ... and a mutating command run IN the root, inside it, or in a folder above it (bare
+        // names like `mv Programs P2` aren't path candidates) (M1).
+        GitRootUse::ShellCwd => {
+            !admin_only
+                && path_ref_from_resolved(path).could_reach_or_be_ancestor_of(&canonical_dir(root))
+        }
+        GitRootUse::ShellMention => {
+            !admin_only
+                && path_ref_from_resolved(path).could_reach_or_be_ancestor_of(&canonical_dir(root))
+        }
+    };
+    hit.then(|| {
+        GateDecision::Block(format!(
+            "Modifying the Git Bash install Horsie runs its security gate with ('{}') or a folder above it is not permitted.",
+            root.display()
+        ))
+    })
+}
+
+/// Windows: hard-blocks writing `<data_dir>\git-bash-path`, which decides which Git Bash Horsie
+/// trusts (L1). Checked for this store's data dir and the process's.
+fn git_bash_config_block(store: &SessionStore, path: &Path) -> Option<GateDecision> {
+    if !cfg!(windows) || is_unresolvable(path) {
+        return None;
+    }
+    let file = horsie_core::git_bash::GIT_BASH_CONFIG_FILE;
+    [store.data_dir().join(file), horsie_core::git_bash::git_bash_config_path()]
+        .iter()
+        .any(|cfg| could_reach_dir(path, cfg))
+        .then(|| {
+            GateDecision::Block(format!(
+                "Writing '{file}' (which decides which Git Bash Horsie trusts) is not permitted; edit it yourself outside Horsie."
+            ))
+        })
+}
+
+/// How a path reaches [`git_root_block`].
+#[derive(Clone, Copy)]
+enum GitRootUse {
+    WriteTarget,
+    ShellCwd,
+    ShellMention,
+}
+
+/// Windows: the block reason when `candidate` (from `token`) can't be pinned to one path, so
+/// the user sees why instead of a misleading "another bot's directory".
+fn unresolvable_block_reason(token: &str, candidate: &Path) -> Option<String> {
+    is_unresolvable(candidate).then(|| {
+        format!(
+            "Blocked: the Horsie gate can't tell which file '{token}' refers to on Windows (UNC or device path, drive-relative `C:x`, MSYS `/proc`, or a native `C:\\` path left unquoted). Quote native paths ('C:\\…') or use /c/… paths."
+        )
+    })
+}
+
+/// Commands that run (some of) their arguments as another command (`env cmd /c`, `xargs pwsh`,
+/// `timeout -s KILL 5 cmd`, `find -exec cmd`). After one, every later word of the stage is
+/// treated as being in command position, since their options can take arguments.
+const COMMAND_WRAPPERS: &[&str] = &[
+    "env", "nohup", "exec", "command", "builtin", "nice", "timeout", "xargs", "sudo", "start",
+    "winpty", "watch", "stdbuf", "setsid", "time", "parallel", "flock", "script", "su", "doas",
 ];
 
-/// Off Unix (#HorsieDev/211) the gate's path and shell policy can't be trusted: `C:\`, `\\?\`
-/// and mixed `\`/`/` paths are misjudged, and commands that must be blocked were allowed. Until
-/// a Windows path policy exists (phase 2), block every tool that takes a path or a command. This
-/// is an allowlist, so tools the gate doesn't know (e.g. Claude Code's PowerShell tool) are
-/// blocked too.
-fn non_unix_fail_closed(tool_name: &str) -> Option<GateDecision> {
-    if !horsie_core::policy::path_policy_unsupported() {
-        return None;
+/// Windows: the first word of `stage` (tracked variables expanded) that would run an unparsed
+/// Windows shell: the command word, any word after a wrapper, or a mention inside a script
+/// another shell runs (`sh -c '...'`, `eval '...'`).
+fn windows_unparsed_shell_in_stage(
+    stage: &ParsedStage,
+    vars: &HashMap<String, Vec<String>>,
+    home: &str,
+    data_dir_str: &str,
+) -> Option<String> {
+    const POSIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "busybox"];
+    let mut command_position = true;
+    // After a wrapper every word may be the command (its options can take arguments).
+    let mut wrapper_seen = false;
+    // A POSIX shell was invoked: the word after its `-c` / `-lc` / ... flag is a script.
+    let mut shell_seen = false;
+    let mut next_is_script = false;
+    // `eval`: all later words form a script.
+    let mut eval_seen = false;
+    for word in &stage.words {
+        let expansions = expand_shell_vars(&word.text, vars, home, data_dir_str);
+        let names_shell = expansions
+            .iter()
+            .any(|t| t.split_whitespace().next().is_some_and(is_windows_unparsed_shell));
+        let mentions_shell = || {
+            expansions
+                .iter()
+                .any(|t| windows_unparsed_shell_in_text(t).is_some())
+        };
+        if ((command_position || wrapper_seen) && names_shell)
+            || ((next_is_script || eval_seen) && mentions_shell())
+        {
+            return Some(word.text.clone());
+        }
+        // A reference to a shell's binary anywhere (`cp /c/Windows/System32/cmd.exe x.exe`,
+        // `"$COMSPEC"`): copying or renaming it would get around the name check.
+        let references_binary = expansions.iter().any(|t| {
+            is_windows_unparsed_shell(t)
+                && (word_has_separator(t) || {
+                    let l = t.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+                    l.ends_with(".exe") || l.ends_with(".com")
+                })
+        });
+        // In command position: a batch file (runs via cmd.exe) or a builtin that renames
+        // programs (`alias`, `enable`, `hash -p`). Extra protection only, see
+        // `native_path::windows_shell_escape_hatch`.
+        let escape_hatch = (command_position || wrapper_seen)
+            && expansions.iter().any(|t| {
+                let rest: Vec<&str> = std::iter::once(t.as_str())
+                    .chain(
+                        stage
+                            .words
+                            .iter()
+                            .skip_while(|w| !std::ptr::eq(*w, word))
+                            .skip(1)
+                            .map(|w| w.text.as_str()),
+                    )
+                    .collect();
+                horsie_core::native_path::windows_shell_escape_hatch(&rest[..1]).is_some()
+                    || matches!(program_basename(t).as_ref(), "alias" | "enable" | "unalias")
+                    || (program_basename(t) == "hash"
+                        && rest[1..].iter().any(|w| w.starts_with("-p")))
+            });
+        if references_binary || escape_hatch {
+            return Some(word.text.clone());
+        }
+        let base = program_basename(&word.text);
+        next_is_script = shell_seen
+            && word.text.starts_with('-')
+            && !word.text.starts_with("--")
+            && word.text.ends_with('c');
+        if command_position && parse_var_assignment(word).is_some() {
+            continue;
+        }
+        wrapper_seen |= matches!(word.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+        if command_position || wrapper_seen {
+            eval_seen |= base == "eval";
+            shell_seen |= POSIX_SHELLS.contains(&base.as_ref());
+            wrapper_seen |= COMMAND_WRAPPERS.contains(&base.as_ref());
+        }
+        command_position = false;
     }
-    let lower = tool_name.to_ascii_lowercase();
-    if lower.starts_with("mcp__") || PATH_FREE_TOOLS.contains(&lower.as_str()) {
-        return None;
+    None
+}
+
+/// Windows: a whole-word mention of an unparsed Windows shell anywhere in `raw` (for scripts
+/// run by another shell, and statements the gate couldn't parse).
+fn windows_unparsed_shell_in_text(raw: &str) -> Option<String> {
+    static ANYWHERE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = ANYWHERE.get_or_init(|| {
+        let names = horsie_core::native_path::WINDOWS_UNPARSED_SHELLS.join("|");
+        regex::Regex::new(&format!(
+            r"(?i)(^|[^A-Za-z0-9_.-])(?:[^\s|;&]*[/\\])?({names})(\.exe|\.com)?($|[^A-Za-z0-9_.-])"
+        ))
+        .expect("valid regex")
+    });
+    re.captures(raw).map(|c| c.get(2).map_or("", |m| m.as_str()).to_string())
+}
+
+/// The gate decision for tools the path policy does not cover: `None` to judge the call
+/// normally. Only blocks on Windows, where Claude Code adds a PowerShell tool.
+fn unparsed_tool_decision(tool_name: &str) -> Option<GateDecision> {
+    (cfg!(windows) && tool_name.eq_ignore_ascii_case("powershell"))
+        .then(|| GateDecision::Block(POWERSHELL_BLOCKED.to_string()))
+}
+
+/// The `PreToolUse` matcher written into the gate's `hooks.json`. Windows adds `PowerShell`, so
+/// Claude Code asks the gate (which blocks it) instead of running it unchecked.
+fn gate_tool_matcher() -> String {
+    if cfg!(windows) {
+        format!("{CLAUDE_CODE_GATE_TOOL_MATCHER}|PowerShell")
+    } else {
+        CLAUDE_CODE_GATE_TOOL_MATCHER.to_string()
     }
-    Some(GateDecision::Block(format!(
-        "'{tool_name}' is blocked by the Horsie gate on this OS: {}.",
-        horsie_core::policy::NON_UNIX_PATH_POLICY_REASON
-    )))
 }
 
 fn canonical_dir(path: &Path) -> PathBuf {
     resolve_path(path, ".")
+}
+
+/// The canonical form of an existing path, comparable with [`canonical_dir`] results: plain
+/// `canonicalize` on Unix; on Windows the normalised (`dunce`, case-folded) form.
+fn canonical_existing(path: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        dunce::canonicalize(path).ok().map(|c| canonical_dir(&c))
+    } else {
+        std::fs::canonicalize(path).ok()
+    }
 }
 
 fn is_within_dir(resolved_target: &Path, allowed_dir: &Path) -> bool {
@@ -474,8 +665,8 @@ fn could_reach_dir(resolved_target: &Path, protected_dir: &Path) -> bool {
 /// Returns `true` if `prog` with `args` performs recursive directory traversal (`rg`, `find`,
 /// `tree`, `du`, `grep -r`/`-R`, `ls -R`, `cp -r`/`-R`, `tar`, `rsync`, `fd`, `ag`, `ack`).
 fn is_recursive_traversal_command(prog: &str, args: &[&str]) -> bool {
-    let base = prog.rsplit('/').next().unwrap_or(prog);
-    match base {
+    let base = program_basename(prog);
+    match base.as_ref() {
         "rg" | "find" | "tree" | "du" | "fd" | "ag" | "ack" | "tar" | "rsync" => true,
         "grep" | "egrep" | "fgrep" => args.iter().any(|a| {
             *a == "--recursive"
@@ -599,7 +790,7 @@ fn evaluate_maintainer_tool_call(
     tool_input: &Value,
     effective_cwd: &Path,
 ) -> GateDecision {
-    if let Some(decision) = non_unix_fail_closed(tool_name) {
+    if let Some(decision) = unparsed_tool_decision(tool_name) {
         return decision;
     }
     let lower = tool_name.to_ascii_lowercase();
@@ -727,13 +918,14 @@ fn evaluate_maintainer_tool_call(
             for token in path_args
                 .into_iter()
                 .chain(extract_path_candidates(raw_cmd, store.data_dir()))
+                .chain(windows_backslash_readings(raw_cmd))
             {
                 let candidate = resolve_path(effective_cwd, &token);
                 if is_other_space_or_bot_path_with_mode(store, bot, &candidate, access_mode) {
-                    return GateDecision::Block(
+                    return GateDecision::Block(unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| {
                         "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
-                            .to_string(),
-                    );
+                            .to_string()
+                    }));
                 }
             }
             GateDecision::Allow
@@ -752,7 +944,7 @@ fn evaluate_regular_session_tool_call(
     tool_input: &Value,
     effective_cwd: &Path,
 ) -> GateDecision {
-    if let Some(decision) = non_unix_fail_closed(tool_name) {
+    if let Some(decision) = unparsed_tool_decision(tool_name) {
         return decision;
     }
     let lower = tool_name.to_ascii_lowercase();
@@ -770,6 +962,11 @@ fn evaluate_regular_session_tool_call(
                 return GateDecision::Block(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
+            }
+            if let Some(block) = git_root_block(&resolved, GitRootUse::WriteTarget)
+                .or_else(|| git_bash_config_block(store, &resolved))
+            {
+                return block;
             }
             if let Some(reason) =
                 check_protected_ti_data_path_ref(store, session_id, &PathRef::literal(resolved))
@@ -984,13 +1181,14 @@ fn evaluate_regular_session_bash(
         for token in ro_path_args
             .into_iter()
             .chain(extract_path_candidates(raw_cmd, store.data_dir()))
+            .chain(windows_backslash_readings(raw_cmd))
         {
             let candidate = resolve_path(effective_cwd, &token);
             if is_foreign_bot_bin_or_ancestor_path(store, session_id, &candidate, access_mode) {
-                return GateDecision::Block(format!(
+                return GateDecision::Block(unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| format!(
                     "Access denied: cannot access another bot's directory or `bin/` ('{}').",
                     candidate.display()
-                ));
+                )));
             }
         }
         return GateDecision::Allow;
@@ -1234,6 +1432,27 @@ fn evaluate_regular_session_bash_inner(
             }
         };
 
+        // Windows: `cmd /c ...`, `powershell -c ...` and friends run commands the gate can't
+        // parse, so they are blocked like Claude Code's PowerShell tool (#HorsieDev/214).
+        if cfg!(windows) {
+            let parsed_hit = analyzed_stages.as_ref().and_then(|stages| {
+                stages.iter().find_map(|st| {
+                    windows_unparsed_shell_in_stage(&st.parsed, vars, home, data_dir_str)
+                })
+            });
+            if let Some(program) =
+                parsed_hit.or_else(|| {
+                    // Statements the gate couldn't parse: any mention counts.
+                    analyzed_stages
+                        .is_none()
+                        .then(|| windows_unparsed_shell_in_text(&stmt.raw))
+                        .flatten()
+                })
+            {
+                return windows_unparsed_shell_block(&program);
+            }
+        }
+
         let mut next_pre_cd_for_or: Option<CwdState> = None;
         let was_in_compound_or_group = brace_depth > 0 || compound_depth > 0;
         // Whether this statement could remove/rename directories or change permissions.
@@ -1449,7 +1668,7 @@ fn evaluate_regular_session_bash_inner(
                 for w in &st.parsed.words {
                     if !w.text.starts_with('-')
                         && (cwd_in_bots_root
-                            || w.text.contains('/')
+                            || word_has_separator(&w.text)
                             || w.text == "~"
                             || has_glob_or_brace_metachar(&w.text))
                     {
@@ -1487,7 +1706,7 @@ fn evaluate_regular_session_bash_inner(
                 for w in &parsed.words {
                     if !w.text.starts_with('-')
                         && (cwd_in_bots_root
-                            || w.text.contains('/')
+                            || word_has_separator(&w.text)
                             || w.text == "~"
                             || has_glob_or_brace_metachar(&w.text))
                     {
@@ -1518,6 +1737,31 @@ fn evaluate_regular_session_bash_inner(
                     &[store.data_dir(), gate_dir],
                     &mut foreign_check_tokens,
                 );
+            }
+        }
+        // Windows: also check the backslash-kept reading of every word (see `win_alt`).
+        if cfg!(windows) {
+            let mut push_alts = |parsed: &ParsedStage| {
+                let alts = parsed
+                    .words
+                    .iter()
+                    .filter_map(|w| w.win_alt.as_deref())
+                    .chain(parsed.redirs.iter().filter_map(|r| r.target_win_alt.as_deref()));
+                for alt in alts {
+                    for expanded in expand_shell_vars(alt, vars, home, data_dir_str) {
+                        foreign_check_tokens.extend(fs_guided_backslash_reading(&expanded));
+                        foreign_check_tokens.push(expanded);
+                    }
+                }
+            };
+            if let Some(stages) = &analyzed_stages {
+                for st in stages {
+                    push_alts(&st.parsed);
+                }
+            } else if let Some(stages) = &stmt.pipe_stages {
+                for stage in stages {
+                    push_alts(&parse_shell_stage(stage));
+                }
             }
         }
         let foreign_access_mode = if stmt_has_recursive_traversal {
@@ -1558,10 +1802,14 @@ fn evaluate_regular_session_bash_inner(
                         &candidate,
                         foreign_access_mode,
                     ) {
-                        return GateDecision::Block(format!(
-                            "Access denied: cannot access another bot's directory or `bin/` ('{}').",
-                            candidate.display()
-                        ));
+                        return GateDecision::Block(
+                            unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| {
+                                format!(
+                                    "Access denied: cannot access another bot's directory or `bin/` ('{}').",
+                                    candidate.display()
+                                )
+                            }),
+                        );
                     }
                 }
             }
@@ -1599,6 +1847,49 @@ fn evaluate_regular_session_bash_inner(
             }
         }
 
+        // Windows (N5): after `cd "$X"` the cwd is unknown, so a read of a cwd-relative path,
+        // a `\`-rooted one (cwd drive) or a `C:name` (cwd) could be anywhere, including another
+        // bot's `bin/`: it needs approval.
+        if cfg!(windows) && stmt_unknown_cwd && !is_mutating {
+            let cwd_dependent = |w: &str| {
+                let b = w.as_bytes();
+                let drive_absolute = b.len() >= 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && matches!(b[2], b'\\' | b'/');
+                !(w.is_empty()
+                    || w.starts_with('-')
+                    || w.starts_with('/')
+                    || w.starts_with('~')
+                    || w.starts_with(r"\\")
+                    || drive_absolute)
+            };
+            let reads_relative = match &analyzed_stages {
+                None => true,
+                Some(stages) => stages.iter().any(|st| {
+                    let args: Vec<&str> = st
+                        .parsed
+                        .words
+                        .iter()
+                        .skip_while(|w| parse_var_assignment(w).is_some())
+                        .skip(1)
+                        .map(|w| w.text.as_str())
+                        .chain(st.parsed.redirs.iter().filter(|r| !r.is_fd_dup).map(|r| r.target.as_str()))
+                        .collect();
+                    // No path argument (`ls`, `grep -r x`) reads the unknown cwd itself.
+                    let has_path_arg = args.iter().any(|a| !a.starts_with('-'));
+                    let is_cd = st.parsed.words.first().is_some_and(|w| w.text == "cd");
+                    !is_cd && (!has_path_arg || args.iter().copied().any(cwd_dependent))
+                }),
+            };
+            if reads_relative {
+                return GateDecision::RequireApproval(
+                    "Cannot verify the working directory after an ambiguous `cd` (`cd \"$X\"`, `cd -`, `popd`), so reading cwd-relative, `\\`-rooted or `C:name` paths requires explicit user approval."
+                        .to_string(),
+                );
+            }
+        }
+
         if !is_mutating {
             continue;
         }
@@ -1631,6 +1922,20 @@ fn evaluate_regular_session_bash_inner(
                 return GateDecision::Block(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
+            }
+            if let Some(block) = git_root_block(cwd, GitRootUse::ShellCwd) {
+                return block;
+            }
+            // `cd <data dir> && echo x > git-bash-path`: the bare name isn't a path candidate.
+            if cfg!(windows)
+                && stmt.raw.to_ascii_lowercase().contains(horsie_core::git_bash::GIT_BASH_CONFIG_FILE)
+            {
+                if let Some(block) = git_bash_config_block(
+                    store,
+                    &cwd.join(horsie_core::git_bash::GIT_BASH_CONFIG_FILE),
+                ) {
+                    return block;
+                }
             }
             if let Some(reason) = check_protected_ti_data_path(store, session_id, cwd) {
                 return GateDecision::RequireApproval(reason);
@@ -1687,7 +1992,17 @@ fn evaluate_regular_session_bash_inner(
                 ),
             };
 
-        for token in stage_tokens_to_check {
+        // Windows (N1): also every native path in the statement's raw text, found without
+        // shell parsing (interpreter code, odd quoting).
+        let raw_scan = if cfg!(windows) {
+            expand_shell_vars(&stmt.raw, vars, home, data_dir_str)
+                .iter()
+                .flat_map(|s| scan_native_paths(s))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for token in stage_tokens_to_check.into_iter().chain(raw_scan) {
             for cwd in &stmt_cwds {
                 // `~-` / `~+N` with an unknown target, or brace-expansion overflow: fail closed.
                 let Some(candidates) = resolve_shell_word(cwd, &token, prev_cwds.as_deref())
@@ -1701,6 +2016,11 @@ fn evaluate_regular_session_bash_inner(
                         return GateDecision::Block(
                             "Modifying Horsie security gate files is not permitted.".to_string(),
                         );
+                    }
+                    if let Some(block) = git_root_block(&candidate, GitRootUse::ShellMention)
+                        .or_else(|| git_bash_config_block(store, &candidate))
+                    {
+                        return block;
                     }
                     if let Some(reason) =
                         check_protected_ti_data_path(store, session_id, &candidate)
@@ -2255,6 +2575,10 @@ struct ParsedWord {
     lhs_quoted: bool,
     /// True if this word contains an unescaped `$` outside single quotes (runtime shell expansion).
     has_unquoted_dollar: bool,
+    /// Windows only: the word with its unquoted backslashes kept (`C:\Users\me` rather than bash's
+    /// `C:Usersme`), when that differs from `text`. Checked as an extra path candidate so a
+    /// native path pasted unquoted is judged as the path it looks like (#HorsieDev/214).
+    win_alt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2264,6 +2588,8 @@ struct ParsedRedir {
     /// True when this redirection targets stdout (fd 1, default `>`/`>>`/`>|`, or `&>`/`&>>`).
     redirects_stdout: bool,
     target: String,
+    /// Windows only: `target` with its unquoted backslashes kept (see [`ParsedWord::win_alt`]).
+    target_win_alt: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2305,6 +2631,8 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         let mut has_unquoted_dollar = false;
         let mut seen_eq = false;
         let mut started = false;
+        // Byte offsets in `text` of characters that an unquoted `\` escaped.
+        let mut escaped_at: Vec<usize> = Vec::new();
 
         while *i < chars.len() {
             let ch = chars[*i];
@@ -2379,6 +2707,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 }
                 '\\' => {
                     if *i + 1 < chars.len() {
+                        escaped_at.push(text.len());
                         text.push(chars[*i + 1]);
                         *i += 2;
                     } else {
@@ -2390,6 +2719,23 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                     *has_dynamic_exec = true;
                     text.push(ch);
                     *i += 1;
+                }
+                // Windows: decode ANSI-C quoting so `$'cmd'` is seen as `cmd` (#HorsieDev/214).
+                '$' if cfg!(windows) && *i + 1 < chars.len() && chars[*i + 1] == '\'' => {
+                    was_quoted = true;
+                    if !seen_eq {
+                        lhs_quoted = true;
+                    }
+                    match horsie_core::native_path::ansi_c_quoted(chars, *i + 1) {
+                        Some((decoded, next)) => {
+                            text.push_str(&decoded);
+                            *i = next;
+                        }
+                        None => {
+                            *has_dynamic_exec = true;
+                            *i = chars.len();
+                        }
+                    }
                 }
                 '$' if *i + 1 < chars.len() && chars[*i + 1] == '(' => {
                     has_unquoted_dollar = true;
@@ -2411,11 +2757,22 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
         }
 
         if started {
+            let win_alt = (cfg!(windows) && !escaped_at.is_empty()).then(|| {
+                let mut alt = String::with_capacity(text.len() + escaped_at.len());
+                for (idx, c) in text.char_indices() {
+                    if escaped_at.contains(&idx) {
+                        alt.push('\\');
+                    }
+                    alt.push(c);
+                }
+                alt
+            });
             Some(ParsedWord {
                 text,
                 was_quoted,
                 lhs_quoted,
                 has_unquoted_dollar,
+                win_alt,
             })
         } else {
             None
@@ -2497,8 +2854,8 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 }
             }
 
-            let target = read_word(&chars, &mut i, &mut has_dynamic_exec)
-                .map(|w| w.text)
+            let (target, target_win_alt) = read_word(&chars, &mut i, &mut has_dynamic_exec)
+                .map(|w| (w.text, w.win_alt))
                 .unwrap_or_default();
 
             // `>&file` (non-numeric, non-`-`) is actually output redirection to a file in bash.
@@ -2514,6 +2871,7 @@ fn parse_shell_stage(stage: &str) -> ParsedStage {
                 is_fd_dup,
                 redirects_stdout,
                 target,
+                target_win_alt,
             });
             continue;
         }
@@ -2568,6 +2926,24 @@ fn parse_var_assignment(word: &ParsedWord) -> Option<(&str, &str)> {
         Some((name, rhs))
     } else {
         None
+    }
+}
+
+/// Windows: also records the backslash-kept value of `NAME=C:\x` (see [`ParsedWord::win_alt`]),
+/// so `$NAME/...` is checked under both readings.
+fn record_win_alt_var_value(
+    vars: &mut HashMap<String, Vec<String>>,
+    word: &ParsedWord,
+    ctx: &StageClassifyCtx<'_>,
+) {
+    let Some(alt) = word.win_alt.as_deref() else {
+        return;
+    };
+    if let Some((name, rhs)) = alt.split_once('=') {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        if is_valid_shell_var_name(name) {
+            record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
+        }
     }
 }
 
@@ -3109,6 +3485,7 @@ fn classify_and_track_stage(
                     *ifs_modified = true;
                 }
                 record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
+                record_win_alt_var_value(vars, w, ctx);
                 if is_export {
                     exported_var_names.insert(name.to_string());
                 }
@@ -3141,6 +3518,7 @@ fn classify_and_track_stage(
                 safe_loop_vars.clear();
             }
             record_var_values(vars, name, rhs, ctx.home, ctx.data_dir_str);
+            record_win_alt_var_value(vars, &slice[cmd_idx], ctx);
             cmd_idx += 1;
         } else {
             break;
@@ -3188,10 +3566,15 @@ fn classify_and_track_stage(
                 }
                 break;
             }
+            // Windows: `cd C:\x` unquoted means `cd C:x` to bash, but looks like `C:\x`; which
+            // one was meant is unclear, so the cwd becomes unknown (later writes need approval).
+            let target_has_win_alt = slice
+                .get(cmd_idx + 1 + ai)
+                .is_some_and(|w| w.win_alt.is_some());
             return match args.get(ai).copied() {
                 None | Some("~") => StageOutcome::Cd(CdAction::Home),
                 Some("-") => StageOutcome::Cd(CdAction::Prev),
-                Some(target) if target.contains(CMD_SUBST_PLACEHOLDER) => {
+                Some(target) if target.contains(CMD_SUBST_PLACEHOLDER) || target_has_win_alt => {
                     StageOutcome::Cd(CdAction::Unknown)
                 }
                 Some(target) => StageOutcome::Cd(CdAction::To(target.to_string())),
@@ -3202,8 +3585,13 @@ fn classify_and_track_stage(
             if has_subst {
                 return StageOutcome::Cd(CdAction::PushdUnknown);
             }
-            if let Some(&target) = args.iter().find(|a| !a.starts_with('-')) {
-                if target.contains(CMD_SUBST_PLACEHOLDER) {
+            if let Some(pos) = args.iter().position(|a| !a.starts_with('-')) {
+                let target = args[pos];
+                // Windows: an unquoted-backslash target is ambiguous (see `cd`).
+                let target_has_win_alt = slice
+                    .get(cmd_idx + 1 + pos)
+                    .is_some_and(|w| w.win_alt.is_some());
+                if target.contains(CMD_SUBST_PLACEHOLDER) || target_has_win_alt {
                     return StageOutcome::Cd(CdAction::PushdUnknown);
                 }
                 return StageOutcome::Cd(CdAction::Pushd(target.to_string()));
@@ -4168,7 +4556,7 @@ fn apply_cd_action_on_success(
                     all_absolute = false;
                     continue;
                 }
-                let is_abs = target.starts_with('/')
+                let is_abs = word_is_absolute(&target)
                     || (target.starts_with('~')
                         && !target.starts_with("~+")
                         && !target.starts_with("~-"));
@@ -4427,7 +4815,7 @@ fn own_space_bot_bin_dir(store: &SessionStore, session_id: &str) -> Option<PathB
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return None;
         }
-        let canon_bin = std::fs::canonicalize(&bin_dir).ok()?;
+        let canon_bin = canonical_existing(&bin_dir)?;
         if canon_bin != bin_dir {
             return None;
         }
@@ -4440,6 +4828,9 @@ fn own_space_bot_bin_dir(store: &SessionStore, session_id: &str) -> Option<PathB
 /// does NOT belong to `session_id`'s own space maintainer bot (e.g. another space's bot `bin/`
 /// or the root bot `bin/`).
 fn is_foreign_bot_bin_path(store: &SessionStore, session_id: &str, resolved: &Path) -> bool {
+    if is_unresolvable(resolved) {
+        return true;
+    }
     let bots_root = canonical_dir(store.bots_dir());
     let Ok(rel) = resolved.strip_prefix(&bots_root) else {
         return false;
@@ -4631,7 +5022,7 @@ fn collect_symlink_target_candidates(
     let Some(prog) = stage.words.get(idx) else {
         return;
     };
-    let base = prog.text.rsplit('/').next().unwrap_or(&prog.text);
+    let base = program_basename(&prog.text);
     if base != "ln" && base != "gln" {
         return;
     }
@@ -4707,7 +5098,7 @@ fn collect_symlink_target_candidates(
     let mut resolved_targets: Vec<String> = Vec::new();
     for target in targets {
         for t in expand_shell_vars(target, vars, home, data_dir_str) {
-            if t.starts_with('/') || t.starts_with('~') {
+            if word_is_absolute(&t) || t.starts_with('~') {
                 resolved_targets.push(t);
                 continue;
             }
@@ -4830,7 +5221,7 @@ fn is_own_space_bot_bin_script_path(
         }
     }
     if walk.exists() {
-        if let Ok(canon) = std::fs::canonicalize(&walk) {
+        if let Some(canon) = canonical_existing(&walk) {
             if !canon.starts_with(&own_bin) {
                 return false;
             }
@@ -5070,7 +5461,7 @@ fn collect_stage_mutation_path_candidates(
     let mut cmd_idx = 0;
     while cmd_idx < slice.len() {
         if let Some((_, rhs)) = parse_var_assignment(&slice[cmd_idx]) {
-            out.extend(extract_path_candidates_with_vars(rhs, data_dir, vars));
+            out.extend(extract_word_path_candidates(rhs, data_dir, vars));
             cmd_idx += 1;
         } else {
             break;
@@ -5095,15 +5486,33 @@ fn collect_stage_mutation_path_candidates(
                     })
                 });
             if !invokes_bot_bin {
-                out.extend(extract_path_candidates_with_vars(
+                out.extend(extract_word_path_candidates(
                     &prog_word.text,
                     data_dir,
                     vars,
                 ));
             }
             for arg in arg_words {
-                out.extend(extract_path_candidates_with_vars(&arg.text, data_dir, vars));
+                out.extend(extract_word_path_candidates(&arg.text, data_dir, vars));
+                push_windows_word_candidates(&arg.text, vars, home, data_dir_str, out);
+                if let Some(alt) = &arg.win_alt {
+                    push_windows_word_candidates(alt, vars, home, data_dir_str, out);
+                }
             }
+            if !invokes_bot_bin {
+                push_windows_word_candidates(&prog_word.text, vars, home, data_dir_str, out);
+                if let Some(alt) = &prog_word.win_alt {
+                    push_windows_word_candidates(alt, vars, home, data_dir_str, out);
+                }
+            }
+        }
+    }
+    for word in &slice[..cmd_idx] {
+        if let Some((_, rhs)) = parse_var_assignment(word) {
+            push_windows_word_candidates(rhs, vars, home, data_dir_str, out);
+        }
+        if let Some((_, rhs)) = word.win_alt.as_deref().and_then(|a| a.split_once('=')) {
+            push_windows_word_candidates(rhs, vars, home, data_dir_str, out);
         }
     }
 
@@ -5111,11 +5520,62 @@ fn collect_stage_mutation_path_candidates(
     // so patterns like `read X <<< "$BIN"; touch "$X/evil.sh"` cannot smuggle protected paths.
     for redir in &stage.redirs {
         if !redir.is_fd_dup && !redir.target.is_empty() && redir.target != "/dev/null" {
-            out.extend(extract_path_candidates_with_vars(
+            out.extend(extract_word_path_candidates(
                 &redir.target,
                 data_dir,
                 vars,
             ));
+            push_windows_word_candidates(&redir.target, vars, home, data_dir_str, out);
+            if let Some(alt) = &redir.target_win_alt {
+                push_windows_word_candidates(alt, vars, home, data_dir_str, out);
+            }
+        }
+    }
+}
+
+/// Windows: adds an already-unquoted shell word (and its variable expansions) as a path
+/// candidate when it looks like a path. The text extractor re-splits words as shell source,
+/// which would drop the backslashes of `C:\...` (#HorsieDev/214). No-op elsewhere.
+fn push_windows_word_candidates(
+    text: &str,
+    vars: &HashMap<String, Vec<String>>,
+    home: &str,
+    data_dir_str: &str,
+    out: &mut Vec<String>,
+) {
+    if !cfg!(windows) {
+        return;
+    }
+    for expanded in expand_shell_vars(text, vars, home, data_dir_str) {
+        let candidate = if expanded.starts_with('-') {
+            // `--out=C:\x`, `-oC:\x`.
+            match expanded.split_once('=') {
+                Some((_, v)) => v.to_string(),
+                None if !expanded.starts_with("--") && expanded.len() > 2 => {
+                    expanded.get(2..).unwrap_or_default().to_string()
+                }
+                None => continue,
+            }
+        } else {
+            expanded
+        };
+        if candidate.contains(char::is_whitespace) && !word_is_absolute(&candidate) {
+            // Data such as `printf '-n ../x\n'`; its parts are checked by the text extractor.
+            continue;
+        }
+        // Path lists (`PATH=.:/c/x`) contribute each part too.
+        let parts = horsie_core::native_path::path_list_parts(&candidate);
+        for candidate in std::iter::once(candidate).chain(parts) {
+            if let Some(guided) = fs_guided_backslash_reading(&candidate) {
+                if !out.iter().any(|existing| existing == &guided) {
+                    out.push(guided);
+                }
+            }
+            if (word_has_separator(&candidate) || candidate == "..")
+                && !out.iter().any(|existing| existing == &candidate)
+            {
+                out.push(candidate);
+            }
         }
     }
 }
@@ -5130,6 +5590,27 @@ fn extract_path_candidates_with_vars(
     raw_cmd: &str,
     data_dir: &Path,
     vars: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    extract_path_candidates_inner(raw_cmd, data_dir, vars, true)
+}
+
+/// [`extract_path_candidates_with_vars`] for one already-unquoted word (a parsed argument or
+/// redirection target). Skips the Windows pass, which parses shell SOURCE: re-parsing
+/// unquoted text would turn `\\?\C:\x` into `\?C:x`. Windows readings of words come from
+/// `push_windows_word_candidates` instead.
+fn extract_word_path_candidates(
+    word: &str,
+    data_dir: &Path,
+    vars: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    extract_path_candidates_inner(word, data_dir, vars, false)
+}
+
+fn extract_path_candidates_inner(
+    raw_cmd: &str,
+    data_dir: &Path,
+    vars: &HashMap<String, Vec<String>>,
+    windows_pass: bool,
 ) -> Vec<String> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -5157,8 +5638,15 @@ fn extract_path_candidates_with_vars(
     };
     // Whole words that contain pattern groups (zsh `(a|b)`, extglob `@(..)`, braces `{a,b}`)
     // are also emitted as candidates, since splitting on `(`, `|`, `,` would break the path.
+    // Windows: this pass unquotes lossily (every `\` is an escape, even inside quotes), so
+    // `'C:\x'` would come out as the drive-relative `C:x`. Tokens with a backslash are read by
+    // the Windows pass below and `push_windows_word_candidates` instead.
+    let lossy_on_windows = |raw: &str| cfg!(windows) && raw.contains('\\');
     for raw_word in raw_cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '>' | '<'))
     {
+        if lossy_on_windows(raw_word) {
+            continue;
+        }
         let word = unquote(raw_word);
         let word = word.trim();
         if word.contains(['(', '|', ',']) {
@@ -5178,6 +5666,9 @@ fn extract_path_candidates_with_vars(
                 ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | ',' | '='
             )
     }) {
+        if lossy_on_windows(raw_tok) {
+            continue;
+        }
         // Strip embedded quotes and unescape shell backslashes (`b\in` -> `bin`) so
         // `"$HOME"/.ti/settings.json`, `'$HOME'/.ti/settings.json`, and `b\in/secret` stay
         // intact as single path tokens before variable expansion.
@@ -5286,6 +5777,46 @@ fn extract_path_candidates_with_vars(
         }
     }
 
+    // Windows: the same words with backslashes kept where bash keeps them, plus paths attached
+    // to short flags (`-oC:\x`) and `\`-separated relative paths.
+    if cfg!(windows) && windows_pass {
+        // A quoted string with spaces is data, not one path (the split above covers its parts),
+        // unless it is an absolute path (`'C:\Users\John Smith\...'`).
+        for word in shell_words(raw_cmd, false)
+            .into_iter()
+            .filter(|w| !w.contains(char::is_whitespace) || word_is_absolute(w))
+        {
+            for expanded in expand_shell_vars(&word, vars, &home, &data_dir_str) {
+                let mut push = |s: &str| {
+                    if !s.is_empty() && !out.iter().any(|existing| existing == s) {
+                        out.push(s.to_string());
+                    }
+                };
+                if expanded.starts_with('-') {
+                    if let Some(idx) = expanded.find(['/', '\\']) {
+                        push(&expanded[idx..]);
+                    }
+                    if !expanded.starts_with("--") && expanded.len() > 2 {
+                        if let Some(rest) = expanded.get(2..) {
+                            if looks_like_windows_path_token(rest, &data_dir_str, &canon_data_dir_str) {
+                                push(rest);
+                            }
+                        }
+                    }
+                } else if looks_like_windows_path_token(&expanded, &data_dir_str, &canon_data_dir_str)
+                    || expanded == ".."
+                {
+                    push(&expanded);
+                }
+                for part in horsie_core::native_path::path_list_parts(&expanded) {
+                    if word_has_separator(&part) {
+                        push(&part);
+                    }
+                }
+            }
+        }
+    }
+
     // Also catch embedded data_dir paths attached to a short flag (e.g. `-f/path/to/.ti/ti.db`).
     for needle in [data_dir_str.as_ref(), canon_data_dir_str.as_ref()] {
         if needle.is_empty() {
@@ -5312,12 +5843,52 @@ fn extract_path_candidates_with_vars(
         }
     }
 
+    if cfg!(windows) {
+        // N1: native paths inside code the shell parser can't see into (`perl -e`, `python
+        // -c`, awk, node, ruby), found in the raw text with no shell parsing, in both modes.
+        for expanded in expand_shell_vars(raw_cmd, vars, &home, &data_dir_str) {
+            for p in scan_native_paths(&expanded) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        // The data-dir needle, case-insensitive and treating `\`, `\\` and `/` alike.
+        let hay = normalized_for_search(raw_cmd);
+        for needle in [data_dir_str.as_ref(), canon_data_dir_str.as_ref()] {
+            let needle = normalized_for_search(needle);
+            if needle.is_empty() {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(idx) = hay[from..].find(&needle) {
+                let start = from + idx;
+                let rest = &hay[start..];
+                let end = rest
+                    .find(|c: char| {
+                        matches!(c, ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\'' | '"' | '`' | ',' | '\n')
+                    })
+                    .unwrap_or(rest.len());
+                let candidate = rest[..end].trim_end().to_string();
+                if !candidate.is_empty() && !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+                from = start + end.max(1);
+            }
+        }
+    }
+
     out
 }
 
 fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
     let mut s = tok.to_string();
-    if !home.is_empty() {
+    if cfg!(windows) && !home.is_empty() {
+        // Boundary-aware, so `$HOMEDRIVE$HOMEPATH` isn't read as `$HOME` + `DRIVE`.
+        if let Some(replaced) = replace_shell_var(&s, "HOME", home) {
+            s = replaced;
+        }
+    } else if !home.is_empty() {
         s = s.replace("${HOME}", home).replace("$HOME", home);
     }
     if !data_dir.is_empty() {
@@ -5327,7 +5898,21 @@ fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
             .replace("${TI_DATA_DIR}", data_dir)
             .replace("$TI_DATA_DIR", data_dir);
     }
+    if cfg!(windows) && s.contains('$') {
+        // Windows profile, temp and Program Files dirs that Git Bash inherits (shared with the
+        // native policy).
+        s = horsie_core::native_path::expand_windows_env_vars(&s);
+    }
     s
+}
+
+/// [`looks_like_path_token`] plus Windows separators and drives, for the Windows-only passes
+/// whose words keep their backslashes. (The Unix pass strips backslashes as escapes, so its
+/// leftovers like `\?C:Users` from `\\?\C:\Users` must not count as Windows paths.)
+fn looks_like_windows_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str) -> bool {
+    word_has_separator(tok)
+        || word_is_absolute(tok)
+        || looks_like_path_token(tok, data_dir_str, canon_data_dir_str)
 }
 
 fn looks_like_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str) -> bool {
@@ -5340,6 +5925,10 @@ fn looks_like_path_token(tok: &str, data_dir_str: &str, canon_data_dir_str: &str
         || (!data_dir_str.is_empty() && tok.contains(data_dir_str))
         || (!canon_data_dir_str.is_empty() && tok.contains(canon_data_dir_str))
 }
+
+#[cfg(test)]
+#[path = "claude_code_gate_windows_matrix.rs"]
+mod windows_matrix;
 
 #[cfg(test)]
 mod tests {
@@ -5383,7 +5972,16 @@ mod tests {
     }
 
     async fn run_hook_script(script: &Path, stdin_bytes: &[u8]) -> (i32, String, String) {
-        let mut child = tokio::process::Command::new(script)
+        // Windows can't exec a `.sh`; Claude Code runs hooks there through Git Bash.
+        let mut command = match horsie_core::git_bash::git_bash() {
+            Some(git_bash) if cfg!(windows) => {
+                let mut c = tokio::process::Command::new(&git_bash.bash);
+                c.arg(script);
+                c
+            }
+            _ => tokio::process::Command::new(script),
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5401,7 +5999,7 @@ mod tests {
         )
     }
 
-    #[cfg(unix)] // Unix-only: asserts the gate's allows; off Unix it fails closed (#HorsieDev/211, see gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix)
+    #[cfg(unix)] // Unix-only: allows `df -h /`; under Git Bash `/` is the Git for Windows root in Program Files, a sensitive dir. Windows twin: windows_matrix_maintainer (#HorsieDev/214)
     #[tokio::test]
     async fn maintainer_full_auto_blocks_workspace_space_memory_and_ti_state_but_allows_own_bot_dir()
     {
@@ -5714,11 +6312,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #HorsieDev/211: runs on every OS. The Windows test job (run 53015907327) showed these exact
-    /// calls ALLOWED there before the gate failed closed off Unix. Every OS must deny them; off
-    /// Unix the reason must say the Windows path policy is missing.
+    /// #HorsieDev/214 F4: the hook script runs no program through PATH, so a fake `curl` (or
+    /// `tail`/`sed`) that prints "200" can't open the gate. Runs on every OS.
     #[tokio::test]
-    async fn gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix() {
+    async fn hook_script_ignores_fake_curl_on_path() {
+        let curl = horsie_core::git_bash::trusted_curl(&horsie_core::paths::data_dir());
+        let script = build_hook_script("http://127.0.0.1:9/gate", "tok", curl.as_deref());
+        for needle in ["command -v", "| tail", "| sed", "$(which"] {
+            assert!(!script.contains(needle), "hook script must not look up `{needle}`:\n{script}");
+        }
+        let no_curl = build_hook_script("http://127.0.0.1:9/gate", "tok", None);
+        assert!(no_curl.contains("exit 2") && !no_curl.contains("ALLOW=1"));
+        let Some(curl) = curl else {
+            return; // No system curl here: the script blocks everything (checked above).
+        };
+        assert!(script.contains(&curl.to_string_lossy().replace('\\', "/")));
+
+        let dir = make_temp_dir("ti-cc-gate-fake-curl");
+        let fake_bin = dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        for name in ["curl", "tail", "sed"] {
+            write_file_with_mode(
+                &fake_bin.join(name),
+                b"#!/bin/sh\ncat >/dev/null 2>&1; printf 'ok\\n200'\n",
+                0o755,
+            )
+            .unwrap();
+        }
+        let script_path = dir.join("pre_tool_use.sh");
+        write_file_with_mode(&script_path, script.as_bytes(), 0o700).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(fake_bin.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        let mut command = match horsie_core::git_bash::git_bash() {
+            Some(g) if cfg!(windows) => {
+                let mut c = tokio::process::Command::new(&g.bash);
+                c.arg(&script_path);
+                c
+            }
+            _ => tokio::process::Command::new(&script_path),
+        };
+        let mut child = command
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook script");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(br#"{"tool_name":"Bash"}"#).await.unwrap();
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "the gate is unreachable, so the call must be blocked despite the fake curl: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #HorsieDev/211, #HorsieDev/214: runs on every OS. The Windows test job (run 53015907327)
+    /// showed these exact calls ALLOWED there before Windows had a path policy. Every OS must deny
+    /// them through the real policy (see `windows_matrix` for every Windows spelling).
+    #[tokio::test]
+    async fn gate_denies_protected_calls_on_every_os() {
         let dir = make_temp_dir("ti-cc-gate-fail-closed");
         let store = SessionStore::open(&dir).expect("open store");
         let space_a = store.list_user_spaces().unwrap()[0].clone();
@@ -5786,34 +6446,26 @@ mod tests {
 
         for (tool, input) in calls {
             let res = run(tool, input.clone()).await;
-            let Err(reason) = res else {
-                panic!("{tool} {input} MUST be denied on every OS");
-            };
-            if horsie_core::policy::path_policy_unsupported() {
-                assert!(
-                    reason.contains(horsie_core::policy::NON_UNIX_PATH_POLICY_REASON),
-                    "{tool} {input}: expected the fail-closed reason, got: {reason}"
-                );
-            }
+            assert!(res.is_err(), "{tool} {input} MUST be denied on every OS");
         }
 
-        // Path-free tools still work everywhere; unknown path-taking tools fail closed off Unix.
+        // Everyday calls in the workspace are allowed on every OS; PowerShell is blocked on
+        // Windows (the gate doesn't parse it).
         assert!(run("WebSearch", json!({ "query": "rust" })).await.is_ok());
-        if horsie_core::policy::path_policy_unsupported() {
-            for (tool, input) in [
-                ("PowerShell", json!({ "command": "Get-ChildItem" })),
-                ("Bash", json!({ "command": "ls" })),
-                ("Read", json!({ "file_path": ws_a.join("README.md").to_string_lossy() })),
-            ] {
-                let res = run(tool, input.clone()).await;
-                assert!(res.is_err(), "{tool} {input} must fail closed off Unix");
-            }
+        assert!(run("Bash", json!({ "command": "ls" })).await.is_ok());
+        assert!(
+            run("Read", json!({ "file_path": ws_a.join("README.md").to_string_lossy() }))
+                .await
+                .is_ok()
+        );
+        if cfg!(windows) {
+            let res = run("PowerShell", json!({ "command": "Get-ChildItem" })).await;
+            assert!(res.is_err_and(|r| r.contains("PowerShell")), "PowerShell must be blocked");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_protects_ti_data_dir_and_allows_own_workspace_and_memory() {
         let dir = make_temp_dir("ti-cc-gate-regular");
@@ -5991,7 +6643,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn hook_script_end_to_end_allows_blocks_and_fails_closed() {
         let dir = make_temp_dir("ti-cc-gate-e2e");
@@ -6114,36 +6765,54 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o700, "pre_tool_use.sh must be created with mode 0700");
 
-            // Simulate a post-curl failure (curl succeeds, but `tail` exits 1):
-            // the EXIT trap must force exit code 2 (fail-closed), never 1 (fail-open).
+            // The script runs the curl it was built with (#HorsieDev/214 F4), so each stub is
+            // baked in with `build_hook_script(.., Some(stub))`. Only a clean `200` allows;
+            // anything else (an error code, a malformed response, curl dying) exits 2, never 1.
             let stub_bin = dir.join("stub-bin");
             std::fs::create_dir_all(&stub_bin).unwrap();
-            write_file_with_mode(
-                &stub_bin.join("curl"),
-                b"#!/bin/sh\nprintf 'ok\\n200'\nexit 0\n",
-                0o700,
-            )
-            .unwrap();
-            write_file_with_mode(&stub_bin.join("tail"), b"#!/bin/sh\nexit 1\n", 0o700).unwrap();
-
-            let mut child = tokio::process::Command::new(&script_path)
-                .env("PATH", format!("{}:/usr/bin:/bin", stub_bin.display()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn script with failing tail");
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(b"{}").await.unwrap();
-                drop(stdin);
+            for (name, body, expected) in [
+                ("allow", "printf 'ok\\n200'\nexit 0", 0),
+                ("deny", "printf 'denied by gate\\n403'\nexit 0", 2),
+                ("malformed", "printf 'garbage-without-a-status-line'\nexit 0", 2),
+                ("killed", "kill -9 $$", 2),
+                ("exit-1", "exit 1", 2),
+            ] {
+                let stub = stub_bin.join(format!("curl-{name}"));
+                write_file_with_mode(
+                    &stub,
+                    format!("#!/bin/sh\ncat >/dev/null\n{body}\n").as_bytes(),
+                    0o700,
+                )
+                .unwrap();
+                let script = build_hook_script(
+                    "http://127.0.0.1:9/hook/pre-tool-use",
+                    "test-token",
+                    Some(&stub),
+                );
+                let stub_script = stub_bin.join(format!("hook-{name}.sh"));
+                write_file_with_mode(&stub_script, script.as_bytes(), 0o700).unwrap();
+                let mut child = tokio::process::Command::new(&stub_script)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn hook script");
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(b"{}").await.unwrap();
+                    drop(stdin);
+                }
+                let out = child.wait_with_output().await.expect("wait script");
+                assert_eq!(
+                    out.status.code(),
+                    Some(expected),
+                    "curl stub `{name}` must exit {expected} (fail-closed), got {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if name == "deny" {
+                    assert!(String::from_utf8_lossy(&out.stderr).contains("denied by gate"));
+                }
             }
-            let out = child.wait_with_output().await.expect("wait script");
-            assert_eq!(
-                out.status.code(),
-                Some(2),
-                "post-curl failure must still exit 2 (fail-closed), got {:?}",
-                out.status.code()
-            );
         }
 
         drop(plugin_dir);
@@ -6212,7 +6881,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn maintainer_gate_allows_readonly_pipelines_and_own_manifest_bin_and_blocks_escalation() {
         let dir = make_temp_dir("ti-cc-gate-ro-pipelines-bin");
@@ -6338,7 +7007,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: asserts the gate's allows; off Unix it fails closed (#HorsieDev/211, see gate_denies_protected_calls_on_every_os_and_fails_closed_off_unix)
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_allows_readonly_protected_refs_dev_null_sinks_and_cd_relative_workspace_paths()
     {
@@ -6460,7 +7129,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn regular_session_still_blocks_protected_writes_via_var_indirection_and_cd() {
         let dir = make_temp_dir("ti-cc-gate-fp-security");
@@ -6592,7 +7260,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_restricts_bot_bin_exec_and_reads_strictly_to_own_space_bot() {
         let dir = make_temp_dir("ti-cc-gate-cross-space-bin");
@@ -6828,7 +7496,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_blocks_param_expansion_export_env_read_herestring_short_flag_rel_and_unknown_cd()
     {
@@ -6934,7 +7602,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_allows_readonly_sed_bare_export_tracking_heredocs_and_compound_own_bin()
     {
@@ -7198,7 +7866,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn maintainer_gate_enforces_arg_pinned_readonly_bin_entries() {
         let dir = make_temp_dir("ti-cc-gate-arg-pinned-ro-bin");
@@ -7364,13 +8032,17 @@ mod tests {
                     0o700,
                 )
                 .expect("write fake curl");
-                let path_env = format!(
-                    "{}:{}",
-                    bin_dir.display(),
-                    std::env::var("PATH").unwrap_or_default()
+                // The script runs the absolute curl it was built with (#HorsieDev/214 F4), so
+                // the fake is passed in directly rather than through PATH.
+                let script_path = bin_dir.join("pre_tool_use.sh");
+                let script = build_hook_script(
+                    "http://127.0.0.1:1/hook/pre-tool-use",
+                    "test-token",
+                    Some(&curl_path),
                 );
-                let out = std::process::Command::new(plugin.script_path())
-                    .env("PATH", path_env)
+                write_file_with_mode(&script_path, script.as_bytes(), 0o700)
+                    .expect("write hook script");
+                let out = std::process::Command::new(&script_path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -7402,7 +8074,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: needs a Write that reaches the approval prompt; off Unix the gate blocks it first (#HorsieDev/211)
     #[tokio::test]
     async fn server_side_approval_timeout_returns_clear_error_and_clears_pending() {
         let dir = make_temp_dir("horsie-gate-timeout-test");
@@ -7470,7 +8141,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_allows_readonly_cd_own_bin_verify_cmds_and_blocks_bypasses() {
         let dir = make_temp_dir("horsie-gate-ro-verify");
@@ -7778,7 +8449,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> drive-relative `C:x`, unresolvable). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_printf_echo_literal_data_allowed_and_adversarial_sinks_blocked() {
         let dir = make_temp_dir("horsie-cc-gate-printf-literal");
@@ -8084,8 +8755,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&gate_dir);
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
     /// Regression tests for `#HorsieDev/180` (S-1..S-8 shell/path bypasses).
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[tokio::test]
     async fn regular_session_blocks_symlink_cd_glob_expansion_and_traversal_bypasses() {
         let dir = make_temp_dir("ti-cc-gate-s180");
@@ -8263,7 +8934,7 @@ mod tests {
         assert!(!has_param_assignment("${T:-x} $T '${T:=x}'"));
     }
 
-    #[cfg(unix)] // Unix-only: resolves `/`-rooted paths through the filesystem (`resolve_path`); on Windows they become drive-relative. Windows path policy is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: expects `/`-rooted results (`/t`); on Windows `resolve_path` maps them into Git Bash mounts (Git root, drives). Windows twins: claude_code_gate_windows_matrix.rs (#HorsieDev/214)
     #[test]
     fn symlink_target_resolution() {
         let mut out = Vec::new();

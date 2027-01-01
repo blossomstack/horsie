@@ -3525,6 +3525,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "dunce",
  "futures",
  "libc",
  "serde",
@@ -3534,6 +3535,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3543,6 +3545,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "dunce",
  "futures",
  "horsie-core",
  "horsie-providers",
@@ -3586,6 +3589,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "dunce",
  "futures",
  "horsie-api",
  "horsie-client",

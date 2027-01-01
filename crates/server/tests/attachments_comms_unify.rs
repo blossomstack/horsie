@@ -109,7 +109,7 @@ async fn wait_for_message(
 }
 
 fn session_dir(data_dir: &Path, session_id: &str) -> PathBuf {
-    std::fs::canonicalize(data_dir.join("attachments").join(session_id))
+    dunce::canonicalize(data_dir.join("attachments").join(session_id))
         .expect("session attachments dir exists")
 }
 
@@ -315,7 +315,7 @@ async fn comms_attachment_is_readable_from_bot_session_dir() {
         bot_dir.display()
     );
     assert_eq!(std::fs::read(&path).unwrap(), body);
-    let comms_dir = std::fs::canonicalize(store.comms_attachments_dir()).unwrap();
+    let comms_dir = dunce::canonicalize(store.comms_attachments_dir()).unwrap();
     assert!(!path.starts_with(&comms_dir));
 
     handle.shutdown().await.unwrap();
@@ -384,7 +384,7 @@ async fn svg_is_not_an_image_on_upload_or_in_comms_feed() {
     let msg = wait_for_message(&store, &session.id, &msg_id).await;
     assert_eq!(
         block_source_path(&msg, &up.id),
-        Some(std::fs::canonicalize(up.source_path.unwrap()).unwrap())
+        Some(dunce::canonicalize(up.source_path.unwrap()).unwrap())
     );
 
     handle.shutdown().await.unwrap();

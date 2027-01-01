@@ -21,6 +21,8 @@ struct ServerCapabilities {
     plugins: bool,
     /// macOS computer control; only the desktop app's Local-mode server offers it.
     computer_control: bool,
+    /// Shell commands and plugin hooks can run (`/bin/sh` on Unix, Git Bash on Windows).
+    shell: bool,
 }
 
 /// Health and server runtime metadata returned by `GET /api/v1/health`.
@@ -30,6 +32,13 @@ struct HealthResponse {
     uptime_secs: u64,
     data_dir: String,
     capabilities: ServerCapabilities,
+    /// Why shell commands can't run (Windows without Git Bash), with how to fix it.
+    shell_error: Option<String>,
+    /// The Git Bash `bash.exe` Horsie runs shell commands and hooks with (Windows only).
+    shell_path: Option<String>,
+    /// Set when that Git Bash is a user-configured install outside Program Files, which other
+    /// programs running as the user could change (weakens the security gate).
+    shell_warning: Option<String>,
 }
 
 enum ThinkingLevel {

@@ -6,7 +6,9 @@ pub mod deep_link;
 pub mod error;
 pub mod event;
 pub mod extension;
+pub mod git_bash;
 pub mod metrics;
+pub mod native_path;
 pub mod paths;
 pub mod policy;
 pub mod provider;
@@ -17,6 +19,8 @@ pub mod subagent;
 pub mod title;
 pub mod tool;
 pub mod types;
+#[doc(hidden)]
+pub mod windows_path_spellings;
 
 pub use agent::{
     Agent, AgentRunConfig, ConfirmationBypassDecision, ConfirmationBypassResolver,

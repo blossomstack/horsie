@@ -1184,7 +1184,6 @@ fn test_root_space_is_a_full_space_maintained_by_ti_bot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
 #[tokio::test]
 async fn test_background_bash_tools() {
     use horsie_core::{QuestionBroker, ToolCall, ToolContext};

@@ -413,6 +413,7 @@ async fn kill_process_group_force(pid: Option<u32>, child: &mut tokio::process::
             .status()
             .await;
     }
+    horsie_core::git_bash::kill_process_tree(pid).await;
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
@@ -543,10 +544,12 @@ impl Tool for BashTool {
             return Err(AgentError::Interrupted);
         }
 
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-lc")
-            .arg(cmd_str)
-            .current_dir(&ctx.working_dir)
+        // `/bin/sh -lc` on Unix, Git Bash on Windows (#HorsieDev/214).
+        let mut cmd = match horsie_core::git_bash::shell_command(cmd_str, true) {
+            Ok(c) => Command::from(c),
+            Err(err) => return Ok(ToolResult::error(&call.id, "bash", err)),
+        };
+        cmd.current_dir(&ctx.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -1565,7 +1568,6 @@ mod tests {
         assert!(parse_bash_timeout_secs(&json!({ "timeout_secs": true })).is_err());
     }
 
-    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn bash_fast_command_succeeds_with_default_timeout() {
         let dir = make_temp_dir("bash_fast");
@@ -1592,7 +1594,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: checks grandchild death with Unix pids/process groups; Windows uses a `taskkill /T` stopgap until Job Objects (#HorsieDev/211 track C)
     #[tokio::test]
     async fn bash_timeout_returns_partial_output_and_kills_grandchild() {
         let dir = make_temp_dir("bash_timeout");
@@ -1641,7 +1643,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
+    #[cfg(unix)] // Unix-only: checks grandchild death with Unix pids/process groups; Windows uses a `taskkill /T` stopgap until Job Objects (#HorsieDev/211 track C)
     #[tokio::test]
     async fn bash_cancel_interrupts_and_kills_process_group() {
         let dir = make_temp_dir("bash_cancel");

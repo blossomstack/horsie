@@ -22,6 +22,8 @@ export interface ServerCapabilities {
   mcp: boolean;
   plugins: boolean;
   computerControl: boolean;
+  /** Shell tools and hooks can run (`/bin/sh`, or Git Bash on Windows). Absent on older servers. */
+  shell?: boolean;
 }
 
 export interface HealthResponse {
@@ -30,6 +32,12 @@ export interface HealthResponse {
   uptimeSecs: number;
   dataDir: string;
   capabilities: ServerCapabilities;
+  /** Why shell tools can't run (Windows without Git Bash), with how to fix it. */
+  shellError?: string | null;
+  /** The Git Bash `bash.exe` used for shell tools and hooks (Windows only). */
+  shellPath?: string | null;
+  /** Set when that Git Bash is a per-user install outside Program Files (weaker gate). */
+  shellWarning?: string | null;
 }
 
 export type ThinkingLevel = "Off" | "Low" | "Medium" | "High";

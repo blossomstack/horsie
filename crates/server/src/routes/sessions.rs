@@ -25,6 +25,17 @@ const DEFAULT_ATTACHMENT_MEDIA_TYPE: &str = "application/octet-stream";
 
 pub use horsie_core::attachment::sanitize_attachment_filename;
 
+/// `tokio::fs::canonicalize` without Windows' `\\?\` verbatim prefix (`dunce`), so canonical
+/// paths compare with, and display like, the paths Horsie builds (#HorsieDev/214).
+pub(crate) async fn canonicalize_path(
+    path: impl AsRef<std::path::Path>,
+) -> std::io::Result<std::path::PathBuf> {
+    let path = path.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || dunce::canonicalize(path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct SessionViewQuery {
     #[serde(default)]
@@ -550,7 +561,7 @@ pub async fn upload_attachment(
     tokio::fs::create_dir_all(&session_dir)
         .await
         .map_err(|e| ServerError::internal(format!("failed to create attachments dir: {e}")))?;
-    let canonical_dir = tokio::fs::canonicalize(&session_dir)
+    let canonical_dir = canonicalize_path(&session_dir)
         .await
         .map_err(|e| ServerError::internal(format!("failed to canonicalize attachments dir: {e}")))?;
 

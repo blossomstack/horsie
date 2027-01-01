@@ -65,6 +65,18 @@ const UNECHOED_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// 300s idle timeout defaults.
 const DEFAULT_MCP_TOOL_TIMEOUT_MS: &str = "600000";
 
+/// Windows: Claude Code may only start (or resume) with a trusted Git Bash. Without one it
+/// would find some bash itself, maybe a per-user install an agent could replace, and run the
+/// Horsie gate hook through it, turning the gate off (#HorsieDev/214 B1). No-op elsewhere.
+pub(crate) fn windows_git_bash_preflight() -> Result<()> {
+    match horsie_core::git_bash::shell_unavailable_reason() {
+        Some(reason) => Err(AgentError::Provider(format!(
+            "Claude Code can't start: {reason}. (Horsie refuses to run Claude Code on Windows without a trusted Git Bash, because the security gate runs through it.)"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn apply_mcp_tool_timeout_env(
     cmd: &mut Command,
     existing_timeout: Option<&std::ffi::OsStr>,
@@ -302,6 +314,7 @@ impl ClaudeCodeRuntime {
         prior_history: &[Message],
         turn_cancel: &CancellationToken,
     ) -> Result<LiveCli> {
+        windows_git_bash_preflight()?;
         // Prepare space/bot-scoped system prompt & Horsie workspace/bot tools via ExtensionHost hooks.
         let prepared = prepare_bridge_context(
             &self.extensions,
@@ -381,6 +394,12 @@ impl ClaudeCodeRuntime {
         // alone doesn't mean idle while background tasks or queued input remain. Undocumented;
         // first seen in Claude Code 2.1.325 (older CLIs ignore it, see `IdleTracker`).
         cmd.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+        // Windows: Claude Code runs Bash and the gate hook through Git Bash. Always point it at
+        // the trusted, protected install, overriding any inherited value: otherwise it would
+        // find a per-user bash itself, one an agent could replace (#HorsieDev/214 B1).
+        if let Some(git_bash) = horsie_core::git_bash::git_bash() {
+            cmd.env(horsie_core::git_bash::GIT_BASH_PATH_ENV, &git_bash.bash);
+        }
         apply_mcp_tool_timeout_env(
             &mut cmd,
             std::env::var_os("MCP_TOOL_TIMEOUT").as_deref(),
@@ -2186,6 +2205,38 @@ mod tests {
         assert!(!allowed_str.contains("Bash"));
         assert!(!allowed_str.contains("Edit"));
         assert!(!allowed_str.contains("Write"));
+    }
+
+    /// #HorsieDev/214 B1: on Windows without a trusted Git Bash, a Claude Code turn (start or
+    /// resume) fails before any process starts, with the reason. Elsewhere the preflight is a
+    /// no-op.
+    #[tokio::test]
+    async fn claude_code_refuses_to_start_without_a_trusted_git_bash() {
+        if !cfg!(windows) {
+            assert!(windows_git_bash_preflight().is_ok());
+            return;
+        }
+        let dir = make_temp_dir("ti-cc-no-git-bash");
+        let marker = dir.join("cli-was-started");
+        let (_store, runtime, session_id) = build_runtime(&dir, marker.clone());
+        horsie_core::git_bash::simulate_missing_git_bash_on_this_thread(true);
+        let mut history = Vec::new();
+        let result = runtime
+            .run_turn_with_messages(
+                &make_run_config(&session_id, &dir),
+                &mut history,
+                vec![Message::user_text("hi")],
+                CancellationToken::new(),
+            )
+            .await;
+        horsie_core::git_bash::simulate_missing_git_bash_on_this_thread(false);
+        let err = result.expect_err("Claude Code must not start without a trusted Git Bash");
+        let text = err.to_string();
+        assert!(
+            text.contains("Claude Code can't start") && text.contains(horsie_core::git_bash::GIT_BASH_MISSING),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

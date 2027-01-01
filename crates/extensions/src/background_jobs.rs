@@ -161,10 +161,11 @@ impl BackgroundJobManager {
         working_dir: &Path,
         command: &str,
     ) -> std::io::Result<JobSummary> {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-lc")
-            .arg(command)
-            .current_dir(working_dir)
+        // `/bin/sh -lc` on Unix, Git Bash on Windows (#HorsieDev/214).
+        let mut cmd = Command::from(
+            horsie_core::git_bash::shell_command(command, true).map_err(std::io::Error::other)?,
+        );
+        cmd.current_dir(working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -487,6 +488,7 @@ async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::C
             .await;
     }
 
+    horsie_core::git_bash::kill_process_tree(pid).await;
     let _ = child.kill().await;
 }
 
@@ -516,7 +518,6 @@ mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
 
-    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn background_job_lifecycle_and_incremental_output() {
         let mgr = BackgroundJobManager::new();
@@ -576,7 +577,6 @@ mod tests {
         assert!(full.output.contains("line2"));
     }
 
-    #[cfg(unix)] // Unix-only: runs commands via /bin/sh and Unix process groups; Windows shell support is #HorsieDev/211 phase 2
     #[tokio::test]
     async fn background_job_stop_and_session_isolation() {
         let mgr = BackgroundJobManager::new();

@@ -670,11 +670,11 @@ fn load_skill_from_dir(skill_dir: &Path, source: SkillSource) -> Option<Discover
         }
     };
 
-    let abs_skill_md = std::fs::canonicalize(&skill_md).unwrap_or(skill_md);
+    let abs_skill_md = dunce::canonicalize(&skill_md).unwrap_or(skill_md);
     let abs_skill_dir = abs_skill_md
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf()));
+        .unwrap_or_else(|| dunce::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.to_path_buf()));
 
     Some(DiscoveredSkill {
         frontmatter,

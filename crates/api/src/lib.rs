@@ -67,7 +67,10 @@ mod tests {
             "0.1.0".to_string(),
             42,
             "/tmp/ti".to_string(),
-            common::ServerCapabilities::new(true, true, true, true, true, true, false),
+            common::ServerCapabilities::new(true, true, true, true, true, true, false, true),
+            None,
+            None,
+            None,
         );
         let json = serde_json::to_value(&health).expect("serialize health");
         assert_eq!(json["uptimeSecs"], 42);

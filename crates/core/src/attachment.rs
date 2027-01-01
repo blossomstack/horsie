@@ -312,7 +312,7 @@ impl AttachmentRef {
         {
             return None;
         }
-        let canonical_root = std::fs::canonicalize(attachments_root).ok();
+        let canonical_root = dunce::canonicalize(attachments_root).ok();
         let lexical_rest = candidate.strip_prefix(attachments_root).ok().or_else(|| {
             canonical_root
                 .as_deref()
@@ -337,7 +337,7 @@ impl AttachmentRef {
         }
 
         let canonical_root = canonical_root?;
-        let canonical = std::fs::canonicalize(candidate).ok()?;
+        let canonical = dunce::canonicalize(candidate).ok()?;
         let canonical_owner_dir = canonical_root.join(owner_name);
         if canonical.parent() != Some(canonical_owner_dir.as_path())
             || !canonical.starts_with(&canonical_root)
@@ -511,13 +511,13 @@ mod tests {
         let r = AttachmentRef::resolve(&root, &sess_file).expect("session file");
         assert!(r.is_owned_by_session("sess-1"));
         assert!(!r.is_owned_by_session("sess-2"));
-        assert_eq!(r.path(), std::fs::canonicalize(&sess_file).unwrap());
+        assert_eq!(r.path(), dunce::canonicalize(&sess_file).unwrap());
 
         let c = AttachmentRef::resolve(&root, &comms_file).expect("comms file");
         assert_eq!(c.owner(), &AttachmentOwner::Comms);
 
         // Canonical spelling of the root (e.g. /private/var on macOS) is accepted as well.
-        let canonical = std::fs::canonicalize(&comms_file).unwrap();
+        let canonical = dunce::canonicalize(&comms_file).unwrap();
         assert!(AttachmentRef::resolve(&root, &canonical).is_some());
     }
 

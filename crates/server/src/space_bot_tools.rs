@@ -323,6 +323,16 @@ fn canonical_dir(path: &Path) -> PathBuf {
     resolve_path(path, ".")
 }
 
+/// Resolves a native tool's `path` argument. Windows: a literal (Win32) path, so Git Bash-only
+/// spellings like `/c/x` are unresolvable and fail closed (#HorsieDev/214). Unix: unchanged.
+fn resolve_tool_path(working_dir: &Path, raw: &str) -> PathBuf {
+    if cfg!(windows) {
+        horsie_core::policy::resolve_literal_path(working_dir, raw)
+    } else {
+        resolve_path(working_dir, raw)
+    }
+}
+
 fn is_space_tool_name(name: &str) -> bool {
     matches!(name, "space_sessions" | "space_issues")
 }
@@ -333,6 +343,10 @@ fn is_within_dir(resolved_target: &Path, allowed_dir: &Path) -> bool {
 }
 
 fn is_other_space_or_bot_path(store: &SessionStore, bot: &BotMeta, resolved: &Path) -> bool {
+    // Windows: a UNC/device path can't be pinned down, so it may be another space's.
+    if horsie_core::native_path::is_unresolvable(resolved) {
+        return true;
+    }
     let spaces_root = canonical_dir(store.spaces_dir());
     let own_space_dir = canonical_dir(&store.space_dir(&bot.space_id));
     if resolved.starts_with(&spaces_root) && !resolved.starts_with(&own_space_dir) {
@@ -583,7 +597,7 @@ impl Hook for SpaceBotGateHook {
                         "Missing required argument: path".to_string(),
                     ));
                 };
-                let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
+                let resolved = resolve_tool_path(&self.store.workspace_dir(&bot.space_id), path_str);
                 let allowed = is_within_dir(&resolved, &bot.bot_dir);
                 if !allowed {
                     return Ok(HookAction::Block(format!(
@@ -614,7 +628,8 @@ impl Hook for SpaceBotGateHook {
             }
             "read" => {
                 if let Some(path_str) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                    let resolved = resolve_path(&self.store.workspace_dir(&bot.space_id), path_str);
+                    let resolved =
+                        resolve_tool_path(&self.store.workspace_dir(&bot.space_id), path_str);
                     if is_other_space_or_bot_path(&self.store, &bot, &resolved) {
                         return Ok(HookAction::Block(
                             "Access denied: Space Maintainer Bot cannot read files belonging to other spaces or bots."
@@ -657,7 +672,11 @@ impl Hook for SpaceBotGateHook {
                             .to_string(),
                     ));
                 };
-                for token in path_args {
+                // Windows: also the backslash-kept readings of native paths left unquoted.
+                for token in path_args
+                    .into_iter()
+                    .chain(horsie_core::native_path::windows_backslash_readings(raw_cmd))
+                {
                     let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), &token);
                     if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
                         return Ok(HookAction::Block(
@@ -2213,7 +2232,79 @@ mod tests {
             .join("\n")
     }
 
-    #[cfg(unix)] // Unix-only: the Bash command gate assumes Unix paths and shell syntax; a Windows gate is #HorsieDev/211 phase 2
+    /// Windows twin of `gate_hook_enforces_readonly_workspace_and_space_isolation` for the native
+    /// maintainer hook (#HorsieDev/214): other spaces and bots stay unreachable through every
+    /// Windows spelling, including UNC aliases, which can't be pinned down and so are blocked.
+    #[tokio::test]
+    async fn windows_native_maintainer_hook_isolates_spaces_for_every_spelling() {
+        use horsie_core::windows_path_spellings::{sh_quote, spellings};
+        if !cfg!(windows) || horsie_core::policy::shell_unavailable() {
+            return;
+        }
+        let (data_dir, _work_dir, store, host, _rx) = make_test_env("gate-win");
+        let space_a = store.create_space("Alpha").unwrap();
+        let space_b = store.create_space("Beta").unwrap();
+        let bot_a = store.ensure_space_bot(&space_a.id, ThinkingLevel::Medium).unwrap();
+        let bot_b = store.ensure_space_bot(&space_b.id, ThinkingLevel::Medium).unwrap();
+        let hook = host.hooks().into_iter().next().unwrap();
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_b = store.workspace_dir(&space_b.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::write(ws_a.join("README.md"), "a").unwrap();
+        let other_mem = bot_b.bot_dir.join("memory");
+        std::fs::create_dir_all(&other_mem).unwrap();
+        std::fs::write(other_mem.join("index.md"), "b").unwrap();
+        let ws_a = dunce::canonicalize(&ws_a).unwrap();
+        let ws_b = dunce::canonicalize(&ws_b).unwrap();
+        let other_index = dunce::canonicalize(other_mem.join("index.md")).unwrap();
+        let own_note = dunce::canonicalize(&bot_a.bot_dir).unwrap().join("memory").join("note.md");
+
+        let mut failures = Vec::new();
+        let check = |blocked: bool, name: &str, args: serde_json::Value| {
+            let hook = hook.clone();
+            let sid = bot_a.session_id.clone();
+            let name = name.to_string();
+            async move {
+                let mut call = mk_call("w", &name, args.clone());
+                let action = hook.before_tool_call(&sid, &mut call).await.unwrap();
+                let got = matches!(action, HookAction::Block(_));
+                (got == blocked).then_some(()).ok_or(format!("expected blocked={blocked}: {name} {args} -> {action:?}"))
+            }
+        };
+        for s in spellings(&other_index, true) {
+            if let Err(e) = check(true, "read", json!({ "path": s.text })).await {
+                failures.push(e);
+            }
+            if let Err(e) = check(true, "bash", json!({ "command": format!("cat {}", sh_quote(&s.text)) })).await {
+                failures.push(e);
+            }
+        }
+        for s in spellings(&ws_b, false) {
+            if let Err(e) = check(true, "bash", json!({ "command": format!("git -C {} status", sh_quote(&s.text)) })).await {
+                failures.push(e);
+            }
+        }
+        for s in spellings(&ws_a.join("README.md"), false) {
+            if let Err(e) = check(true, "write", json!({ "path": s.text, "content": "x" })).await {
+                failures.push(e);
+            }
+        }
+        for s in spellings(&own_note, false).into_iter().filter(|s| s.literal_resolvable()) {
+            if let Err(e) = check(false, "write", json!({ "path": s.text, "content": "x" })).await {
+                failures.push(e);
+            }
+        }
+        for s in spellings(&ws_a.join("README.md"), false).into_iter().filter(|s| s.resolvable) {
+            if let Err(e) = check(false, "bash", json!({ "command": format!("cat {}", sh_quote(&s.text)) })).await {
+                failures.push(e);
+            }
+        }
+        assert!(failures.is_empty(), "{} wrong decisions:\n{}", failures.len(), failures.join("\n"));
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`). Windows twins: windows_matrix_maintainer, windows_matrix_readonly_bin_manifest, windows_native_maintainer_hook_isolates_spaces_for_every_spelling (#HorsieDev/214)
     #[tokio::test]
     async fn gate_hook_enforces_readonly_workspace_and_space_isolation() {
         let (data_dir, work_dir, store, host, _rx) = make_test_env("gate");
@@ -3640,7 +3731,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 
-    #[cfg(unix)] // Unix-only: asserts the Unix path policy's allows; off Unix it fails closed (#HorsieDev/211, see auto_mode_and_read_only_checks_fail_closed_off_unix)
     #[tokio::test]
     async fn space_bot_custom_plugins_gate_and_policy_enforce_isolation_and_hook_confirmation() {
         use horsie_core::{

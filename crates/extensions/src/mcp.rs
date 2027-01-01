@@ -155,7 +155,7 @@ pub fn parse_mcp_json(
 ) -> std::result::Result<Vec<DiscoveredMcpServer>, String> {
     let parsed: RawMcpConfigFile =
         serde_json::from_str(raw).map_err(|err| format!("invalid .mcp.json: {err}"))?;
-    let abs_root = std::fs::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
+    let abs_root = dunce::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
     let mut out = Vec::new();
 
     for (server_name, entry) in parsed.mcp_servers {
@@ -2328,7 +2328,7 @@ for raw in sys.stdin:
 
         let local = servers.iter().find(|s| s.name == "local-fs").unwrap();
         assert!(local.enabled);
-        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let canonical_root = dunce::canonicalize(&root).unwrap();
         match &local.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 assert_eq!(command, "python3");
