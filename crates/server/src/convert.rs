@@ -14,8 +14,8 @@ use horsie_core::{
 use horsie_extensions::{
     CalloutTone, ChoiceKind, ChoiceOption, DiscoveredPlugin, McpServerSnapshot, McpServerStatus,
     MetricItem, PageBlock, PageBlockResponse, PageRecord, PageSection, PageStatus, PageSummary,
-    ScheduleKind, ScheduledTask, UserInboxItemRecord, UserInboxKind, UserInboxStatus,
-    UserInboxUrgency,
+    ScheduleKind, ScheduledTask, UserInboxAnswer, UserInboxAnswerInput, UserInboxItemRecord,
+    UserInboxItemType, UserInboxKind, UserInboxQuestion, UserInboxStatus, UserInboxUrgency,
 };
 
 pub fn to_api_thinking_level(v: ThinkingLevel) -> common::ThinkingLevel {
@@ -74,8 +74,67 @@ pub fn to_api_user_inbox_status(v: UserInboxStatus) -> user_inbox::UserInboxStat
 /// Default approval expiration window (matches `ClaudeCodePreToolUseGate`'s 570s timeout).
 pub const APPROVAL_EXPIRY_SECS: i64 = 570;
 
+pub fn to_api_user_inbox_item_type(v: UserInboxItemType) -> user_inbox::UserInboxItemType {
+    match v {
+        UserInboxItemType::Fyi => user_inbox::UserInboxItemType::Fyi,
+        UserInboxItemType::Question => user_inbox::UserInboxItemType::Question,
+    }
+}
+
+pub fn to_api_user_inbox_question(v: &UserInboxQuestion) -> user_inbox::UserInboxQuestion {
+    user_inbox::UserInboxQuestion::new(
+        v.id.clone(),
+        v.prompt.clone(),
+        v.options
+            .iter()
+            .map(|o| {
+                user_inbox::UserInboxQuestionOption::new(
+                    o.id.clone(),
+                    o.label.clone(),
+                    o.description.clone(),
+                )
+            })
+            .collect(),
+        v.multi,
+        v.allow_other,
+        (!v.default.is_empty()).then(|| v.default.clone()),
+    )
+}
+
+pub fn to_api_user_inbox_answer(v: &UserInboxAnswer) -> user_inbox::UserInboxAnswer {
+    user_inbox::UserInboxAnswer::new(
+        v.question_id.clone(),
+        v.option_ids.clone(),
+        v.option_labels.clone(),
+        v.other_text.clone(),
+        (!v.answered_at.is_empty()).then(|| v.answered_at.clone()),
+    )
+}
+
+pub fn from_api_user_inbox_answer_input(
+    v: user_inbox::UserInboxAnswerInput,
+) -> UserInboxAnswerInput {
+    UserInboxAnswerInput {
+        question_id: v.question_id,
+        option_ids: v.option_ids,
+        other_text: v.other_text,
+    }
+}
+
+/// Fills the additive v2 fields (`itemType`, `questions`, `answers`, `legacy`).
+fn with_user_inbox_v2_fields(
+    mut item: user_inbox::UserInboxItem,
+    v: &UserInboxItemRecord,
+) -> user_inbox::UserInboxItem {
+    item.item_type = Some(to_api_user_inbox_item_type(v.item_type));
+    item.questions = Some(v.questions.iter().map(to_api_user_inbox_question).collect());
+    item.answers = Some(v.answers.iter().map(to_api_user_inbox_answer).collect());
+    item.legacy = v.legacy.then_some(true);
+    item
+}
+
 pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxItem {
-    user_inbox::UserInboxItem::new(
+    let item = user_inbox::UserInboxItem::new(
         v.id.clone(),
         v.space_id.clone(),
         v.space_name.clone(),
@@ -97,7 +156,12 @@ pub fn to_api_user_inbox_item(v: &UserInboxItemRecord) -> user_inbox::UserInboxI
         None,
         None,
         None,
-    )
+        None,
+        None,
+        None,
+        None,
+    );
+    with_user_inbox_v2_fields(item, v)
 }
 
 pub fn to_api_user_inbox_item_hydrated(
@@ -130,7 +194,7 @@ pub fn to_api_user_inbox_item_hydrated(
         }
     }
 
-    user_inbox::UserInboxItem::new(
+    let item = user_inbox::UserInboxItem::new(
         v.id.clone(),
         v.space_id.clone(),
         v.space_name.clone(),
@@ -152,7 +216,12 @@ pub fn to_api_user_inbox_item_hydrated(
         pending_approval,
         pending_question,
         expires_at,
-    )
+        None,
+        None,
+        None,
+        None,
+    );
+    with_user_inbox_v2_fields(item, v)
 }
 
 pub fn to_api_callout_tone(v: CalloutTone) -> pages::CalloutTone {

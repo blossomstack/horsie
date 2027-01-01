@@ -142,8 +142,13 @@ pub use skills::{
     parse_skill_frontmatter,
 };
 pub use user_inbox::{
-    DEFAULT_USER_INBOX_LIST_LIMIT, MAX_USER_INBOX_LIST_LIMIT,
+    APPROVAL_OPTION_ALLOW_ONCE, APPROVAL_OPTION_ALLOW_SESSION, APPROVAL_OPTION_DENY,
+    APPROVAL_QUESTION_ID, ASK_USER_QUESTION_ID, DEFAULT_USER_INBOX_LIST_LIMIT,
+    LEGACY_OPTION_DONE, LEGACY_OPTION_NOT_NOW, LEGACY_QUESTION_ID, MAX_USER_INBOX_LIST_LIMIT,
+    MAX_USER_INBOX_OPTIONS, MAX_USER_INBOX_QUESTIONS, MIN_USER_INBOX_OPTIONS,
     RESERVED_TRANSIENT_USER_INBOX_DEDUP_PREFIXES, UpdateUserInboxItem, UpsertUserInboxItem,
-    UserInboxError, UserInboxItemRecord, UserInboxKind, UserInboxStatus, UserInboxUrgency,
-    is_reserved_transient_dedup_key,
+    UserInboxAnswer, UserInboxAnswerInput, UserInboxContent, UserInboxError, UserInboxItemRecord,
+    UserInboxItemType, UserInboxKind, UserInboxOption, UserInboxQuestion, UserInboxStatus,
+    UserInboxUrgency, approval_user_inbox_question, is_reserved_transient_dedup_key,
+    legacy_user_inbox_question, normalize_user_inbox_content, validate_user_inbox_answer,
 };

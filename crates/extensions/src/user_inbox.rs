@@ -179,7 +179,374 @@ impl UserInboxStatus {
     }
 }
 
+/// Inbox v2 item type: informational (`fyi`, acknowledged with "Got it") or a `question` item
+/// carrying one or more structured questions with options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInboxItemType {
+    Fyi,
+    Question,
+}
+
+impl UserInboxItemType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fyi => "fyi",
+            Self::Question => "question",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fyi" => Some(Self::Fyi),
+            "question" => Some(Self::Question),
+            _ => None,
+        }
+    }
+}
+
+/// One selectable option of a [`UserInboxQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInboxOption {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One structured question of a `question` inbox item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInboxQuestion {
+    #[serde(default)]
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<UserInboxOption>,
+    /// Multi-select (default `false`).
+    #[serde(default)]
+    pub multi: bool,
+    /// Whether a free-text "Other…" answer is accepted (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_other: bool,
+    /// Option ids pre-selected by the creator (at most one unless `multi`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default: Vec<String>,
+}
+
+/// Stored answer to one question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInboxAnswer {
+    pub question_id: String,
+    #[serde(default)]
+    pub option_ids: Vec<String>,
+    /// Labels of `option_ids` at answer time (same order).
+    #[serde(default)]
+    pub option_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+    #[serde(default)]
+    pub answered_at: String,
+}
+
+/// User-submitted answer to one question (see [`SessionStore::answer_user_inbox_item`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInboxAnswerInput {
+    pub question_id: String,
+    #[serde(default)]
+    pub option_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+}
+
+/// v2 content for [`SessionStore::upsert_user_inbox_item_with_content`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInboxContent {
+    pub item_type: UserInboxItemType,
+    pub questions: Vec<UserInboxQuestion>,
+    /// System-managed prompts (approvals, `ask_user`) skip the 2–6 option limits, since their
+    /// options come from the waiting turn.
+    pub system: bool,
+}
+
+/// Question id used for the computed question of legacy items (no stored `item_type`).
+pub const LEGACY_QUESTION_ID: &str = "status";
+/// Legacy option meaning "resolve as done".
+pub const LEGACY_OPTION_DONE: &str = "done";
+/// Legacy option meaning "dismiss".
+pub const LEGACY_OPTION_NOT_NOW: &str = "not_now";
+/// Question id of the system question stored on `approval:*` items.
+pub const APPROVAL_QUESTION_ID: &str = "decision";
+pub const APPROVAL_OPTION_ALLOW_ONCE: &str = "allow_once";
+pub const APPROVAL_OPTION_ALLOW_SESSION: &str = "allow_session";
+pub const APPROVAL_OPTION_DENY: &str = "deny";
+/// Question id of the system question stored on `question:*` (`ask_user`) items.
+pub const ASK_USER_QUESTION_ID: &str = "answer";
+
+/// Limits for creator-supplied questions.
+pub const MAX_USER_INBOX_QUESTIONS: usize = 10;
+pub const MIN_USER_INBOX_OPTIONS: usize = 2;
+pub const MAX_USER_INBOX_OPTIONS: usize = 6;
+const MAX_USER_INBOX_ID_CHARS: usize = 64;
+const MAX_USER_INBOX_LABEL_CHARS: usize = 120;
+const MAX_USER_INBOX_PROMPT_CHARS: usize = 1000;
+const MAX_USER_INBOX_OTHER_TEXT_CHARS: usize = 4000;
+
+/// The computed question every legacy item (stored without `item_type`) maps to.
+pub fn legacy_user_inbox_question() -> UserInboxQuestion {
+    UserInboxQuestion {
+        id: LEGACY_QUESTION_ID.to_string(),
+        prompt: "Is this done?".to_string(),
+        options: vec![
+            UserInboxOption {
+                id: LEGACY_OPTION_DONE.to_string(),
+                label: "Done".to_string(),
+                description: None,
+            },
+            UserInboxOption {
+                id: LEGACY_OPTION_NOT_NOW.to_string(),
+                label: "Not now".to_string(),
+                description: None,
+            },
+        ],
+        multi: false,
+        allow_other: false,
+        default: Vec::new(),
+    }
+}
+
+/// The system question stored on tool-approval (`approval:*`) items.
+pub fn approval_user_inbox_question(prompt: &str) -> UserInboxQuestion {
+    let option = |id: &str, label: &str| UserInboxOption {
+        id: id.to_string(),
+        label: label.to_string(),
+        description: None,
+    };
+    UserInboxQuestion {
+        id: APPROVAL_QUESTION_ID.to_string(),
+        prompt: prompt.to_string(),
+        options: vec![
+            option(APPROVAL_OPTION_ALLOW_ONCE, "Allow once"),
+            option(APPROVAL_OPTION_ALLOW_SESSION, "Allow for session"),
+            option(APPROVAL_OPTION_DENY, "Deny"),
+        ],
+        multi: false,
+        allow_other: false,
+        default: Vec::new(),
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_USER_INBOX_ID_CHARS
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+/// Normalizes (trims, fills missing ids with `q1`/`o1`…) and validates v2 content.
+pub fn normalize_user_inbox_content(
+    content: UserInboxContent,
+) -> Result<UserInboxContent, UserInboxError> {
+    let invalid = |msg: String| Err(UserInboxError::Invalid(msg));
+    match content.item_type {
+        UserInboxItemType::Fyi => {
+            if !content.questions.is_empty() {
+                return invalid("type 'fyi' items must not have questions".to_string());
+            }
+            return Ok(content);
+        }
+        UserInboxItemType::Question => {}
+    }
+    if content.questions.is_empty() {
+        return invalid("type 'question' items need at least one question".to_string());
+    }
+    if content.questions.len() > MAX_USER_INBOX_QUESTIONS {
+        return invalid(format!(
+            "too many questions ({}); at most {MAX_USER_INBOX_QUESTIONS} per item (one question per decision)",
+            content.questions.len()
+        ));
+    }
+    let mut seen_questions = std::collections::HashSet::new();
+    let mut questions = Vec::with_capacity(content.questions.len());
+    for (qi, q) in content.questions.into_iter().enumerate() {
+        let id = match q.id.trim() {
+            "" => format!("q{}", qi + 1),
+            id => id.to_string(),
+        };
+        if !valid_id(&id) {
+            return invalid(format!(
+                "invalid question id '{id}': use 1–{MAX_USER_INBOX_ID_CHARS} chars of [A-Za-z0-9_.:-]"
+            ));
+        }
+        if !seen_questions.insert(id.clone()) {
+            return invalid(format!("duplicate question id '{id}'"));
+        }
+        let prompt = q.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return invalid(format!("question '{id}': prompt must not be empty"));
+        }
+        if prompt.chars().count() > MAX_USER_INBOX_PROMPT_CHARS {
+            return invalid(format!(
+                "question '{id}': prompt longer than {MAX_USER_INBOX_PROMPT_CHARS} chars"
+            ));
+        }
+        if !content.system {
+            if q.options.len() > MAX_USER_INBOX_OPTIONS {
+                return invalid(format!(
+                    "question '{id}': {} options; at most {MAX_USER_INBOX_OPTIONS}",
+                    q.options.len()
+                ));
+            }
+            if q.options.len() < MIN_USER_INBOX_OPTIONS && !q.allow_other {
+                return invalid(format!(
+                    "question '{id}': needs {MIN_USER_INBOX_OPTIONS}–{MAX_USER_INBOX_OPTIONS} options (or allow_other for a free-text answer)"
+                ));
+            }
+        } else if q.options.is_empty() && !q.allow_other {
+            return invalid(format!("question '{id}': no options and no free-text answer"));
+        }
+        let mut seen_options = std::collections::HashSet::new();
+        let mut options = Vec::with_capacity(q.options.len());
+        for (oi, o) in q.options.into_iter().enumerate() {
+            let oid = match o.id.as_str() {
+                id if id.trim().is_empty() => format!("o{}", oi + 1),
+                id if content.system => id.to_string(),
+                id => id.trim().to_string(),
+            };
+            // System prompts keep the agent's option ids verbatim (they go back to the turn).
+            if !content.system && !valid_id(&oid) {
+                return invalid(format!(
+                    "question '{id}': invalid option id '{oid}': use 1–{MAX_USER_INBOX_ID_CHARS} chars of [A-Za-z0-9_.:-]"
+                ));
+            }
+            if !seen_options.insert(oid.clone()) {
+                return invalid(format!("question '{id}': duplicate option id '{oid}'"));
+            }
+            let label = o.label.trim().to_string();
+            if label.is_empty() {
+                return invalid(format!("question '{id}': option '{oid}' has an empty label"));
+            }
+            if !content.system && label.chars().count() > MAX_USER_INBOX_LABEL_CHARS {
+                return invalid(format!(
+                    "question '{id}': option '{oid}' label longer than {MAX_USER_INBOX_LABEL_CHARS} chars"
+                ));
+            }
+            options.push(UserInboxOption {
+                id: oid,
+                label,
+                description: normalize_opt(o.description.as_deref()),
+            });
+        }
+        let default: Vec<String> = q
+            .default
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        if default.len() > 1 && !q.multi {
+            return invalid(format!(
+                "question '{id}': single-select questions take at most one default"
+            ));
+        }
+        if let Some(bad) = default.iter().find(|d| !seen_options.contains(*d)) {
+            return invalid(format!("question '{id}': default '{bad}' is not an option id"));
+        }
+        questions.push(UserInboxQuestion {
+            id,
+            prompt,
+            options,
+            multi: q.multi,
+            allow_other: q.allow_other,
+            default,
+        });
+    }
+    Ok(UserInboxContent {
+        item_type: UserInboxItemType::Question,
+        questions,
+        system: content.system,
+    })
+}
+
+/// Validates one answer against its question and fills in option labels.
+/// `lenient` (system prompts answered elsewhere) keeps unknown option ids with the id as label.
+fn build_answer(
+    questions: &[UserInboxQuestion],
+    input: &UserInboxAnswerInput,
+    now: &str,
+    lenient: bool,
+) -> Result<UserInboxAnswer, UserInboxError> {
+    let invalid = |msg: String| Err(UserInboxError::Invalid(msg));
+    let qid = input.question_id.trim();
+    let Some(question) = questions.iter().find(|q| q.id == qid) else {
+        return invalid(format!("unknown question id '{qid}'"));
+    };
+    let mut option_ids: Vec<String> = Vec::new();
+    for raw in &input.option_ids {
+        let oid = raw.trim().to_string();
+        if oid.is_empty() || option_ids.contains(&oid) {
+            continue;
+        }
+        option_ids.push(oid);
+    }
+    let other_text = normalize_opt(input.other_text.as_deref());
+    let mut option_labels = Vec::with_capacity(option_ids.len());
+    for oid in &option_ids {
+        match question.options.iter().find(|o| &o.id == oid) {
+            Some(o) => option_labels.push(o.label.clone()),
+            None if lenient => option_labels.push(oid.clone()),
+            None => return invalid(format!("question '{qid}': unknown option id '{oid}'")),
+        }
+    }
+    if !lenient {
+        if option_ids.len() > 1 && !question.multi {
+            return invalid(format!("question '{qid}': single-select, pick one option"));
+        }
+        if other_text.is_some() && !question.allow_other {
+            return invalid(format!("question '{qid}': free-text answers are not allowed"));
+        }
+        if option_ids.is_empty() && other_text.is_none() {
+            return invalid(format!(
+                "question '{qid}': pick an option{}",
+                if question.allow_other { " or give other_text" } else { "" }
+            ));
+        }
+        if other_text
+            .as_ref()
+            .is_some_and(|t| t.chars().count() > MAX_USER_INBOX_OTHER_TEXT_CHARS)
+        {
+            return invalid(format!(
+                "question '{qid}': other_text longer than {MAX_USER_INBOX_OTHER_TEXT_CHARS} chars"
+            ));
+        }
+    }
+    Ok(UserInboxAnswer {
+        question_id: question.id.clone(),
+        option_ids,
+        option_labels,
+        other_text,
+        answered_at: now.to_string(),
+    })
+}
+
+/// Validates a user answer against `questions` (strict: known option ids, single-select,
+/// `allow_other`) and returns it with labels filled in.
+pub fn validate_user_inbox_answer(
+    questions: &[UserInboxQuestion],
+    input: &UserInboxAnswerInput,
+) -> Result<UserInboxAnswer, UserInboxError> {
+    build_answer(questions, input, &Utc::now().to_rfc3339(), false)
+}
+
 /// Persisted user inbox item enriched with space name and icon.
+///
+/// `item_type`, `questions` and `answers` are the **effective** v2 view: legacy rows (stored
+/// without `item_type`) read as a `question` item with the single [`legacy_user_inbox_question`]
+/// (Done / Not now), answered from their status (`done` → Done, `dismissed` → Not now).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInboxItemRecord {
     pub id: String,
@@ -209,6 +576,31 @@ pub struct UserInboxItemRecord {
     pub resolved_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    pub item_type: UserInboxItemType,
+    #[serde(default)]
+    pub questions: Vec<UserInboxQuestion>,
+    #[serde(default)]
+    pub answers: Vec<UserInboxAnswer>,
+    /// `true` when the row has no stored `item_type` (pre-v2 / created without a type) and
+    /// `questions`/`answers` are computed.
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+impl UserInboxItemRecord {
+    /// `true` when every question has an answer.
+    pub fn all_questions_answered(&self) -> bool {
+        self.questions
+            .iter()
+            .all(|q| self.answers.iter().any(|a| a.question_id == q.id))
+    }
+
+    /// `true` for system-managed approval / `ask_user` items.
+    pub fn is_transient(&self) -> bool {
+        self.dedup_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("approval:") || k.starts_with("question:"))
+    }
 }
 
 /// Input parameters for [`SessionStore::upsert_user_inbox_item`].
@@ -267,13 +659,56 @@ const SELECT_ENRICHED_COLS: &str = "
          JOIN agent_profiles ap ON ap.id = COALESCE(b.agent_profile_id, 'bot:' || b.id)
          WHERE b.space_id = u.space_id AND ap.avatar_version IS NOT NULL AND ap.avatar_version != ''
          ORDER BY b.created_at ASC LIMIT 1)
-    ) AS avatar_url
+    ) AS avatar_url,
+    u.item_type,
+    u.questions_json,
+    u.answers_json
 ";
 
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
     let kind_raw: String = row.get(8)?;
     let urgency_raw: String = row.get(9)?;
     let status_raw: String = row.get(10)?;
+    let status = UserInboxStatus::parse(&status_raw).unwrap_or_default();
+    let item_type_raw: Option<String> = row.get(18)?;
+    let questions_raw: Option<String> = row.get(19)?;
+    let answers_raw: Option<String> = row.get(20)?;
+    let stored_type = item_type_raw.as_deref().and_then(UserInboxItemType::parse);
+    let (item_type, questions, answers, legacy) = match stored_type {
+        Some(t) => (
+            t,
+            questions_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            answers_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default(),
+            false,
+        ),
+        None => {
+            // Legacy row: computed on read (no data migration), see `UserInboxItemRecord`.
+            let question = legacy_user_inbox_question();
+            let answered = match status {
+                UserInboxStatus::Open => None,
+                UserInboxStatus::Done => Some(&question.options[0]),
+                UserInboxStatus::Dismissed => Some(&question.options[1]),
+            };
+            let answered_at: Option<String> = row.get(16)?;
+            let answers = answered
+                .map(|o| UserInboxAnswer {
+                    question_id: LEGACY_QUESTION_ID.to_string(),
+                    option_ids: vec![o.id.clone()],
+                    option_labels: vec![o.label.clone()],
+                    other_text: None,
+                    answered_at: answered_at.clone().unwrap_or_default(),
+                })
+                .into_iter()
+                .collect();
+            (UserInboxItemType::Question, vec![question], answers, true)
+        }
+    };
     Ok(UserInboxItemRecord {
         id: row.get(0)?,
         space_id: row.get(1)?,
@@ -285,7 +720,7 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
         summary: row.get(7)?,
         kind: UserInboxKind::parse(&kind_raw).unwrap_or_default(),
         urgency: UserInboxUrgency::parse(&urgency_raw).unwrap_or_default(),
-        status: UserInboxStatus::parse(&status_raw).unwrap_or_default(),
+        status,
         link: row.get(11)?,
         resolution_note: row.get(12)?,
         dedup_key: row.get(13)?,
@@ -293,7 +728,16 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<UserInboxItemRecord> {
         updated_at: row.get(15)?,
         resolved_at: row.get(16)?,
         avatar_url: row.get(17)?,
+        item_type,
+        questions,
+        answers,
+        legacy,
     })
+}
+
+fn to_json_string<T: Serialize>(value: &T) -> Result<String, UserInboxError> {
+    serde_json::to_string(value)
+        .map_err(|e| UserInboxError::Storage(AgentError::Storage(format!("encode user_inbox json: {e}"))))
 }
 
 fn normalize_opt(value: Option<&str>) -> Option<String> {
@@ -322,6 +766,25 @@ impl SessionStore {
         &self,
         input: UpsertUserInboxItem,
     ) -> Result<UserInboxItemRecord, UserInboxError> {
+        self.upsert_user_inbox_item_with_content(input, None)
+    }
+
+    /// [`Self::upsert_user_inbox_item`] with v2 content (`fyi` / `question` + questions).
+    /// `None` stores a legacy item (read back as a Done / Not now question).
+    ///
+    /// A dedup update replaces the content; saved answers are kept only when the type and
+    /// questions are unchanged.
+    pub fn upsert_user_inbox_item_with_content(
+        &self,
+        input: UpsertUserInboxItem,
+        content: Option<UserInboxContent>,
+    ) -> Result<UserInboxItemRecord, UserInboxError> {
+        let content = content.map(normalize_user_inbox_content).transpose()?;
+        let item_type = content.as_ref().map(|c| c.item_type.as_str());
+        let questions_json = content
+            .as_ref()
+            .map(|c| to_json_string(&c.questions))
+            .transpose()?;
         let title = input.title.trim().to_string();
         if title.is_empty() {
             return Err(UserInboxError::Invalid("title must not be empty".to_string()));
@@ -378,7 +841,13 @@ impl SessionStore {
                      link = COALESCE(?5, link),
                      bot_id = COALESCE(?6, bot_id),
                      session_id = COALESCE(?7, session_id),
-                     updated_at = ?8
+                     updated_at = ?8,
+                     answers_json = CASE
+                         WHEN item_type IS ?10 AND questions_json IS ?11 THEN answers_json
+                         ELSE NULL
+                     END,
+                     item_type = ?10,
+                     questions_json = ?11
                  WHERE id = ?9",
                 params![
                     title,
@@ -390,6 +859,8 @@ impl SessionStore {
                     session_id,
                     now,
                     id,
+                    item_type,
+                    questions_json,
                 ],
             )
             .map_err(|e| AgentError::Storage(format!("update dedup user_inbox item: {e}")))?;
@@ -398,8 +869,8 @@ impl SessionStore {
             let id = new_id();
             tx.execute(
                 "INSERT INTO user_inbox_items
-                 (id, space_id, bot_id, session_id, title, summary, kind, urgency, status, link, resolution_note, dedup_key, created_at, updated_at, resolved_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, NULL, ?10, ?11, ?12, NULL)",
+                 (id, space_id, bot_id, session_id, title, summary, kind, urgency, status, link, resolution_note, dedup_key, created_at, updated_at, resolved_at, item_type, questions_json, answers_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, NULL, ?10, ?11, ?12, NULL, ?13, ?14, NULL)",
                 params![
                     id,
                     input.space_id,
@@ -413,6 +884,8 @@ impl SessionStore {
                     dedup_key,
                     now,
                     now,
+                    item_type,
+                    questions_json,
                 ],
             )
             .map_err(|e| AgentError::Storage(format!("insert user_inbox item: {e}")))?;
@@ -638,6 +1111,189 @@ impl SessionStore {
         Ok((record, was_open))
     }
 
+    /// Saves the user's answers to one or more questions of an open `question` item (answers to
+    /// the same question replace earlier ones). The item resolves (`done`) once every question
+    /// is answered; otherwise the partial answers are saved and it stays `open`. `note` is the
+    /// optional item-level note (stored in `resolution_note`).
+    ///
+    /// Legacy items take the computed `status` question: `done` resolves the item as done,
+    /// `not_now` dismisses it. `fyi` items take [`Self::resolve_user_inbox_item`] (acknowledge)
+    /// instead; system approval / `ask_user` items are answered through their broker.
+    ///
+    /// Returns the record and whether it transitioned from `open` to resolved.
+    pub fn answer_user_inbox_item(
+        &self,
+        id: &str,
+        expected_space_id: Option<&str>,
+        answers: &[UserInboxAnswerInput],
+        note: Option<&str>,
+    ) -> Result<(UserInboxItemRecord, bool), UserInboxError> {
+        if answers.is_empty() {
+            return Err(UserInboxError::Invalid("answers must not be empty".to_string()));
+        }
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox answer tx: {e}")))?;
+
+        let existing = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        if let Some(space_id) = expected_space_id
+            && existing.space_id != space_id
+        {
+            return Err(UserInboxError::NotFound(format!("user inbox item not found: {id}")));
+        }
+        if existing.status != UserInboxStatus::Open {
+            return Err(UserInboxError::Invalid(format!(
+                "item is {}; reopen it to change answers",
+                existing.status.as_str()
+            )));
+        }
+        if existing.is_transient() {
+            return Err(UserInboxError::Invalid(
+                "system approval/question items are answered through their pending prompt".to_string(),
+            ));
+        }
+        if existing.item_type == UserInboxItemType::Fyi {
+            return Err(UserInboxError::Invalid(
+                "'fyi' items have no questions; acknowledge them instead".to_string(),
+            ));
+        }
+
+        let mut merged = existing.answers.clone();
+        for input in answers {
+            let answer = build_answer(&existing.questions, input, &now, false)?;
+            merged.retain(|a| a.question_id != answer.question_id);
+            merged.push(answer);
+        }
+
+        if existing.legacy {
+            let chosen = merged
+                .iter()
+                .find(|a| a.question_id == LEGACY_QUESTION_ID)
+                .and_then(|a| a.option_ids.first())
+                .cloned()
+                .unwrap_or_default();
+            let status = if chosen == LEGACY_OPTION_NOT_NOW {
+                UserInboxStatus::Dismissed
+            } else {
+                UserInboxStatus::Done
+            };
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET status = ?1, resolution_note = ?2, resolved_at = ?3, updated_at = ?3
+                 WHERE id = ?4",
+                params![status.as_str(), note, now, id],
+            )
+            .map_err(|e| AgentError::Storage(format!("answer legacy user_inbox item: {e}")))?;
+        } else {
+            // Keep the stored order = question order.
+            merged.sort_by_key(|a| {
+                existing
+                    .questions
+                    .iter()
+                    .position(|q| q.id == a.question_id)
+                    .unwrap_or(usize::MAX)
+            });
+            let complete = existing
+                .questions
+                .iter()
+                .all(|q| merged.iter().any(|a| a.question_id == q.id));
+            let answers_json = to_json_string(&merged)?;
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET answers_json = ?1,
+                     resolution_note = COALESCE(?2, resolution_note),
+                     status = CASE WHEN ?3 THEN 'done' ELSE status END,
+                     resolved_at = CASE WHEN ?3 THEN ?4 ELSE resolved_at END,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![answers_json, note, complete, now, id],
+            )
+            .map_err(|e| AgentError::Storage(format!("answer user_inbox item: {e}")))?;
+        }
+
+        let record = get_by_id_conn(&tx, id)?
+            .ok_or_else(|| UserInboxError::NotFound(format!("user inbox item not found: {id}")))?;
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox answer: {e}")))?;
+        let resolved = record.status != UserInboxStatus::Open;
+        Ok((record, resolved))
+    }
+
+    /// Closes the open system approval / `ask_user` item with `dedup_key` after its prompt was
+    /// answered (from the inbox or the session view), recording the structured `answers`
+    /// (labels looked up leniently from the stored system question). Status and `note` match
+    /// [`Self::dismiss_user_inbox_by_dedup_key`], which this replaces for answered prompts, so
+    /// old clients see no change. Returns the newly closed records.
+    pub fn close_transient_user_inbox_item_with_answers(
+        &self,
+        dedup_key: &str,
+        answers: &[UserInboxAnswerInput],
+        note: Option<&str>,
+    ) -> Result<Vec<UserInboxItemRecord>, UserInboxError> {
+        let trimmed = dedup_key.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let note = normalize_opt(note);
+        let now = Utc::now().to_rfc3339();
+
+        let mut conn = self.lock_db();
+        let tx = write_tx(&mut conn)
+            .map_err(|e| AgentError::Storage(format!("begin user_inbox transient answer tx: {e}")))?;
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM user_inbox_items WHERE status = 'open' AND dedup_key = ?1")
+                .map_err(|e| AgentError::Storage(format!("prepare transient answer lookup: {e}")))?;
+            let rows = stmt
+                .query_map(params![trimmed], |row| row.get::<_, String>(0))
+                .map_err(|e| AgentError::Storage(format!("query transient answer lookup: {e}")))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| AgentError::Storage(format!("read transient answer id: {e}")))?
+        };
+
+        let mut closed = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let Some(existing) = get_by_id_conn(&tx, id)? else {
+                continue;
+            };
+            // Legacy (pre-v2) transient rows have no stored system question: keep answers empty.
+            let stored: Vec<UserInboxAnswer> = if existing.legacy {
+                Vec::new()
+            } else {
+                answers
+                    .iter()
+                    .filter_map(|a| build_answer(&existing.questions, a, &now, true).ok())
+                    .collect()
+            };
+            let answers_json = if existing.legacy {
+                None
+            } else {
+                Some(to_json_string(&stored)?)
+            };
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET status = 'dismissed',
+                     answers_json = COALESCE(?1, answers_json),
+                     resolution_note = COALESCE(resolution_note, ?2),
+                     resolved_at = ?3,
+                     updated_at = ?3
+                 WHERE id = ?4 AND status = 'open'",
+                params![answers_json, note, now, id],
+            )
+            .map_err(|e| AgentError::Storage(format!("close transient user_inbox item: {e}")))?;
+            if let Some(rec) = get_by_id_conn(&tx, id)? {
+                closed.push(rec);
+            }
+        }
+        tx.commit()
+            .map_err(|e| AgentError::Storage(format!("commit user_inbox transient answer: {e}")))?;
+        Ok(closed)
+    }
+
     /// Reopens a resolved or dismissed item back to `open`.
     pub fn reopen_user_inbox_item(
         &self,
@@ -685,6 +1341,7 @@ impl SessionStore {
              SET status = 'open',
                  resolution_note = NULL,
                  resolved_at = NULL,
+                 answers_json = NULL,
                  updated_at = ?1
              WHERE id = ?2",
             params![now, id],
@@ -1534,6 +2191,513 @@ mod tests {
         assert!(is_reserved_transient_dedup_key("  QUESTION:design  "));
         assert!(!is_reserved_transient_dedup_key("deploy-approval:prod"));
         assert!(!is_reserved_transient_dedup_key("decision:api"));
+    }
+
+    fn v2_input(space_id: &str, title: &str, dedup_key: Option<&str>) -> UpsertUserInboxItem {
+        UpsertUserInboxItem {
+            space_id: space_id.to_string(),
+            bot_id: None,
+            session_id: None,
+            title: title.to_string(),
+            summary: String::new(),
+            kind: UserInboxKind::Decision,
+            urgency: UserInboxUrgency::Normal,
+            link: None,
+            dedup_key: dedup_key.map(str::to_string),
+        }
+    }
+
+    fn opt(id: &str, label: &str) -> UserInboxOption {
+        UserInboxOption {
+            id: id.to_string(),
+            label: label.to_string(),
+            description: None,
+        }
+    }
+
+    fn q(id: &str, options: &[(&str, &str)], multi: bool, allow_other: bool) -> UserInboxQuestion {
+        UserInboxQuestion {
+            id: id.to_string(),
+            prompt: format!("Prompt {id}?"),
+            options: options.iter().map(|(i, l)| opt(i, l)).collect(),
+            multi,
+            allow_other,
+            default: Vec::new(),
+        }
+    }
+
+    fn question_content(questions: Vec<UserInboxQuestion>) -> Option<UserInboxContent> {
+        Some(UserInboxContent {
+            item_type: UserInboxItemType::Question,
+            questions,
+            system: false,
+        })
+    }
+
+    fn ans(question_id: &str, option_ids: &[&str], other: Option<&str>) -> UserInboxAnswerInput {
+        UserInboxAnswerInput {
+            question_id: question_id.to_string(),
+            option_ids: option_ids.iter().map(|s| s.to_string()).collect(),
+            other_text: other.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn v2_question_partial_answers_then_resolves_with_single_multi_and_other() {
+        let (_dir, store) = temp_store("v2-question");
+        let space = store.create_space("Matrical").unwrap();
+        let item = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Matrical: 3 decisions", Some("matrical")),
+                question_content(vec![
+                    q("db", &[("pg", "Postgres"), ("sqlite", "SQLite")], false, false),
+                    q("targets", &[("mac", "macOS"), ("win", "Windows"), ("linux", "Linux")], true, false),
+                    q("name", &[("a", "Alpha"), ("b", "Beta")], false, true),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(item.item_type, UserInboxItemType::Question);
+        assert!(!item.legacy);
+        assert_eq!(item.questions.len(), 3);
+        assert!(item.answers.is_empty());
+
+        // Partial answer is saved, item stays open.
+        let (partial, resolved) = store
+            .answer_user_inbox_item(&item.id, None, &[ans("db", &["pg"], None)], None)
+            .unwrap();
+        assert!(!resolved);
+        assert_eq!(partial.status, UserInboxStatus::Open);
+        assert_eq!(partial.answers.len(), 1);
+        assert_eq!(partial.answers[0].option_labels, vec!["Postgres"]);
+        assert!(!partial.all_questions_answered());
+
+        // Re-answering a question replaces the earlier answer.
+        let (partial, _) = store
+            .answer_user_inbox_item(&item.id, None, &[ans("db", &["sqlite"], None)], None)
+            .unwrap();
+        assert_eq!(partial.answers.len(), 1);
+        assert_eq!(partial.answers[0].option_ids, vec!["sqlite"]);
+
+        // Validation: unknown question / option, multi on single-select, other not allowed, empty.
+        for bad in [
+            ans("nope", &["pg"], None),
+            ans("db", &["mysql"], None),
+            ans("db", &["pg", "sqlite"], None),
+            ans("db", &[], Some("MySQL")),
+            ans("targets", &[], None),
+        ] {
+            let err = store
+                .answer_user_inbox_item(&item.id, None, &[bad.clone()], None)
+                .unwrap_err();
+            assert!(matches!(err, UserInboxError::Invalid(_)), "{bad:?} → {err:?}");
+        }
+        // A bad answer in a batch saves nothing.
+        assert!(
+            store
+                .answer_user_inbox_item(
+                    &item.id,
+                    None,
+                    &[ans("targets", &["mac"], None), ans("db", &["x"], None)],
+                    None,
+                )
+                .is_err()
+        );
+        assert_eq!(store.get_user_inbox_item(&item.id).unwrap().unwrap().answers.len(), 1);
+
+        // Remaining answers at once (multi + other) resolve the item, answers in question order.
+        let (done, resolved) = store
+            .answer_user_inbox_item(
+                &item.id,
+                None,
+                &[
+                    ans("name", &[], Some("Gamma")),
+                    ans("targets", &["mac", "linux", "mac"], None),
+                ],
+                Some("thanks"),
+            )
+            .unwrap();
+        assert!(resolved);
+        assert_eq!(done.status, UserInboxStatus::Done);
+        assert!(done.resolved_at.is_some());
+        assert_eq!(done.resolution_note.as_deref(), Some("thanks"));
+        let ids: Vec<&str> = done.answers.iter().map(|a| a.question_id.as_str()).collect();
+        assert_eq!(ids, vec!["db", "targets", "name"]);
+        assert_eq!(done.answers[1].option_ids, vec!["mac", "linux"]);
+        assert_eq!(done.answers[1].option_labels, vec!["macOS", "Linux"]);
+        assert_eq!(done.answers[2].other_text.as_deref(), Some("Gamma"));
+        assert!(done.answers[2].option_ids.is_empty());
+
+        // Resolved items can't be answered; reopen clears the answers.
+        assert!(matches!(
+            store.answer_user_inbox_item(&item.id, None, &[ans("db", &["pg"], None)], None),
+            Err(UserInboxError::Invalid(_))
+        ));
+        let reopened = store.reopen_user_inbox_item(&item.id, None).unwrap();
+        assert!(reopened.answers.is_empty());
+        assert_eq!(reopened.questions.len(), 3);
+    }
+
+    #[test]
+    fn v2_dedup_upsert_keeps_answers_only_for_unchanged_questions() {
+        let (_dir, store) = temp_store("v2-dedup");
+        let space = store.create_space("Dev").unwrap();
+        let questions = vec![
+            q("a", &[("y", "Yes"), ("n", "No")], false, false),
+            q("b", &[("y", "Yes"), ("n", "No")], false, false),
+        ];
+        let item = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Two", Some("two")),
+                question_content(questions.clone()),
+            )
+            .unwrap();
+        store
+            .answer_user_inbox_item(&item.id, None, &[ans("a", &["y"], None)], None)
+            .unwrap();
+
+        let same = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Two (retitled)", Some("two")),
+                question_content(questions.clone()),
+            )
+            .unwrap();
+        assert_eq!(same.id, item.id);
+        assert_eq!(same.answers.len(), 1, "unchanged questions keep answers");
+
+        let mut changed = questions;
+        changed[1].options.push(opt("m", "Maybe"));
+        let changed = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Two", Some("two")),
+                question_content(changed),
+            )
+            .unwrap();
+        assert!(changed.answers.is_empty(), "changed questions clear answers");
+        assert_eq!(changed.questions[1].options.len(), 3);
+
+        // Switching to fyi via dedup replaces the content.
+        let fyi = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Two", Some("two")),
+                Some(UserInboxContent {
+                    item_type: UserInboxItemType::Fyi,
+                    questions: Vec::new(),
+                    system: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(fyi.id, item.id);
+        assert_eq!(fyi.item_type, UserInboxItemType::Fyi);
+        assert!(fyi.questions.is_empty());
+    }
+
+    #[test]
+    fn v2_fyi_is_acknowledged_not_answered() {
+        let (_dir, store) = temp_store("v2-fyi");
+        let space = store.create_space("Dev").unwrap();
+        let fyi = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Deployed v1.2", None),
+                Some(UserInboxContent {
+                    item_type: UserInboxItemType::Fyi,
+                    questions: Vec::new(),
+                    system: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(fyi.item_type, UserInboxItemType::Fyi);
+        assert!(!fyi.legacy && fyi.questions.is_empty() && fyi.answers.is_empty());
+        assert!(fyi.all_questions_answered());
+        assert!(matches!(
+            store.answer_user_inbox_item(&fyi.id, None, &[ans("x", &["y"], None)], None),
+            Err(UserInboxError::Invalid(_))
+        ));
+        let done = store
+            .resolve_user_inbox_item(&fyi.id, None, UserInboxStatus::Done, None)
+            .unwrap();
+        assert_eq!(done.status, UserInboxStatus::Done);
+        assert!(done.answers.is_empty());
+    }
+
+    #[test]
+    fn v2_legacy_items_read_as_done_not_now_question() {
+        let (_dir, store) = temp_store("v2-legacy");
+        let space = store.create_space("Dev").unwrap();
+        let a = store
+            .upsert_user_inbox_item(v2_input(&space.id, "Legacy A", None))
+            .unwrap();
+        let b = store
+            .upsert_user_inbox_item(v2_input(&space.id, "Legacy B", None))
+            .unwrap();
+        let c = store
+            .upsert_user_inbox_item(v2_input(&space.id, "Legacy C", None))
+            .unwrap();
+        assert!(a.legacy);
+        assert_eq!(a.item_type, UserInboxItemType::Question);
+        assert_eq!(a.questions, vec![legacy_user_inbox_question()]);
+        let labels: Vec<&str> = a.questions[0].options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, vec!["Done", "Not now"]);
+        assert!(a.answers.is_empty());
+
+        // Legacy resolve (done / dismissed) reads back as the matching answer.
+        let a = store
+            .resolve_user_inbox_item(&a.id, None, UserInboxStatus::Done, None)
+            .unwrap();
+        assert_eq!(a.answers.len(), 1);
+        assert_eq!(a.answers[0].option_ids, vec![LEGACY_OPTION_DONE]);
+        let b = store
+            .resolve_user_inbox_item(&b.id, None, UserInboxStatus::Dismissed, None)
+            .unwrap();
+        assert_eq!(b.answers[0].option_labels, vec!["Not now"]);
+
+        // Answering the computed question: Not now dismisses, Done resolves.
+        assert!(
+            store
+                .answer_user_inbox_item(&c.id, None, &[ans(LEGACY_QUESTION_ID, &["maybe"], None)], None)
+                .is_err()
+        );
+        let (c_after, resolved) = store
+            .answer_user_inbox_item(
+                &c.id,
+                None,
+                &[ans(LEGACY_QUESTION_ID, &[LEGACY_OPTION_NOT_NOW], None)],
+                Some("later"),
+            )
+            .unwrap();
+        assert!(resolved);
+        assert_eq!(c_after.status, UserInboxStatus::Dismissed);
+        assert_eq!(c_after.resolution_note.as_deref(), Some("later"));
+        assert!(c_after.legacy);
+        let c_reopened = store.reopen_user_inbox_item(&c.id, None).unwrap();
+        let (c_done, _) = store
+            .answer_user_inbox_item(
+                &c_reopened.id,
+                None,
+                &[ans(LEGACY_QUESTION_ID, &[LEGACY_OPTION_DONE], None)],
+                None,
+            )
+            .unwrap();
+        assert_eq!(c_done.status, UserInboxStatus::Done);
+    }
+
+    #[test]
+    fn v2_content_validation_errors() {
+        let (_dir, store) = temp_store("v2-validation");
+        let space = store.create_space("Dev").unwrap();
+        let two = [("a", "A"), ("b", "B")];
+        let mut with_default = q("x", &two, false, false);
+        with_default.default = vec!["a".into(), "b".into()];
+        let mut bad_default = q("x", &two, false, false);
+        bad_default.default = vec!["zzz".into()];
+        let mut empty_prompt = q("x", &two, false, false);
+        empty_prompt.prompt = "  ".into();
+        let cases: Vec<(&str, UserInboxContent)> = vec![
+            (
+                "fyi with questions",
+                UserInboxContent {
+                    item_type: UserInboxItemType::Fyi,
+                    questions: vec![q("x", &two, false, false)],
+                    system: false,
+                },
+            ),
+            ("question without questions", question_content(vec![]).unwrap()),
+            (
+                "duplicate question ids",
+                question_content(vec![q("x", &two, false, false), q("x", &two, false, false)]).unwrap(),
+            ),
+            (
+                "duplicate option ids",
+                question_content(vec![q("x", &[("a", "A"), ("a", "B")], false, false)]).unwrap(),
+            ),
+            ("one option, no other", question_content(vec![q("x", &[("a", "A")], false, false)]).unwrap()),
+            (
+                "seven options",
+                question_content(vec![q(
+                    "x",
+                    &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("7", "7")],
+                    false,
+                    true,
+                )])
+                .unwrap(),
+            ),
+            ("empty label", question_content(vec![q("x", &[("a", "A"), ("b", " ")], false, false)]).unwrap()),
+            ("bad id", question_content(vec![q("has space", &two, false, false)]).unwrap()),
+            ("two defaults on single", question_content(vec![with_default]).unwrap()),
+            ("unknown default", question_content(vec![bad_default]).unwrap()),
+            ("empty prompt", question_content(vec![empty_prompt]).unwrap()),
+            (
+                "eleven questions",
+                question_content((0..11).map(|i| q(&format!("q{i}"), &two, false, false)).collect())
+                    .unwrap(),
+            ),
+        ];
+        for (name, content) in cases {
+            let err = store
+                .upsert_user_inbox_item_with_content(v2_input(&space.id, name, None), Some(content))
+                .unwrap_err();
+            assert!(matches!(err, UserInboxError::Invalid(_)), "{name}: {err:?}");
+        }
+        assert_eq!(store.count_open_user_inbox_items(None).unwrap(), 0);
+
+        // Allowed edge cases: free-text-only question, missing ids are generated.
+        let free_text = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space.id, "Free text", None),
+                question_content(vec![
+                    UserInboxQuestion {
+                        id: String::new(),
+                        prompt: "What name?".into(),
+                        options: vec![],
+                        multi: false,
+                        allow_other: true,
+                        default: vec![],
+                    },
+                    UserInboxQuestion {
+                        id: String::new(),
+                        prompt: "Which?".into(),
+                        options: vec![opt("", "One"), opt("", "Two")],
+                        multi: false,
+                        allow_other: false,
+                        default: vec!["o2".into()],
+                    },
+                ]),
+            )
+            .unwrap();
+        assert_eq!(free_text.questions[0].id, "q1");
+        assert_eq!(free_text.questions[1].id, "q2");
+        assert_eq!(free_text.questions[1].options[1].id, "o2");
+        assert_eq!(free_text.questions[1].default, vec!["o2"]);
+    }
+
+    #[test]
+    fn v2_transient_items_close_with_structured_answers() {
+        let (_dir, store) = temp_store("v2-transient");
+        let space = store.create_space("Dev").unwrap();
+        let mut input = v2_input(&space.id, "Approval needed: bash", Some("approval:a1"));
+        input.session_id = Some("sess-1".into());
+        let approval = store
+            .upsert_user_inbox_item_with_content(
+                input,
+                Some(UserInboxContent {
+                    item_type: UserInboxItemType::Question,
+                    questions: vec![approval_user_inbox_question("Allow bash?")],
+                    system: true,
+                }),
+            )
+            .unwrap();
+        assert!(approval.is_transient());
+        assert_eq!(approval.questions[0].options.len(), 3);
+        // The inbox answer endpoint must go through the broker, not the store.
+        assert!(matches!(
+            store.answer_user_inbox_item(
+                &approval.id,
+                None,
+                &[ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_ALLOW_ONCE], None)],
+                None,
+            ),
+            Err(UserInboxError::Invalid(_))
+        ));
+
+        // System questions skip the 2–6 option limit (ask_user can have 1 or 8 options).
+        let mut ask = v2_input(&space.id, "Question: pick", Some("question:q1"));
+        ask.session_id = Some("sess-1".into());
+        let many: Vec<(String, String)> =
+            (0..8).map(|i| (format!("opt {i}"), format!("Option {i}"))).collect();
+        let ask_item = store
+            .upsert_user_inbox_item_with_content(
+                ask,
+                Some(UserInboxContent {
+                    item_type: UserInboxItemType::Question,
+                    questions: vec![UserInboxQuestion {
+                        id: ASK_USER_QUESTION_ID.into(),
+                        prompt: "Pick".into(),
+                        options: many.iter().map(|(i, l)| opt(i, l)).collect(),
+                        multi: true,
+                        allow_other: true,
+                        default: vec![],
+                    }],
+                    system: true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(ask_item.questions[0].options[3].id, "opt 3", "system ids kept verbatim");
+
+        let closed = store
+            .close_transient_user_inbox_item_with_answers(
+                "approval:a1",
+                &[ans(APPROVAL_QUESTION_ID, &[APPROVAL_OPTION_DENY], None)],
+                Some("Approval resolved"),
+            )
+            .unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].status, UserInboxStatus::Dismissed, "status unchanged for old clients");
+        assert_eq!(closed[0].resolution_note.as_deref(), Some("Approval resolved"));
+        assert_eq!(closed[0].answers[0].option_labels, vec!["Deny"]);
+        // Idempotent: a second close (event loop after the inbox route) is a no-op.
+        assert!(
+            store
+                .close_transient_user_inbox_item_with_answers("approval:a1", &[], Some("x"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.get_user_inbox_item(&approval.id).unwrap().unwrap().answers.len(),
+            1
+        );
+
+        let closed = store
+            .close_transient_user_inbox_item_with_answers(
+                "question:q1",
+                &[ans(ASK_USER_QUESTION_ID, &["opt 1", "unknown"], Some("and more"))],
+                Some("Question answered"),
+            )
+            .unwrap();
+        let a = &closed[0].answers[0];
+        assert_eq!(a.option_labels, vec!["Option 1", "unknown"], "lenient labels");
+        assert_eq!(a.other_text.as_deref(), Some("and more"));
+    }
+
+    #[test]
+    fn v2_columns_are_added_to_existing_databases() {
+        let dir = std::env::temp_dir().join(format!("ti-user-inbox-v2-mig-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let space_id = {
+            let store = SessionStore::open(&dir).unwrap();
+            store.create_space("Alpha").unwrap().id
+        };
+        // Simulate a pre-v2 database: drop the new columns and insert an old-style row.
+        {
+            let conn = Connection::open(horsie_core::resolve_db_path(&dir)).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE user_inbox_items DROP COLUMN item_type;
+                 ALTER TABLE user_inbox_items DROP COLUMN questions_json;
+                 ALTER TABLE user_inbox_items DROP COLUMN answers_json;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_inbox_items (id, space_id, title, kind, status, created_at, updated_at)
+                 VALUES ('old', ?1, 'Old item', 'review', 'open', 'x', 'x')",
+                params![&space_id],
+            )
+            .unwrap();
+        }
+        let store = SessionStore::open(&dir).unwrap();
+        let old = store.get_user_inbox_item("old").unwrap().unwrap();
+        assert!(old.legacy);
+        assert_eq!(old.item_type, UserInboxItemType::Question);
+        assert_eq!(old.kind, UserInboxKind::Review);
+        let fyi = store
+            .upsert_user_inbox_item_with_content(
+                v2_input(&space_id, "New", None),
+                Some(UserInboxContent {
+                    item_type: UserInboxItemType::Fyi,
+                    questions: vec![],
+                    system: false,
+                }),
+            )
+            .unwrap();
+        assert_eq!(fyi.item_type, UserInboxItemType::Fyi);
     }
 
     #[test]

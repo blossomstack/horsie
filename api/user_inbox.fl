@@ -24,6 +24,45 @@ enum UserInboxStatus {
     Dismissed,
 }
 
+/// Inbox v2 item type (#HorsieDev/236).
+enum UserInboxItemType {
+    /// Informational; one action: acknowledge ("Got it").
+    Fyi,
+    /// One or more structured questions with options.
+    Question,
+}
+
+struct UserInboxQuestionOption {
+    id: String,
+    label: String,
+    #[skip_if_none]
+    description: Option<String>,
+}
+
+struct UserInboxQuestion {
+    id: String,
+    prompt: String,
+    options: Vec<UserInboxQuestionOption>,
+    /// Multi-select.
+    multi: bool,
+    /// Accepts a free-text "Other…" answer (`otherText`).
+    allow_other: bool,
+    /// Option ids pre-selected by the creator (at most one unless `multi`).
+    #[skip_if_none]
+    default_option_ids: Option<Vec<String>>,
+}
+
+struct UserInboxAnswer {
+    question_id: String,
+    option_ids: Vec<String>,
+    /// Labels of `option_ids` at answer time, same order.
+    option_labels: Vec<String>,
+    #[skip_if_none]
+    other_text: Option<String>,
+    #[skip_if_none]
+    answered_at: Option<String>,
+}
+
 struct UserInboxItem {
     id: String,
     space_id: String,
@@ -62,6 +101,20 @@ struct UserInboxItem {
     /// RFC 3339 expiration timestamp for time-bounded items (e.g. approval countdowns).
     #[skip_if_none]
     expires_at: Option<String>,
+    /// v2 type. Always set by current servers; legacy items (created without a type) read as
+    /// `Question` with one computed question (`status`: Done / Not now) and `legacy: true`.
+    #[skip_if_none]
+    item_type: Option<UserInboxItemType>,
+    /// Questions (empty for `Fyi`). Approvals (`decision`: allow_once / allow_session / deny)
+    /// and `ask_user` prompts (`answer`) carry system questions.
+    #[skip_if_none]
+    questions: Option<Vec<UserInboxQuestion>>,
+    /// Saved answers (partial while `open`).
+    #[skip_if_none]
+    answers: Option<Vec<UserInboxAnswer>>,
+    /// `true` when `questions`/`answers` are computed for a pre-v2 item.
+    #[skip_if_none]
+    legacy: Option<bool>,
 }
 
 struct UserInboxListResponse {
@@ -71,6 +124,28 @@ struct UserInboxListResponse {
 
 struct ResolveUserInboxItemRequest {
     status: String,
+    #[skip_if_none]
+    note: Option<String>,
+}
+
+struct UserInboxAnswerInput {
+    question_id: String,
+    option_ids: Vec<String>,
+    #[skip_if_none]
+    other_text: Option<String>,
+}
+
+/// `POST /api/v1/user-inbox/{id}/answer`: answer one or more questions. Partial answers are
+/// saved; the item resolves (`Done`) once every question is answered.
+struct AnswerUserInboxItemRequest {
+    answers: Vec<UserInboxAnswerInput>,
+    /// Optional item-level note, delivered with the answers.
+    #[skip_if_none]
+    note: Option<String>,
+}
+
+/// `POST /api/v1/user-inbox/{id}/acknowledge` ("Got it" for `Fyi` items).
+struct AcknowledgeUserInboxItemRequest {
     #[skip_if_none]
     note: Option<String>,
 }

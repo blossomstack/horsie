@@ -466,6 +466,27 @@ mod tests {
             )),
             None,
             Some("2026-12-29T00:09:30Z".to_string()),
+            Some(user_inbox::UserInboxItemType::Question),
+            Some(vec![user_inbox::UserInboxQuestion::new(
+                "decision".to_string(),
+                "Allow bash?".to_string(),
+                vec![user_inbox::UserInboxQuestionOption::new(
+                    "allow_once".to_string(),
+                    "Allow once".to_string(),
+                    None,
+                )],
+                false,
+                false,
+                None,
+            )]),
+            Some(vec![user_inbox::UserInboxAnswer::new(
+                "decision".to_string(),
+                vec!["allow_once".to_string()],
+                vec!["Allow once".to_string()],
+                Some("fine".to_string()),
+                None,
+            )]),
+            None,
         );
         let list = user_inbox::UserInboxListResponse::new(vec![item.clone()], 1);
         let json = serde_json::to_value(&list).expect("serialize UserInboxListResponse");
@@ -478,6 +499,24 @@ mod tests {
         assert!(json["items"][0].get("pendingQuestion").is_none());
         assert_eq!(json["items"][0]["expiresAt"], "2026-12-29T00:09:30Z");
         assert!(json["items"][0].get("resolutionNote").is_none());
+        // Inbox v2 wire shape (#HorsieDev/236).
+        assert_eq!(json["items"][0]["itemType"], "Question");
+        assert_eq!(json["items"][0]["questions"][0]["allowOther"], false);
+        assert_eq!(json["items"][0]["questions"][0]["options"][0]["id"], "allow_once");
+        assert!(json["items"][0]["questions"][0].get("defaultOptionIds").is_none());
+        assert_eq!(json["items"][0]["answers"][0]["questionId"], "decision");
+        assert_eq!(json["items"][0]["answers"][0]["optionIds"][0], "allow_once");
+        assert_eq!(json["items"][0]["answers"][0]["optionLabels"][0], "Allow once");
+        assert_eq!(json["items"][0]["answers"][0]["otherText"], "fine");
+        assert!(json["items"][0].get("legacy").is_none());
+        // Back-compat: an item from an older server (no v2 fields) still decodes.
+        let mut old = json["items"][0].clone();
+        for key in ["itemType", "questions", "answers", "legacy"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let old_item: user_inbox::UserInboxItem =
+            serde_json::from_value(old).expect("deserialize pre-v2 UserInboxItem");
+        assert!(old_item.item_type.is_none() && old_item.questions.is_none());
         let decoded: user_inbox::UserInboxListResponse =
             serde_json::from_value(json).expect("deserialize UserInboxListResponse");
         assert_eq!(decoded, list);

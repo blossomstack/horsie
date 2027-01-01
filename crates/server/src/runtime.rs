@@ -3143,9 +3143,9 @@ impl ServerState {
         };
         let title = format_approval_user_inbox_title(&request.tool_name, &session_title);
         let summary = format_approval_user_inbox_summary(request);
-        match self
-            .store
-            .upsert_user_inbox_item(horsie_extensions::UpsertUserInboxItem {
+        let prompt = format!("Allow {}?", truncate_chars(&request.tool_name, 48));
+        match self.store.upsert_user_inbox_item_with_content(
+            horsie_extensions::UpsertUserInboxItem {
                 space_id,
                 bot_id,
                 session_id: Some(request.session_id.clone()),
@@ -3155,7 +3155,13 @@ impl ServerState {
                 urgency: horsie_extensions::UserInboxUrgency::Urgent,
                 link: Some(format!("horsie://session/{}", request.session_id)),
                 dedup_key: Some(format!("approval:{}", request.id)),
-            }) {
+            },
+            Some(horsie_extensions::UserInboxContent {
+                item_type: horsie_extensions::UserInboxItemType::Question,
+                questions: vec![horsie_extensions::approval_user_inbox_question(&prompt)],
+                system: true,
+            }),
+        ) {
             Ok(item) => {
                 self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
             }
@@ -3184,19 +3190,55 @@ impl ServerState {
         };
         let title = format_question_user_inbox_title(&request.prompt, &session_title);
         let summary = format_question_user_inbox_summary(request);
-        match self
+        let prompt = match request.prompt.trim() {
+            "" => "Answer".to_string(),
+            p => p.to_string(),
+        };
+        let question = horsie_extensions::UserInboxQuestion {
+            id: horsie_extensions::ASK_USER_QUESTION_ID.to_string(),
+            prompt,
+            options: request
+                .options
+                .iter()
+                .map(|o| horsie_extensions::UserInboxOption {
+                    id: o.id.clone(),
+                    label: o.label.clone(),
+                    description: o.description.clone(),
+                })
+                .collect(),
+            multi: request.allow_multiple,
+            // A question without options can only be answered in free text.
+            allow_other: request.allow_freeform || request.options.is_empty(),
+            default: Vec::new(),
+        };
+        let upsert = horsie_extensions::UpsertUserInboxItem {
+            space_id,
+            bot_id,
+            session_id: Some(request.session_id.clone()),
+            title,
+            summary,
+            kind: horsie_extensions::UserInboxKind::Decision,
+            urgency: horsie_extensions::UserInboxUrgency::High,
+            link: Some(format!("horsie://session/{}", request.session_id)),
+            dedup_key: Some(format!("question:{}", request.id)),
+        };
+        let content = horsie_extensions::UserInboxContent {
+            item_type: horsie_extensions::UserInboxItemType::Question,
+            questions: vec![question],
+            system: true,
+        };
+        // Fall back to a legacy item if the agent's options don't fit the structured shape
+        // (e.g. duplicate option ids), so the prompt is still surfaced.
+        let result = self
             .store
-            .upsert_user_inbox_item(horsie_extensions::UpsertUserInboxItem {
-                space_id,
-                bot_id,
-                session_id: Some(request.session_id.clone()),
-                title,
-                summary,
-                kind: horsie_extensions::UserInboxKind::Decision,
-                urgency: horsie_extensions::UserInboxUrgency::High,
-                link: Some(format!("horsie://session/{}", request.session_id)),
-                dedup_key: Some(format!("question:{}", request.id)),
-            }) {
+            .upsert_user_inbox_item_with_content(upsert.clone(), Some(content))
+            .or_else(|err| match err {
+                horsie_extensions::UserInboxError::Invalid(_) => {
+                    self.store.upsert_user_inbox_item(upsert)
+                }
+                other => Err(other),
+            });
+        match result {
             Ok(item) => {
                 self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
             }
@@ -3214,7 +3256,7 @@ impl ServerState {
     /// Auto-dismisses the User Inbox item associated with a resolved approval without waking
     /// the space maintainer or emitting a Comms feed item. Records `"Timed out"` when the
     /// decision indicates a timeout.
-    fn dismiss_approval_user_inbox_item(
+    pub(crate) fn dismiss_approval_user_inbox_item(
         &self,
         approval_id: &str,
         decision: &horsie_core::ApprovalDecision,
@@ -3231,9 +3273,12 @@ impl ServerState {
             }
             _ => "Approval resolved",
         };
+        let answers = approval_decision_user_inbox_answer(decision)
+            .into_iter()
+            .collect::<Vec<_>>();
         match self
             .store
-            .dismiss_user_inbox_by_dedup_key(&dedup_key, Some(note))
+            .close_transient_user_inbox_item_with_answers(&dedup_key, &answers, Some(note))
         {
             Ok(items) => {
                 for item in items {
@@ -3251,13 +3296,18 @@ impl ServerState {
     }
 
     /// Auto-dismisses the User Inbox item associated with an answered `ask_user` question
-    /// without waking the space maintainer or emitting extra Comms noise.
-    fn dismiss_question_user_inbox_item(&self, question_id: &str) {
-        let dedup_key = format!("question:{question_id}");
-        match self
-            .store
-            .dismiss_user_inbox_by_dedup_key(&dedup_key, Some("Question answered"))
-        {
+    /// (recording the structured answer) without waking the space maintainer or emitting
+    /// extra Comms noise.
+    pub(crate) fn dismiss_question_user_inbox_item(&self, answer: &horsie_core::QuestionAnswer) {
+        let dedup_key = format!("question:{}", answer.question_id);
+        let answers = question_answer_user_inbox_answer(answer)
+            .into_iter()
+            .collect::<Vec<_>>();
+        match self.store.close_transient_user_inbox_item_with_answers(
+            &dedup_key,
+            &answers,
+            Some("Question answered"),
+        ) {
             Ok(items) => {
                 for item in items {
                     self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
@@ -3265,7 +3315,7 @@ impl ServerState {
             }
             Err(err) => {
                 tracing::warn!(
-                    question_id = %question_id,
+                    question_id = %answer.question_id,
                     error = %err,
                     "failed to auto-dismiss question user inbox item"
                 );
@@ -3551,7 +3601,7 @@ impl ServerState {
                                             active_questions.remove(session_id);
                                         }
                                     }
-                                    state.dismiss_question_user_inbox_item(&answer.question_id);
+                                    state.dismiss_question_user_inbox_item(answer);
                                 }
                                 if let AgentEvent::ApprovalRequested { ref request } = ev {
                                     active_approvals
@@ -4798,6 +4848,59 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = trimmed.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+/// Structured inbox answer for an approval decision (`None` for timeouts and other
+/// system denials, which carry no user choice).
+pub(crate) fn approval_decision_user_inbox_answer(
+    decision: &horsie_core::ApprovalDecision,
+) -> Option<horsie_extensions::UserInboxAnswerInput> {
+    let (option, other_text) = match decision {
+        horsie_core::ApprovalDecision::AllowOnce => {
+            (horsie_extensions::APPROVAL_OPTION_ALLOW_ONCE, None)
+        }
+        horsie_core::ApprovalDecision::AllowForSession => {
+            (horsie_extensions::APPROVAL_OPTION_ALLOW_SESSION, None)
+        }
+        horsie_core::ApprovalDecision::Deny(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("cancel")
+            {
+                return None;
+            }
+            (horsie_extensions::APPROVAL_OPTION_DENY, None)
+        }
+    };
+    Some(horsie_extensions::UserInboxAnswerInput {
+        question_id: horsie_extensions::APPROVAL_QUESTION_ID.to_string(),
+        option_ids: vec![option.to_string()],
+        other_text,
+    })
+}
+
+/// Structured inbox answer for an `ask_user` answer (`None` when declined).
+pub(crate) fn question_answer_user_inbox_answer(
+    answer: &horsie_core::QuestionAnswer,
+) -> Option<horsie_extensions::UserInboxAnswerInput> {
+    if answer.declined {
+        return None;
+    }
+    let other_text = answer
+        .freeform_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    if answer.selected_options.is_empty() && other_text.is_none() {
+        return None;
+    }
+    Some(horsie_extensions::UserInboxAnswerInput {
+        question_id: horsie_extensions::ASK_USER_QUESTION_ID.to_string(),
+        option_ids: answer.selected_options.clone(),
+        other_text,
+    })
 }
 
 fn format_approval_user_inbox_title(tool_name: &str, session_title: &str) -> String {

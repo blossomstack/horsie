@@ -204,6 +204,14 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/user-inbox/{id}/reopen",
             post(user_inbox::reopen_user_inbox_item),
         )
+        .route(
+            "/user-inbox/{id}/answer",
+            post(user_inbox::answer_user_inbox_item),
+        )
+        .route(
+            "/user-inbox/{id}/acknowledge",
+            post(user_inbox::acknowledge_user_inbox_item),
+        )
         // 7. Space Maintainer Bots, Inbox & Schedules
         .route("/bots", get(bots::list_bots).post(bots::create_bot))
         .route(
