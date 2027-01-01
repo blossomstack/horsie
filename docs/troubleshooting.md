@@ -6,22 +6,12 @@ Quick fixes for the most common issues when installing, configuring, or running 
 
 ## macOS Gatekeeper ("cannot be opened" / "is damaged")
 
-Release builds of `Horsie.app` are currently ad-hoc signed (not Apple-notarized). macOS may block the first launch until you clear the quarantine attribute.
+Official GitHub Release builds of `Horsie.app` are **Developer ID signed and Apple notarized** and should open directly. If macOS reports that an archive is damaged or cannot be opened:
 
-**Fix (Terminal):**
+1. Verify the downloaded archive against `SHA256SUMS.txt` from the release page (see [Installing Horsie](install.md#2-verify-checksums)).
+2. Re-download the archive if checksum verification fails.
 
-```bash
-xattr -dr com.apple.quarantine /Applications/Horsie.app
-open /Applications/Horsie.app
-```
-
-**Alternative (System Settings GUI):**
-
-1. Try to open `Horsie.app` once from Finder and dismiss the dialog.
-2. Open **System Settings → Privacy & Security**.
-3. Scroll to **Security** and click **Open Anyway** next to the Horsie notice.
-
-If the archive still fails to open, verify its checksum against `SHA256SUMS.txt` from the release page (see [Installing Horsie](install.md#2-verify-checksums)).
+If you built and packaged `Horsie.app` locally from source without a Developer ID certificate, macOS may prompt on first launch; use **System Settings → Privacy & Security → Open Anyway** for your local build.
 
 ---
 

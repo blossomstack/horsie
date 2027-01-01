@@ -54,6 +54,8 @@ You should see `OK` next to each downloaded archive. Do not extract or run an ar
 
 ### macOS Desktop App (`Horsie.app`)
 
+Official macOS release builds are **Developer ID signed and Apple notarized**.
+
 1. Extract the archive and move `Horsie.app` into `/Applications`:
 
    ```bash
@@ -61,15 +63,7 @@ You should see `OK` next to each downloaded archive. Do not extract or run an ar
    mv Horsie.app /Applications/
    ```
 
-2. **Remove Gatekeeper quarantine (required for ad-hoc signed builds):**
-
-   Release builds are currently ad-hoc signed (not yet Apple-notarized). Before launching `Horsie.app` for the first time, remove the quarantine extended attribute:
-
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/Horsie.app
-   ```
-
-   **GUI alternative ("Open Anyway"):** If you prefer not to use Terminal, attempt to open `Horsie.app` once from Finder, then open **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway** next to the Horsie notice.
+2. Open `/Applications/Horsie.app` directly from Finder or Terminal (`open /Applications/Horsie.app`).
 
 ### Headless Server (`horsie-server`)
 
@@ -118,7 +112,7 @@ Updating preserves your spaces, sessions, memory, and settings under `~/.horsie`
 
 1. Quit `Horsie.app` (or stop `horsie-server`).
 2. Download and verify the new release archive and `SHA256SUMS.txt`.
-3. Replace `/Applications/Horsie.app` (or `/usr/local/bin/horsie-server`), re-running `xattr -dr com.apple.quarantine /Applications/Horsie.app` on macOS if the build is ad-hoc signed.
+3. Replace `/Applications/Horsie.app` (or `/usr/local/bin/horsie-server`).
 4. Relaunch Horsie.
 
 ---
