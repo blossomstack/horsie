@@ -805,6 +805,10 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     setInspectorOpen(true);
   }, []);
 
+  const handleOpenBotSettings = useCallback(() => {
+    navigate({ kind: "settings", spaceId: resolvedSpaceId, tab: "bots" });
+  }, [navigate, resolvedSpaceId]);
+
   const optimisticSet = useMemo(
     () => new Set(transcript.optimisticMessageIds),
     [transcript.optimisticMessageIds],
@@ -883,18 +887,14 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
           title={headerTitle}
           isRunning={transcript.isRunning}
           usage={transcript.usage}
-          providers={activeSpaceView?.providers ?? []}
-          externalRuntimes={externalRuntimes}
-          thinkingLevel={thinkingLevel}
-          permissionMode={permissionMode}
           subagentCount={transcript.subagents.length}
           runningSubagentCount={runningSubagentCount}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen((v) => !v)}
           onRenameTitle={handleRenameTitle}
-          onChangeTarget={handleChangeTarget}
-          onChangeThinking={handleChangeThinking}
-          onChangePermissionMode={handleChangePermissionMode}
+          onOpenBotSettings={
+            mode === "maintainer" || mode === "horsie" ? handleOpenBotSettings : undefined
+          }
           onFork={handleForkLatest}
           onCompact={handleCompact}
           onArchive={handleArchive}
@@ -1053,6 +1053,15 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
             onDismissError={() => setSendError(null)}
             onSend={() => void handleSend()}
             onStop={() => void handleStop()}
+            currentTarget={transcript.session?.target ?? activeBot?.target}
+            modelId={transcript.session?.modelId}
+            providers={activeSpaceView?.providers ?? []}
+            externalRuntimes={externalRuntimes}
+            thinkingLevel={thinkingLevel}
+            permissionMode={permissionMode}
+            onChangeTarget={handleChangeTarget}
+            onChangeThinking={handleChangeThinking}
+            onChangePermissionMode={handleChangePermissionMode}
           />
         </div>
 

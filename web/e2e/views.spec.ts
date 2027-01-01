@@ -36,10 +36,10 @@ async function expectInsideViewport(page: Page, locator: ReturnType<Page["getByR
   expect(box!.x + box!.width, `${what} right edge on screen`).toBeLessThanOrEqual(width);
 }
 
-/** Opens the model/thinking popover and checks it (and its first option) is on screen. */
+/** Opens the composer's model/thinking popover and checks it (and its first option) is on screen. */
 async function checkModelPopover(page: Page, snapName: () => Promise<unknown>) {
-  const header = page.getByTestId("view-header");
-  await header.getByRole("button", { name: "Select model and thinking level" }).click();
+  const main = page.getByRole("main");
+  await main.getByRole("button", { name: "Select model and thinking level" }).click();
   const popover = page.getByTestId("model-popover");
   await expect(popover).toBeVisible();
   await expectInsideViewport(page, popover, "model popover");
