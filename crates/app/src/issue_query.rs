@@ -1009,4 +1009,43 @@ mod tests {
         assert_eq!(q4, "is:open foo");
         assert_eq!(c4, 8);
     }
+
+    #[test]
+    fn utf8_and_emoji_queries_and_mid_codepoint_cursor_clamping() {
+        let labels = vec![
+            make_label("🐛 bug", "#d73a4a"),
+            make_label("日本語", "#1d76db"),
+        ];
+        let issue = make_issue(
+            77,
+            "🚀 Launch 日本語 UI",
+            "Handle café & emoji labels",
+            IssueStatus::InProgress,
+            &["🐛 bug", "日本語"],
+        );
+
+        // Parsing & matching non-ASCII / emoji labels and free-text phrases.
+        assert!(parse_issue_query("label:\"🐛 bug\" label:日本語").matches(&issue));
+        assert!(parse_issue_query("🚀 \"café & emoji\"").matches(&issue));
+        assert!(!parse_issue_query("-label:日本語").matches(&issue));
+
+        // Autocomplete with non-ASCII / emoji labels quotes multi-word emoji label automatically.
+        let q = "label:🐛";
+        // Mid-codepoint cursor inside the 4-byte emoji `🐛` (bytes 6..10) must clamp safely without panicking.
+        let mid_sugs = autocomplete_suggestions(q, 8, &labels);
+        assert_eq!(mid_sugs.len(), 2);
+        let full_sugs = autocomplete_suggestions(q, q.len(), &labels);
+        assert_eq!(full_sugs.len(), 1);
+        assert_eq!(full_sugs[0].insert_text, "label:\"🐛 bug\"");
+
+        let (applied, cursor) = apply_suggestion(q, 8, &full_sugs[0]);
+        assert_eq!(applied, "label:\"🐛 bug\" ");
+        assert_eq!(cursor, applied.len());
+        assert!(applied.is_char_boundary(cursor));
+
+        // Single-word CJK label does not add unnecessary quotes.
+        let cjk_sugs = autocomplete_suggestions("label:日本", "label:日本".len(), &labels);
+        assert_eq!(cjk_sugs.len(), 1);
+        assert_eq!(cjk_sugs[0].insert_text, "label:日本語");
+    }
 }

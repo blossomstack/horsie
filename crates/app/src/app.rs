@@ -3676,7 +3676,9 @@ impl TiApp {
                     this.issue_search_selected_idx = 0;
                     cx.notify();
                 }
-                InputEvent::Blur => {}
+                InputEvent::Blur => {
+                    this.close_issue_search_dropdown(cx);
+                }
             },
         );
 
@@ -28415,7 +28417,7 @@ impl TiApp {
                                 }
                             }))
                             .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                                if this.issue_search_dropdown_open {
+                                if this.is_issue_search_autocomplete_visible(cx) {
                                     this.close_issue_search_dropdown(cx);
                                     cx.stop_propagation();
                                 }
@@ -34328,7 +34330,7 @@ impl Render for TiApp {
                         return;
                     }
                     if matches!(this.active_view, ActiveView::Issues)
-                        && this.issue_search_dropdown_open
+                        && this.is_issue_search_autocomplete_visible(cx)
                     {
                         this.close_issue_search_dropdown(cx);
                         cx.stop_propagation();
