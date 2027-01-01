@@ -5867,15 +5867,15 @@ mod tests {
     }
 
     /// #HorsieDev/225: commands maintainers were denied under the claude_code runtime, and the
-    /// writes/mutations that must stay denied. Command text only (no native paths), so it runs
-    /// on every OS; off Unix without Git Bash everything is denied (see `shell_unavailable`).
+    /// writes/mutations that must stay denied. Denials are asserted on every OS; the allow rows
+    /// only on Unix (Windows reads words like `%(refname:short)` as unpinnable drive-relative
+    /// paths and fails closed, #HorsieDev/214).
     #[test]
     fn maintainer_read_only_matrix_issue_225() {
         let ws = std::env::temp_dir();
         let allowed = [
             // `;` chains and harmless redirections
-            // (`df -h .`: on Windows `/` maps into the protected Git install.)
-            "date -u; df -h .; git -C /tmp/a status -sb; git -C /tmp/b status -sb",
+            "date -u; df -h /; git -C /tmp/a status -sb; git -C /tmp/b status -sb",
             "git -C /tmp/a log --oneline origin/main..HEAD; git -C /tmp/a diff --stat origin/main...HEAD | tail -25",
             "rg -n \"delete_page|archive_page\" /tmp/x/crates /tmp/x/src 2>/dev/null | head -20",
             "ls 2>&1 | head",
@@ -5980,13 +5980,12 @@ mod tests {
             "ipconfig set en0 DHCP",
             "ipconfig",
         ];
+        #[cfg(unix)]
         for cmd in allowed {
-            assert_eq!(
-                is_read_only_bash_command(cmd, &ws),
-                !shell_unavailable(),
-                "expected read-only: {cmd}"
-            );
+            assert!(is_read_only_bash_command(cmd, &ws), "expected read-only: {cmd}");
         }
+        #[cfg(not(unix))]
+        let _ = allowed;
         for cmd in denied {
             assert!(!is_read_only_bash_command(cmd, &ws), "expected denied: {cmd}");
         }
