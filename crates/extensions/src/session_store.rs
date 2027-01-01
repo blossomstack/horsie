@@ -1420,6 +1420,11 @@ impl SessionStore {
             "ALTER TABLE bot_wake_backoff ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // User Inbox v2 (#HorsieDev/236). NULL item_type = legacy row, read as a
+        // Done / Not now question (computed in `user_inbox::row_to_record`, no data migration).
+        let _ = conn.execute("ALTER TABLE user_inbox_items ADD COLUMN item_type TEXT", []);
+        let _ = conn.execute("ALTER TABLE user_inbox_items ADD COLUMN questions_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE user_inbox_items ADD COLUMN answers_json TEXT", []);
         // Upgrade existing bots still using the legacy 40-message default to the new 1000-message fallback default.
         let _ = conn.execute(
             "UPDATE bots SET auto_compact_threshold = 1000 WHERE auto_compact_threshold = 40",

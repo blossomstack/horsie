@@ -1,14 +1,22 @@
 use crate::error::{ApiResult, ServerError};
 use crate::runtime::ServerState;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use horsie_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
-use horsie_core::InboxSeverity;
-use horsie_extensions::{UserInboxStatus, UserInboxUrgency};
+use horsie_api::user_inbox::{
+    AcknowledgeUserInboxItemRequest, AnswerUserInboxItemRequest, ResolveUserInboxItemRequest,
+    UserInboxItem, UserInboxListResponse,
+};
+use horsie_core::{ApprovalDecision, InboxSeverity, QuestionAnswer};
+use horsie_extensions::{
+    APPROVAL_OPTION_ALLOW_ONCE, APPROVAL_OPTION_ALLOW_SESSION, APPROVAL_OPTION_DENY,
+    UserInboxAnswerInput, UserInboxItemRecord, UserInboxItemType, UserInboxStatus,
+    UserInboxUrgency, validate_user_inbox_answer,
+};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListUserInboxQuery {
@@ -142,7 +150,96 @@ pub async fn resolve_user_inbox_item(
         .resolve_user_inbox_item_with_transition(&item_id, None, status, req.note.as_deref())?;
 
     state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
+    deliver_user_inbox_resolution(&state, &item, was_open, ResolutionAction::Resolved);
 
+    Ok(Json(state.to_api_user_inbox_item(&item)))
+}
+
+/// How an item left `open`; decides the Comms label, bot event text and severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolutionAction {
+    /// Legacy `POST /resolve` (done / dismissed), or a legacy item answered Done / Not now.
+    Resolved,
+    /// Every question of a `question` item answered.
+    Answered,
+    /// `fyi` item acknowledged ("Got it").
+    Acknowledged,
+}
+
+impl ResolutionAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Answered => "answered",
+            Self::Acknowledged => "acknowledged",
+        }
+    }
+}
+
+/// Human-readable answer lines (`- prompt: Label, Label — other text`).
+fn format_answer_lines(item: &UserInboxItemRecord) -> Vec<String> {
+    item.answers
+        .iter()
+        .map(|a| {
+            let prompt = item
+                .questions
+                .iter()
+                .find(|q| q.id == a.question_id)
+                .map(|q| q.prompt.as_str())
+                .unwrap_or(a.question_id.as_str());
+            let mut parts = Vec::new();
+            if !a.option_labels.is_empty() {
+                parts.push(a.option_labels.join(", "));
+            }
+            if let Some(ref other) = a.other_text {
+                parts.push(format!("Other: {other}"));
+            }
+            format!("- {prompt}: {}", parts.join(" — "))
+        })
+        .collect()
+}
+
+/// Structured `answers` for the `user_inbox_resolved` bot event.
+fn answers_json(item: &UserInboxItemRecord) -> serde_json::Value {
+    serde_json::Value::Array(
+        item.answers
+            .iter()
+            .map(|a| {
+                json!({
+                    "question_id": a.question_id,
+                    "prompt": item
+                        .questions
+                        .iter()
+                        .find(|q| q.id == a.question_id)
+                        .map(|q| q.prompt.clone()),
+                    "option_ids": a.option_ids,
+                    "option_labels": a.option_labels,
+                    "other_text": a.other_text,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Mirrors a resolution into Comms (only on the `open` → resolved transition) and delivers the
+/// `user_inbox_resolved` event (structured answers + note) to the originating maintainer, or
+/// the space's maintainer as a fallback.
+fn deliver_user_inbox_resolution(
+    state: &Arc<ServerState>,
+    item: &UserInboxItemRecord,
+    was_open: bool,
+    action: ResolutionAction,
+) {
+    let status = item.status;
+    // Old clients only know Done/Dismiss: "Done" on an FYI is its "Got it", on every path.
+    let action = if action == ResolutionAction::Resolved
+        && item.item_type == UserInboxItemType::Fyi
+        && status == UserInboxStatus::Done
+    {
+        ResolutionAction::Acknowledged
+    } else {
+        action
+    };
     let target_bot = item
         .bot_id
         .as_deref()
@@ -155,12 +252,21 @@ pub async fn resolve_user_inbox_item(
                 &state.store,
                 &item.space_id,
             );
-        let label = match status {
-            UserInboxStatus::Done => "Done",
-            UserInboxStatus::Dismissed => "Dismissed",
-            UserInboxStatus::Open => "Open",
+        let label = match (action, status) {
+            (ResolutionAction::Acknowledged, _) => "Acknowledged",
+            (ResolutionAction::Answered, UserInboxStatus::Done) => "Answered",
+            (_, UserInboxStatus::Done) => "Done",
+            (_, UserInboxStatus::Dismissed) => "Dismissed",
+            (_, UserInboxStatus::Open) => "Open",
         };
         let mut comms_body = format!("**{label}:** {}", item.title.trim());
+        if action == ResolutionAction::Answered {
+            let lines = format_answer_lines(item);
+            if !lines.is_empty() {
+                comms_body.push_str("\n\n");
+                comms_body.push_str(&lines.join("\n"));
+            }
+        }
         if let Some(ref note) = item.resolution_note {
             let trimmed_note = note.trim();
             if !trimmed_note.is_empty() {
@@ -206,21 +312,39 @@ pub async fn resolve_user_inbox_item(
     let target_bot_id = target_bot.as_ref().map(|b| b.id.clone());
 
     if let Some(bot_id) = target_bot_id {
-        let severity = if item.resolution_note.is_some() || item.urgency.is_high_priority() {
+        let has_user_answers = !item.legacy
+            && item.item_type == UserInboxItemType::Question
+            && !item.answers.is_empty();
+        let severity = if item.resolution_note.is_some() {
+            InboxSeverity::Urgent
+        } else if action == ResolutionAction::Acknowledged {
+            // A bare "Got it" on an FYI needs no follow-up: ride along with the next wake.
+            InboxSeverity::Low
+        } else if item.urgency.is_high_priority() || has_user_answers {
             InboxSeverity::Urgent
         } else {
             InboxSeverity::Info
         };
-        let action_word = match status {
-            UserInboxStatus::Done => "done",
-            UserInboxStatus::Dismissed => "dismissed",
-            UserInboxStatus::Open => "open",
+        let action_word = match (action, status) {
+            (ResolutionAction::Acknowledged, _) => "acknowledged",
+            (ResolutionAction::Answered, UserInboxStatus::Done) => "answered",
+            (_, UserInboxStatus::Done) => "done",
+            (_, UserInboxStatus::Dismissed) => "dismissed",
+            (_, UserInboxStatus::Open) => "open",
         };
         let title = format!("User inbox item {action_word}: {}", item.title);
-        let mut body = format!(
-            "The user marked inbox item \"{}\" ({}) as {action_word}.",
-            item.title, item.id
-        );
+        let mut body = if (action, status) == (ResolutionAction::Answered, UserInboxStatus::Done) {
+            format!("The user answered inbox item \"{}\" ({}).", item.title, item.id)
+        } else {
+            format!(
+                "The user marked inbox item \"{}\" ({}) as {action_word}.",
+                item.title, item.id
+            )
+        };
+        if has_user_answers {
+            body.push_str("\n\nAnswers:\n");
+            body.push_str(&format_answer_lines(item).join("\n"));
+        }
         if let Some(ref note) = item.resolution_note {
             body.push_str(&format!("\n\nUser note:\n{note}"));
         }
@@ -237,6 +361,12 @@ pub async fn resolve_user_inbox_item(
             "title": item.title,
             "note": item.resolution_note,
             "link": item.link,
+            "type": item.item_type.as_str(),
+            "legacy": item.legacy,
+            "action": action.as_str(),
+            "acknowledged": action == ResolutionAction::Acknowledged,
+            "complete": item.all_questions_answered(),
+            "answers": answers_json(item),
         })
         .to_string();
 
@@ -253,7 +383,196 @@ pub async fn resolve_user_inbox_item(
             state.process_bot_inbox_wakeups(Utc::now());
         }
     }
+}
 
+/// `POST /api/v1/user-inbox/{id}/answer`: saves answers to one or more questions. The item
+/// resolves once every question is answered, which delivers `user_inbox_resolved` (with the
+/// structured answers) to the creating maintainer. System approval / `ask_user` items are
+/// answered through their pending prompt, so the waiting turn receives the answer exactly as
+/// from the session view.
+pub async fn answer_user_inbox_item(
+    State(state): State<Arc<ServerState>>,
+    Path(item_id): Path<String>,
+    Json(req): Json<AnswerUserInboxItemRequest>,
+) -> ApiResult<Json<UserInboxItem>> {
+    let inputs: Vec<UserInboxAnswerInput> = req
+        .answers
+        .into_iter()
+        .map(crate::convert::from_api_user_inbox_answer_input)
+        .collect();
+    let existing = state
+        .store
+        .get_user_inbox_item(&item_id)?
+        .ok_or_else(|| ServerError::not_found(format!("user inbox item not found: {item_id}")))?;
+
+    if existing.is_transient() {
+        answer_transient_user_inbox_item(&state, &existing, &inputs, req.note.as_deref())?;
+        let item = state
+            .store
+            .get_user_inbox_item(&item_id)?
+            .ok_or_else(|| ServerError::not_found(format!("user inbox item not found: {item_id}")))?;
+        return Ok(Json(state.to_api_user_inbox_item(&item)));
+    }
+
+    let (item, resolved) =
+        state
+            .store
+            .answer_user_inbox_item(&item_id, None, &inputs, req.note.as_deref())?;
+    state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
+    if resolved {
+        let action = if item.legacy {
+            ResolutionAction::Resolved
+        } else {
+            ResolutionAction::Answered
+        };
+        deliver_user_inbox_resolution(&state, &item, true, action);
+    }
+    Ok(Json(state.to_api_user_inbox_item(&item)))
+}
+
+/// Routes an inbox answer for a system approval / `ask_user` item to its broker (the same path
+/// as `POST /approvals/{id}/decision` and `/questions/{id}/answer`). Only if the broker accepts
+/// it is the structured answer recorded on the item; a 409 records nothing.
+fn answer_transient_user_inbox_item(
+    state: &Arc<ServerState>,
+    item: &UserInboxItemRecord,
+    inputs: &[UserInboxAnswerInput],
+    note: Option<&str>,
+) -> Result<(), ServerError> {
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+    // A closed system prompt is "no longer pending" (answered elsewhere, timed out, expired on
+    // restart): the same 409 as a broker that no longer has it, whichever closed it first.
+    if item.status != UserInboxStatus::Open {
+        return Err(ServerError::conflict(format!(
+            "this prompt is no longer pending (item is {})",
+            item.status.as_str()
+        )));
+    }
+    if item.legacy || item.unknown_format {
+        return Err(ServerError::bad_request(
+            "this prompt has no structured question; answer it in its session",
+        ));
+    }
+    let [input] = inputs else {
+        return Err(ServerError::bad_request(
+            "system prompts take exactly one answer",
+        ));
+    };
+    let answer = validate_user_inbox_answer(&item.questions, input)?;
+    let key = item.dedup_key.as_deref().unwrap_or_default();
+    let no_longer_pending = || ServerError::conflict("this prompt is no longer pending");
+
+    if let Some(approval_id) = key.strip_prefix("approval:") {
+        let decision = match answer.option_ids.first().map(String::as_str) {
+            Some(APPROVAL_OPTION_ALLOW_ONCE | APPROVAL_OPTION_ALLOW_SESSION) if note.is_some() => {
+                return Err(ServerError::bad_request(
+                    "a note can only go with 'deny' (it becomes the denial reason)",
+                ));
+            }
+            Some(APPROVAL_OPTION_ALLOW_ONCE) => ApprovalDecision::AllowOnce,
+            Some(APPROVAL_OPTION_ALLOW_SESSION) => ApprovalDecision::AllowForSession,
+            // Same default reason as the web inbox's inline Deny button.
+            Some(APPROVAL_OPTION_DENY) => {
+                ApprovalDecision::Deny(note.unwrap_or("User denied").to_string())
+            }
+            _ => return Err(ServerError::bad_request("pick allow_once, allow_session or deny")),
+        };
+        let pending = state.agent.approval_broker.get_pending_by_id(approval_id);
+        // The broker decides who wins (inbox vs. session view); record only an accepted answer.
+        if !state.agent.approval_broker.submit(approval_id, decision) {
+            return Err(no_longer_pending());
+        }
+        if let Some(pending) = pending {
+            state.pi.notify_steer(&pending.session_id);
+        }
+        let recorded = UserInboxAnswerInput {
+            other_text: note.map(str::to_string),
+            ..input.clone()
+        };
+        record_accepted_answer(state, &item.id, recorded, "Approval resolved");
+    } else if let Some(question_id) = key.strip_prefix("question:") {
+        if note.is_some() {
+            return Err(ServerError::bad_request(
+                "ask_user prompts take no note; put free text in otherText",
+            ));
+        }
+        let qa = QuestionAnswer {
+            question_id: question_id.to_string(),
+            selected_options: answer.option_ids.clone(),
+            freeform_text: answer.other_text.clone(),
+            declined: false,
+        };
+        let pending = state.agent.question_broker.get_pending(question_id);
+        if !state.agent.question_broker.submit_answer(qa.clone()) {
+            return Err(no_longer_pending());
+        }
+        if let Some(pending) = pending {
+            state.record_question_answer_comms_feed_item(&pending, &qa);
+            state.pi.notify_steer(&pending.session_id);
+        }
+        record_accepted_answer(state, &item.id, input.clone(), "Question answered");
+    }
+    Ok(())
+}
+
+/// Records the inbox answer the broker just ACCEPTED on the item, overwriting whatever the
+/// event loop's close (on `ApprovalResolved` / `QuestionAnswered`) may already have written,
+/// since the inbox answer is more precise (e.g. carries the deny note). On a 409 nothing is
+/// recorded here, so the event loop's close records the answer that actually won.
+fn record_accepted_answer(
+    state: &Arc<ServerState>,
+    item_id: &str,
+    answer: UserInboxAnswerInput,
+    note: &str,
+) {
+    match state
+        .store
+        .record_transient_user_inbox_answer(item_id, &answer, Some(note))
+    {
+        Ok(Some(item)) => state.emit_user_inbox_updated(Some(item.id), Some(item.space_id)),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(item_id = %item_id, error = %err, "failed to record answered prompt")
+        }
+    }
+}
+
+/// `POST /api/v1/user-inbox/{id}/acknowledge`: "Got it" for `fyi` items (body optional:
+/// `{"note": "..."}`). Idempotent: acknowledging a resolved item returns it unchanged.
+pub async fn acknowledge_user_inbox_item(
+    State(state): State<Arc<ServerState>>,
+    Path(item_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<UserInboxItem>> {
+    let note = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<AcknowledgeUserInboxItemRequest>(&body)
+            .map_err(|e| ServerError::bad_request(format!("invalid acknowledge body: {e}")))?
+            .note
+    };
+    let existing = state
+        .store
+        .get_user_inbox_item(&item_id)?
+        .ok_or_else(|| ServerError::not_found(format!("user inbox item not found: {item_id}")))?;
+    if existing.item_type != UserInboxItemType::Fyi {
+        return Err(ServerError::bad_request(
+            "only 'fyi' items can be acknowledged; answer 'question' items via /answer",
+        ));
+    }
+    if existing.status != UserInboxStatus::Open {
+        return Ok(Json(state.to_api_user_inbox_item(&existing)));
+    }
+    let (item, was_open) = state.store.resolve_user_inbox_item_with_transition(
+        &item_id,
+        None,
+        UserInboxStatus::Done,
+        note.as_deref(),
+    )?;
+    state.emit_user_inbox_updated(Some(item.id.clone()), Some(item.space_id.clone()));
+    if was_open {
+        deliver_user_inbox_resolution(&state, &item, true, ResolutionAction::Acknowledged);
+    }
     Ok(Json(state.to_api_user_inbox_item(&item)))
 }
 
