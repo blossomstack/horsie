@@ -424,6 +424,43 @@ def seed_files(data_dir: Path, seeded: dict) -> None:
             (new_id(), spaces[space], bots[space]["id"], None, title, summary, kind, urgency, link, ts(ago), ts(ago)),
         )
 
+    # Inbox v2 items (#HorsieDev/236): FYI updates and structured questions. The E2E suite
+    # answers one of each per colour scheme (light: the first, dark: the second).
+    def question(qid, prompt, options, multi=False, allow_other=False, default=None):
+        q = {"id": qid, "prompt": prompt, "multi": multi, "allow_other": allow_other,
+             "options": [dict(zip(("id", "label", "description"), o)) if len(o) == 3
+                         else {"id": o[0], "label": o[1]} for o in options]}
+        if default:
+            q["default"] = default
+        return q
+
+    def rollout_questions(service):
+        return [
+            question("store", f"Which datastore should {service} use?",
+                     [("pg", "Postgres"), ("sqlite", "SQLite", "Single file, no server")], default=["pg"]),
+            question("targets", "Which platforms ship first?",
+                     [("mac", "macOS"), ("win", "Windows"), ("linux", "Linux")], multi=True, allow_other=True),
+        ]
+
+    v2_items = [
+        ("API", "Nightly build 412 published", "All **3** platforms are green. Release notes are on the page.",
+         "action", "low", "fyi", None, 5),
+        ("WebApp", "Staging database migrated", "Schema `v41` applied; no downtime.",
+         "action", "low", "fyi", None, 7),
+        ("API", "Search service: 2 decisions", "Pick a datastore and the first platforms for the beta.",
+         "decision", "high", "question", rollout_questions("search"), 11),
+        ("Mobile", "Billing export: 2 decisions", "Two choices before the export job ships.",
+         "decision", "normal", "question", rollout_questions("the export job"), 13),
+    ]
+    for space, title, summary, kind, urgency, item_type, qs, ago in v2_items:
+        db.execute(
+            "INSERT INTO user_inbox_items (id, space_id, bot_id, session_id, title, summary, kind, urgency,"
+            " status, created_at, updated_at, item_type, questions_json)"
+            " VALUES (?,?,?,?,?,?,?,?,'open',?,?,?,?)",
+            (new_id(), spaces[space], bots[space]["id"], None, title, summary, kind, urgency, ts(ago), ts(ago),
+             item_type, json.dumps({"version": 1, "questions": qs}) if qs else None),
+        )
+
     # Comms group chat.
     thread = new_id()
 
