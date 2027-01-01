@@ -17,6 +17,10 @@ use crate::issue_autocomplete::{
     IssueAutocompleteCandidate, IssueAutocompleteTrigger, MAX_AUTOCOMPLETE_RESULTS,
     detect_issue_autocomplete_trigger, filter_and_rank_issue_candidates, truncate_issue_title,
 };
+use crate::issue_query::{
+    QuerySuggestion, SuggestionKind, apply_suggestion, autocomplete_suggestions, parse_issue_query,
+    toggle_is_open_in_query,
+};
 use crate::notifications::{
     self, ActiveDesktopContext, DesktopNotificationEvent, NotificationClickTarget,
 };
@@ -175,8 +179,8 @@ use gpui_kit::component::{
 use horsie_core::{
     AgentEvent, AgentTarget, ApprovalDecision, ApprovalRequest, BotInboxSettings, BotMeta,
     BotWorkingHours, ClassifierConfig, ContentBlock, ExternalAgentsConfig, FileAttachment,
-    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueFilter, IssueLabel, IssueMeta,
-    IssueRef, IssueSessionLink, IssueStatus, LabelMatch, TiLink, Message, PermissionMode,
+    ImageAttachment, InboxMessage, InboxSeverity, IssueComment, IssueLabel, IssueMeta,
+    IssueRef, IssueSessionLink, IssueStatus, TiLink, Message, PermissionMode,
     PolicyDecisionSource,
     PolicyVerdict, QuestionOption, QuestionRequest,
     Role, RuntimeCapabilities, SUBAGENT_TOOL_NAME, SessionMeta, SpaceMeta, StopReason,
@@ -1927,9 +1931,12 @@ pub struct TiApp {
     // Issues + Kanban board (scoped to a space)
     issues: Vec<IssueMeta>,
     space_labels: Vec<IssueLabel>,
-    issue_filter_labels: HashSet<String>,
-    issue_filter_match_all: bool,
-    issue_labels_expanded: bool,
+    /// GitHub-style Kanban search & filter input (`is:open`, `status:`, `label:`, `#N`, free text).
+    issue_search_input: Entity<InputState>,
+    /// Whether the Kanban search autocomplete dropdown is currently open.
+    issue_search_dropdown_open: bool,
+    /// Highlighted row index inside the Kanban search autocomplete dropdown.
+    issue_search_selected_idx: usize,
     /// Persisted display-only sort mode per Kanban lane (`"todo"`, `"in_progress"`, `"review"`, `"done"`).
     kanban_lane_sorts: HashMap<String, KanbanLaneSort>,
     /// Currently open Kanban column sort popover, if any.
@@ -2525,6 +2532,10 @@ impl TiApp {
             TextareaState::new(window, cx)
                 .auto_grow(6, 18)
                 .placeholder("Write bot instructions in Markdown (agent.md)…")
+        });
+        let issue_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter issues… e.g. is:open label:bug #42 (press / to focus)")
         });
         let new_issue_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Add a new issue title and press Enter…")
@@ -3646,6 +3657,29 @@ impl TiApp {
         })
         .detach();
 
+        let sub_issue_search = cx.subscribe_in(
+            &issue_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Focus => {
+                    this.issue_search_dropdown_open = true;
+                    this.issue_search_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    this.issue_search_dropdown_open = true;
+                    this.issue_search_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.issue_search_dropdown_open = false;
+                    this.issue_search_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::Blur => {}
+            },
+        );
+
         let sub_new_issue = cx.subscribe_in(
             &new_issue_title_input,
             window,
@@ -4034,9 +4068,9 @@ impl TiApp {
             bot_avatar_cache: BotAvatarCache::default(),
             issues,
             space_labels,
-            issue_filter_labels: HashSet::new(),
-            issue_filter_match_all: false,
-            issue_labels_expanded: false,
+            issue_search_input,
+            issue_search_dropdown_open: false,
+            issue_search_selected_idx: 0,
             kanban_lane_sorts: initial_kanban_lane_sorts,
             kanban_sort_menu_lane: None,
             all_space_issue_numbers,
@@ -4200,6 +4234,7 @@ impl TiApp {
                 sub_space_tag_input,
                 sub_sp_def_thinking,
                 sub_ns_model,
+                sub_issue_search,
                 sub_new_issue,
                 sub_issue_new_label,
                 sub_comms_space,
@@ -5954,8 +5989,7 @@ impl TiApp {
                     .collect();
             }
         }
-        self.issue_filter_labels.clear();
-        self.issue_filter_match_all = false;
+        self.clear_issue_search_query(window, cx);
         self.prefetch_all_bot_avatars(cx);
         self.refresh_pages();
         if self.bots.is_empty() {
@@ -6434,13 +6468,6 @@ impl TiApp {
                     .into_iter()
                     .map(from_api_issue_label)
                     .collect();
-                prune_stale_issue_filter_labels(
-                    &mut self.issue_filter_labels,
-                    &self.space_labels,
-                );
-                if self.issue_filter_labels.len() < 2 {
-                    self.issue_filter_match_all = false;
-                }
             }
         }
         if let Some(ref sel) = self.selected_issue_id {
@@ -9679,6 +9706,8 @@ impl TiApp {
         self.refresh_issues();
         self.usage_dropdown_open = false;
         self.kanban_sort_menu_lane = None;
+        self.issue_search_dropdown_open = false;
+        self.issue_search_selected_idx = 0;
         self.active_view = ActiveView::Issues;
         cx.notify();
     }
@@ -14522,23 +14551,136 @@ impl TiApp {
         }
     }
 
-    fn toggle_issue_filter_label(&mut self, name: String, cx: &mut Context<Self>) {
-        let key = name.to_lowercase();
-        if !self.issue_filter_labels.remove(&key) {
-            self.issue_filter_labels.insert(key);
+    fn current_issue_search_suggestions(&self, cx: &App) -> Vec<QuerySuggestion> {
+        let state = self.issue_search_input.read(cx);
+        let text = state.value().to_string();
+        let cursor = state.cursor();
+        autocomplete_suggestions(&text, cursor, &self.space_labels)
+    }
+
+    fn is_issue_search_autocomplete_visible(&self, cx: &App) -> bool {
+        self.issue_search_dropdown_open && !self.current_issue_search_suggestions(cx).is_empty()
+    }
+
+    fn close_issue_search_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.issue_search_dropdown_open || self.issue_search_selected_idx != 0 {
+            self.issue_search_dropdown_open = false;
+            self.issue_search_selected_idx = 0;
+            cx.notify();
         }
+    }
+
+    fn move_issue_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.current_issue_search_suggestions(cx).len();
+        if len == 0 {
+            return;
+        }
+        let current = self.issue_search_selected_idx.min(len - 1);
+        let next = (current as isize + delta).rem_euclid(len as isize) as usize;
+        self.issue_search_selected_idx = next;
         cx.notify();
     }
 
-    fn toggle_issue_filter_match_all(&mut self, cx: &mut Context<Self>) {
-        self.issue_filter_match_all = !self.issue_filter_match_all;
+    fn accept_issue_search_suggestion(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (text, cursor) = {
+            let state = self.issue_search_input.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let suggestions = autocomplete_suggestions(&text, cursor, &self.space_labels);
+        let Some(suggestion) = suggestions.get(idx) else {
+            return false;
+        };
+        let (new_query, new_cursor) = apply_suggestion(&text, cursor, suggestion);
+        let keep_open = !suggestion.complete;
+        self.issue_search_input.update(cx, |state, cx| {
+            state.set_value(new_query, window, cx);
+            state.set_selections(vec![(new_cursor..new_cursor, false)], cx);
+            state.focus(window, cx);
+        });
+        self.issue_search_dropdown_open = keep_open;
+        self.issue_search_selected_idx = 0;
+        cx.notify();
+        true
+    }
+
+    fn handle_issue_search_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_issue_search_autocomplete_visible(cx) {
+            return false;
+        }
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let m = &ks.modifiers;
+
+        if (key == "up" && !m.platform && !m.alt && !m.control)
+            || (key == "p" && m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.move_issue_search_selection(-1, cx);
+            return true;
+        }
+        if (key == "down" && !m.platform && !m.alt && !m.control)
+            || (key == "n" && m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.move_issue_search_selection(1, cx);
+            return true;
+        }
+        if (key == "enter" || key == "tab") && !m.shift && !m.platform && !m.control && !m.alt {
+            let idx = self.issue_search_selected_idx;
+            return self.accept_issue_search_suggestion(idx, window, cx);
+        }
+        if key == "escape" && !m.platform && !m.control && !m.alt {
+            self.close_issue_search_dropdown(cx);
+            return true;
+        }
+        false
+    }
+
+    fn clear_issue_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.issue_search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.issue_search_dropdown_open = false;
+        self.issue_search_selected_idx = 0;
         cx.notify();
     }
 
-    fn clear_issue_label_filters(&mut self, cx: &mut Context<Self>) {
-        self.issue_filter_labels.clear();
-        self.issue_filter_match_all = false;
+    fn toggle_issue_search_is_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.issue_search_input.read(cx).value().to_string();
+        let next = toggle_is_open_in_query(&current);
+        let end = next.len();
+        self.issue_search_input.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.set_selections(vec![(end..end, false)], cx);
+        });
+        self.issue_search_dropdown_open = false;
+        self.issue_search_selected_idx = 0;
         cx.notify();
+    }
+
+    fn issues_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        gpui::Focusable::focus_handle(self.issue_search_input.read(cx), cx).is_focused(window)
+            || gpui::Focusable::focus_handle(self.new_issue_title_input.read(cx), cx)
+                .is_focused(window)
+            || gpui::Focusable::focus_handle(self.issue_edit_title_input.read(cx), cx)
+                .is_focused(window)
+            || gpui::Focusable::focus_handle(self.issue_edit_desc_input.read(cx), cx)
+                .is_focused(window)
+            || gpui::Focusable::focus_handle(self.issue_comment_input.read(cx), cx)
+                .is_focused(window)
+            || gpui::Focusable::focus_handle(self.issue_new_label_input.read(cx), cx)
+                .is_focused(window)
+            || gpui::Focusable::focus_handle(self.new_space_input.read(cx), cx).is_focused(window)
+            || gpui::Focusable::focus_handle(self.rename_space_input.read(cx), cx)
+                .is_focused(window)
     }
 
     fn parse_label_hsla(hex: &str) -> gpui::Hsla {
@@ -17906,8 +18048,8 @@ impl TiApp {
         self.space_mcp_seq.next();
         self.issues.clear();
         self.space_labels.clear();
-        self.issue_filter_labels.clear();
-        self.issue_filter_match_all = false;
+        self.issue_search_dropdown_open = false;
+        self.issue_search_selected_idx = 0;
         self.all_space_issue_numbers.clear();
         self.selected_issue_id = None;
         self.selected_issue_comments.clear();
@@ -28126,27 +28268,32 @@ impl TiApp {
             .as_ref()
             .and_then(|id| self.issues.iter().find(|i| &i.id == id))
             .cloned();
-        let label_filter = IssueFilter {
-            statuses: Vec::new(),
-            labels: self.issue_filter_labels.iter().cloned().collect(),
-            label_match: if self.issue_filter_match_all {
-                LabelMatch::All
-            } else {
-                LabelMatch::Any
-            },
-            query: None,
-        };
+        let raw_query = self.issue_search_input.read(cx).value().to_string();
+        let parsed_query = parse_issue_query(&raw_query);
         let filtered_issues: Vec<IssueMeta> = self
             .issues
             .iter()
-            .filter(|i| label_filter.matches(i))
+            .filter(|i| parsed_query.matches(i))
             .cloned()
             .collect();
-        let has_label_filter = !self.issue_filter_labels.is_empty();
-        let count_text = if has_label_filter {
+        let has_active_filter = !parsed_query.is_empty();
+        let has_raw_query = !raw_query.is_empty();
+        let is_open_active = parsed_query.has_is_open();
+        let count_text = if has_active_filter {
             format!("{} of {}", filtered_issues.len(), self.issues.len())
         } else {
             format!("{} total", self.issues.len())
+        };
+        let suggestions = if self.issue_search_dropdown_open {
+            self.current_issue_search_suggestions(cx)
+        } else {
+            Vec::new()
+        };
+        let show_autocomplete = self.issue_search_dropdown_open && !suggestions.is_empty();
+        let selected_suggestion_idx = if suggestions.is_empty() {
+            0
+        } else {
+            self.issue_search_selected_idx.min(suggestions.len() - 1)
         };
 
         div()
@@ -28202,42 +28349,8 @@ impl TiApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(count_text),
-                            )
-                            .when(!self.space_labels.is_empty(), |el| {
-                                let active_count = self.issue_filter_labels.len();
-                                let label_btn_text = if active_count > 0 {
-                                    format!("Labels ({active_count})")
-                                } else {
-                                    "Labels".to_string()
-                                };
-                                let btn = Button::new("toggle-issue-labels-btn")
-                                    .small()
-                                    .icon(if self.issue_labels_expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .label(label_btn_text)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.issue_labels_expanded = !this.issue_labels_expanded;
-                                        cx.notify();
-                                    }));
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(
-                                            if self.issue_labels_expanded || has_label_filter {
-                                                btn.outline()
-                                            } else {
-                                                btn.ghost()
-                                            },
-                                        ),
-                                )
-                            }),
+                                    .child(count_text.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -28266,134 +28379,283 @@ impl TiApp {
                             ),
                     ),
             )
-            // Label Filter Strip (expanded on toggle, or compact active-only row when filtering)
-            .when(
-                !self.space_labels.is_empty() && (self.issue_labels_expanded || has_label_filter),
-                |el| {
-                    let visible_labels: Vec<&IssueLabel> = if self.issue_labels_expanded {
-                        self.space_labels.iter().collect()
-                    } else {
-                        self.space_labels
-                            .iter()
-                            .filter(|lbl| {
-                                self.issue_filter_labels
-                                    .contains(&lbl.name.to_lowercase())
-                            })
-                            .collect()
-                    };
-                    el.child(
+            // Dedicated GitHub-style Search & Filter Bar
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.sidebar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
                         div()
-                            .px_4()
-                            .py_2()
-                            .bg(theme.sidebar)
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .mr_1()
-                                    .child(if self.issue_labels_expanded {
-                                        "Labels"
-                                    } else {
-                                        "Active"
-                                    }),
-                            )
-                            .children(visible_labels.into_iter().map(|lbl| {
-                                let active = self
-                                    .issue_filter_labels
-                                    .contains(&lbl.name.to_lowercase());
-                                let color = Self::parse_label_hsla(&lbl.color);
-                                let name_for_click = lbl.name.clone();
-                                div()
-                                    .id(SharedString::from(format!("filter-lbl-{}", lbl.id)))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .border_1()
-                                    .border_color(if active {
-                                        color
-                                    } else {
-                                        color.opacity(0.35)
-                                    })
-                                    .bg(if active {
-                                        color.opacity(0.24)
-                                    } else {
-                                        color.opacity(0.08)
-                                    })
-                                    .text_xs()
-                                    .font_weight(if active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(theme.foreground)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_issue_filter_label(name_for_click.clone(), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(color),
-                                    )
-                                    .child(lbl.name.clone())
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                if this.is_issue_search_autocomplete_visible(cx) {
+                                    this.move_issue_search_selection(-1, cx);
+                                    cx.stop_propagation();
+                                }
                             }))
-                            .when(self.issue_filter_labels.len() >= 2, |row| {
-                                row.child(
+                            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                if this.is_issue_search_autocomplete_visible(cx) {
+                                    this.move_issue_search_selection(1, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                if this.is_issue_search_autocomplete_visible(cx) {
+                                    let idx = this.issue_search_selected_idx;
+                                    this.accept_issue_search_suggestion(idx, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                if this.issue_search_dropdown_open {
+                                    this.close_issue_search_dropdown(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_key_down(cx.listener(
+                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if this.handle_issue_search_key_down(event, window, cx) {
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child({
+                                let mut input = Input::new(&self.issue_search_input)
+                                    .small()
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    );
+                                if has_raw_query {
+                                    input = input.suffix(
+                                        div()
+                                            .id("issues-search-clear-btn")
+                                            .px_1()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_color(theme.muted_foreground)
+                                            .hover(|s| {
+                                                s.bg(theme.secondary)
+                                                    .text_color(theme.foreground)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.clear_issue_search_query(window, cx);
+                                                }),
+                                            )
+                                            .child(Icon::new(IconName::Close).xsmall()),
+                                    );
+                                }
+                                input
+                            })
+                            .when(show_autocomplete, |el| {
+                                let rows: Vec<AnyElement> = suggestions
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, suggestion)| {
+                                        let is_selected = idx == selected_suggestion_idx;
+                                        let dot_color = suggestion
+                                            .color
+                                            .as_deref()
+                                            .map(Self::parse_label_hsla);
+                                        let kind_badge = match suggestion.kind {
+                                            SuggestionKind::Qualifier => None,
+                                            SuggestionKind::Status => Some("status"),
+                                            SuggestionKind::Label => None,
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "issue-search-ac-row-{idx}"
+                                            )))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .border_l_2()
+                                            .border_color(if is_selected {
+                                                theme.primary
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(is_selected, |row| row.bg(theme.secondary))
+                                            .hover(|s| s.bg(theme.secondary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.accept_issue_search_suggestion(
+                                                        idx, window, cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .when_some(dot_color, |row, color| {
+                                                        row.child(
+                                                            div()
+                                                                .w(px(8.0))
+                                                                .h(px(8.0))
+                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .bg(color),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(suggestion.label.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .flex_shrink_0()
+                                                    .when_some(kind_badge, |row, badge| {
+                                                        row.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded_sm()
+                                                                .bg(theme.secondary)
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(badge),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(suggestion.description.clone()),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect();
+
+                                el.child(gpui::deferred(
                                     div()
-                                        .id("filter-lbl-match-mode")
-                                        .ml_1()
-                                        .px_2()
-                                        .py(px(2.0))
+                                        .id("issue-search-autocomplete-dropdown")
+                                        .absolute()
+                                        .top(px(34.0))
+                                        .left_0()
+                                        .w_full()
+                                        .max_w(px(520.0))
+                                        .max_h(px(280.0))
+                                        .overflow_y_scroll()
+                                        .p_1()
                                         .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(theme.secondary)
+                                        .bg(theme.background)
                                         .border_1()
                                         .border_color(theme.border)
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .hover(|s| s.text_color(theme.foreground))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_issue_filter_match_all(cx);
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            this.close_issue_search_dropdown(cx);
                                         }))
-                                        .child(if self.issue_filter_match_all {
-                                            "Match: All"
-                                        } else {
-                                            "Match: Any"
-                                        }),
-                                )
-                            })
-                            .when(has_label_filter, |row| {
-                                row.child(
-                                    div()
-                                        .id("filter-lbl-clear")
-                                        .ml_1()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .hover(|s| s.text_color(theme.foreground))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_issue_label_filters(cx);
-                                        }))
-                                        .child("Clear"),
-                                )
+                                        .children(rows)
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_1()
+                                                .mt_0p5()
+                                                .border_t_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("↑↓ navigate · Enter/Tab insert · Esc close"),
+                                        ),
+                                ))
                             }),
                     )
-                },
+                    // Quick `is:open` toggle pill
+                    .child(
+                        div()
+                            .id("issues-filter-is-open-pill")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if is_open_active {
+                                theme.primary.opacity(0.6)
+                            } else {
+                                theme.border
+                            })
+                            .bg(if is_open_active {
+                                theme.primary.opacity(0.16)
+                            } else {
+                                theme.background
+                            })
+                            .hover(|s| {
+                                if is_open_active {
+                                    s.bg(theme.primary.opacity(0.24))
+                                } else {
+                                    s.bg(theme.secondary)
+                                }
+                            })
+                            .text_xs()
+                            .font_weight(if is_open_active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if is_open_active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_issue_search_is_open(window, cx);
+                                }),
+                            )
+                            .child("is:open"),
+                    )
+                    // Match count pill when filtering
+                    .when(has_active_filter, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded_md()
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(count_text.clone()),
+                        )
+                    }),
             )
             // Full-width Kanban Board (4 columns; horizontally scrollable so narrow canvases never crush columns)
             .child(
@@ -34036,6 +34298,10 @@ impl Render for TiApp {
         if self.active_view == ActiveView::UserInbox {
             self.flush_pending_user_inbox_question_input_sync(window, cx);
         }
+        if self.active_view != ActiveView::Issues && self.issue_search_dropdown_open {
+            self.issue_search_dropdown_open = false;
+            self.issue_search_selected_idx = 0;
+        }
         let theme = cx.theme().clone();
         div()
             .id("horsie-app-root")
@@ -34062,6 +34328,13 @@ impl Render for TiApp {
                         return;
                     }
                     if matches!(this.active_view, ActiveView::Issues)
+                        && this.issue_search_dropdown_open
+                    {
+                        this.close_issue_search_dropdown(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if matches!(this.active_view, ActiveView::Issues)
                         && this.kanban_sort_menu_lane.is_some()
                     {
                         this.kanban_sort_menu_lane = None;
@@ -34080,6 +34353,24 @@ impl Render for TiApp {
                         this.close_settings_view(cx);
                         cx.stop_propagation();
                     }
+                } else if event.keystroke.key == "/"
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && matches!(this.active_view, ActiveView::Issues)
+                    && !this.onboarding.open
+                    && this.active_page_viewer.is_none()
+                    && this.selected_issue_id.is_none()
+                    && !this.issues_text_input_focused(window, cx)
+                {
+                    this.kanban_sort_menu_lane = None;
+                    this.issue_search_dropdown_open = true;
+                    this.issue_search_selected_idx = 0;
+                    this.issue_search_input.update(cx, |state, cx| {
+                        state.focus(window, cx);
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
                 } else if this.active_page_viewer.is_some()
                     && !event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.control
@@ -34641,21 +34932,6 @@ fn issue_overlay_escape_outcome(
     }
 }
 
-/// Removes lowercased filter label keys that no longer exist in `space_labels`.
-/// Returns `true` if any stale entry was removed.
-fn prune_stale_issue_filter_labels(
-    filter_labels: &mut HashSet<String>,
-    space_labels: &[IssueLabel],
-) -> bool {
-    let valid: HashSet<String> = space_labels
-        .iter()
-        .map(|l| l.name.to_lowercase())
-        .collect();
-    let before = filter_labels.len();
-    filter_labels.retain(|k| valid.contains(k));
-    filter_labels.len() != before
-}
-
 fn format_issue_datetime<Tz: chrono::TimeZone>(ts: DateTime<Tz>, now: DateTime<Tz>) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -35127,13 +35403,13 @@ mod tests {
         format_issue_timestamps, format_schedule_cadence, format_schedule_datetime,
         format_schedule_run_count, inbox_message_body_preview,
         issue_overlay_escape_outcome, markdown_to_plain_text, message_has_content,
-        preview_one_line, prune_stale_issue_filter_labels, resolve_comment_author_link,
+        preview_one_line, resolve_comment_author_link,
         schedule_display_title, schedule_status, toggle_expanded_id,
     };
     use std::collections::HashSet;
     use chrono::{FixedOffset, TimeZone, Utc};
     use horsie_core::{
-        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity, IssueLabel,
+        BotInboxSettings, ContentBlock, FileAttachment, InboxMessage, InboxSeverity,
         TiLink, Message, Role,
     };
     use horsie_extensions::{ScheduleKind, ScheduledTask};
@@ -35556,35 +35832,6 @@ fn main() {
 
         let prior_year = tz.with_ymd_and_hms(2025, 12, 18, 21, 15, 0).unwrap();
         assert_eq!(format_issue_datetime(prior_year, now), "2025-12-18 21:15");
-    }
-
-    #[test]
-    fn prune_stale_issue_filter_labels_removes_deleted_and_renamed_keys() {
-        let mk_label = |name: &str| IssueLabel {
-            id: format!("id-{name}"),
-            space_id: "sp".to_string(),
-            name: name.to_string(),
-            color: "#3b82f6".to_string(),
-            description: String::new(),
-            created_at: Utc::now(),
-        };
-        let space_labels = vec![mk_label("Bug"), mk_label("Server")];
-
-        // Case-insensitive match keeps valid keys and drops stale ones.
-        let mut active: HashSet<String> = ["bug", "deleted", "renamed"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert!(prune_stale_issue_filter_labels(&mut active, &space_labels));
-        assert_eq!(active, HashSet::from(["bug".to_string()]));
-
-        // Second pass with only valid keys is a no-op.
-        assert!(!prune_stale_issue_filter_labels(&mut active, &space_labels));
-        assert_eq!(active, HashSet::from(["bug".to_string()]));
-
-        // Deleting the last remaining space label clears the active filter completely.
-        assert!(prune_stale_issue_filter_labels(&mut active, &[]));
-        assert!(active.is_empty());
     }
 
     #[test]

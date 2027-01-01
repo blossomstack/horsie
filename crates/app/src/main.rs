@@ -6,6 +6,7 @@ mod comms;
 mod computer_control;
 mod drafts;
 mod issue_autocomplete;
+mod issue_query;
 mod notifications;
 mod onboarding;
 mod pages;
