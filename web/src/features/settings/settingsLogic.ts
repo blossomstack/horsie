@@ -18,6 +18,14 @@ export interface SettingsTabMeta {
   description: string;
 }
 
+export type SettingsNavGroupId = "general" | "workspace" | "insights" | "advanced";
+
+export interface SettingsNavGroupMeta {
+  id: SettingsNavGroupId;
+  label: string;
+  tabs: SettingsTabId[];
+}
+
 export const SETTINGS_TAB_META: SettingsTabMeta[] = [
   { id: "general", label: "General", description: "Theme, defaults, and Horsie autonomy" },
   { id: "spaces", label: "Spaces", description: "Workspaces, tags, defaults, permissions" },
@@ -30,6 +38,13 @@ export const SETTINGS_TAB_META: SettingsTabMeta[] = [
   },
   { id: "advanced", label: "Advanced", description: "Classifier, utility model, limits" },
   { id: "stats", label: "Stats", description: "Usage, cost, and token breakdowns" },
+];
+
+export const SETTINGS_NAV_GROUPS: SettingsNavGroupMeta[] = [
+  { id: "general", label: "GENERAL", tabs: ["general"] },
+  { id: "workspace", label: "WORKSPACE", tabs: ["spaces", "bots"] },
+  { id: "insights", label: "INSIGHTS", tabs: ["stats"] },
+  { id: "advanced", label: "ADVANCED", tabs: ["providers", "external-agents", "advanced"] },
 ];
 
 /** Space-scoped settings (`/spaces/:id/settings`) open on the Spaces tab by default. */
