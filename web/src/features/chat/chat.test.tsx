@@ -5,17 +5,22 @@ import {
   HorsieApiClient,
   HorsieEventStream,
   type ApprovalRequest,
+  type Bot,
   type Message,
+  type ProviderInfo,
   type QuestionRequest,
   type Session,
   type SessionViewResponse,
 } from "../../api";
 import { sanitizeHeaderFilename } from "../../api/chat";
-import { AppStoreProvider, RouterProvider, useRouter } from "../../state";
+import { ViewHeaderContext, useViewHeaderSlots } from "../../components/ViewHeader";
+import { SettingsView } from "../settings/SettingsView";
+import { AppStoreProvider, RouterProvider, ThemeProvider, useRouter } from "../../state";
 import { ChatView } from "./ChatView";
 import { Composer } from "./Composer";
 import { ApprovalCard, AskUserCard } from "./InteractivePrompts";
 import { MarkdownContent } from "./MarkdownContent";
+import { SessionHeader } from "./SessionHeader";
 import {
   addOptimisticUserMessage,
   applySseEvent,
@@ -1037,5 +1042,436 @@ describe("ChatView inline approval", () => {
     await waitFor(() =>
       expect(screen.queryByRole("region", { name: /tool approval required/i })).toBeNull(),
     );
+  });
+});
+
+describe("Composer Model/Thinking & Permission Mode controls", () => {
+  const providers: ProviderInfo[] = [
+    {
+      id: "anthropic",
+      name: "Anthropic",
+      models: [
+        { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
+        { id: "claude-opus-4-5", name: "Claude Opus 4.5" },
+      ],
+    },
+  ];
+
+  const externalRuntimes = [
+    {
+      runtimeId: "claude_code",
+      available: true,
+      defaultModel: "sonnet",
+      discoveredModels: ["sonnet", "opus"],
+    },
+  ];
+
+  it("opens Model/Thinking and Permission Mode popovers upward, updates values, and closes on Escape / outside click", async () => {
+    const onChangeTarget = vi.fn(async () => {});
+    const onChangeThinking = vi.fn(async () => {});
+    const onChangePermissionMode = vi.fn(async () => {});
+
+    render(
+      <div>
+        <button type="button">Outside target</button>
+        <Composer
+          sessionId="sess-1"
+          draft=""
+          onDraftChange={() => {}}
+          attachments={[]}
+          onAddFiles={() => {}}
+          onRemoveAttachment={() => {}}
+          onOpenLightbox={() => {}}
+          pendingMessages={[]}
+          onCancelPendingMessage={() => {}}
+          isRunning={false}
+          isSending={false}
+          sendError={null}
+          onDismissError={() => {}}
+          onSend={() => {}}
+          onStop={() => {}}
+          currentTarget={{
+            type: "Native",
+            value: { providerId: "anthropic", modelId: "claude-sonnet-4-5" },
+          }}
+          providers={providers}
+          externalRuntimes={externalRuntimes}
+          thinkingLevel="Medium"
+          permissionMode="Ask"
+          onChangeTarget={onChangeTarget}
+          onChangeThinking={onChangeThinking}
+          onChangePermissionMode={onChangePermissionMode}
+        />
+      </div>,
+    );
+
+    // Open Model/Thinking popover
+    const modelBtn = screen.getByRole("button", { name: "Select model and thinking level" });
+    fireEvent.click(modelBtn);
+    const modelPopover = screen.getByTestId("model-popover");
+    expect(modelPopover).toBeInTheDocument();
+    expect(modelPopover.className).toContain("bottom-full");
+
+    // Update thinking level
+    fireEvent.click(within(modelPopover).getByRole("button", { name: /^High$/ }));
+    expect(onChangeThinking).toHaveBeenCalledWith("High");
+
+    // Update target to an external runtime model
+    fireEvent.click(within(modelPopover).getByRole("button", { name: /^opus$/ }));
+    expect(onChangeTarget).toHaveBeenCalledWith({
+      type: "ClaudeCode",
+      value: { model: "opus" },
+    });
+    expect(screen.queryByTestId("model-popover")).not.toBeInTheDocument();
+
+    // Re-open and pick a native provider model
+    fireEvent.click(modelBtn);
+    fireEvent.click(
+      within(screen.getByTestId("model-popover")).getByRole("button", {
+        name: "Claude Opus 4.5",
+      }),
+    );
+    expect(onChangeTarget).toHaveBeenLastCalledWith({
+      type: "Native",
+      value: { providerId: "anthropic", modelId: "claude-opus-4-5" },
+    });
+
+    // Re-open and close on Escape
+    fireEvent.click(modelBtn);
+    expect(screen.getByTestId("model-popover")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("model-popover")).not.toBeInTheDocument();
+
+    // Re-open and close on outside click
+    fireEvent.click(modelBtn);
+    expect(screen.getByTestId("model-popover")).toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByRole("button", { name: "Outside target" }));
+    expect(screen.queryByTestId("model-popover")).not.toBeInTheDocument();
+
+    // Open Permission Mode popover (upward) and update value
+    const permBtn = screen.getByRole("button", { name: "Permission mode" });
+    fireEvent.click(permBtn);
+    const permPopover = screen.getByTestId("permission-popover");
+    expect(permPopover).toBeInTheDocument();
+    expect(permPopover.className).toContain("bottom-full");
+
+    fireEvent.click(within(permPopover).getByRole("button", { name: /Full Auto/i }));
+    expect(onChangePermissionMode).toHaveBeenCalledWith("FullAuto");
+    expect(screen.queryByTestId("permission-popover")).not.toBeInTheDocument();
+
+    // Opening permission popover closes model popover and closes on Escape / outside click
+    fireEvent.click(modelBtn);
+    expect(screen.getByTestId("model-popover")).toBeInTheDocument();
+    fireEvent.click(permBtn);
+    expect(screen.queryByTestId("model-popover")).not.toBeInTheDocument();
+    expect(screen.getByTestId("permission-popover")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("permission-popover")).not.toBeInTheDocument();
+
+    fireEvent.click(permBtn);
+    fireEvent.mouseDown(screen.getByRole("button", { name: "Outside target" }));
+    expect(screen.queryByTestId("permission-popover")).not.toBeInTheDocument();
+  });
+});
+
+describe("SessionHeader controls and Maintainer / Horsie settings button", () => {
+  function renderHeader(props: React.ComponentProps<typeof SessionHeader>) {
+    function Host() {
+      const { slots, setTitleSlot, setActionsSlot } = useViewHeaderSlots();
+      return (
+        <ViewHeaderContext.Provider value={slots}>
+          <div data-testid="header-title-slot" ref={setTitleSlot} />
+          <div data-testid="header-actions-slot" ref={setActionsSlot} />
+          <SessionHeader {...props} />
+        </ViewHeaderContext.Provider>
+      );
+    }
+    return render(<Host />);
+  }
+
+  it("does not render Model/Thinking or Permission Mode controls in the header or overflow menu", () => {
+    renderHeader({
+      mode: "session",
+      session: makeSession(),
+      title: "Coding Session",
+      isRunning: false,
+      usage: null,
+      subagentCount: 0,
+      runningSubagentCount: 0,
+      inspectorOpen: false,
+      onToggleInspector: () => {},
+      onRenameTitle: async () => {},
+      onFork: async () => {},
+      onCompact: async () => {},
+      onArchive: async () => {},
+      onDelete: async () => {},
+    });
+
+    expect(
+      screen.queryByRole("button", { name: "Select model and thinking level" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Permission mode" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /settings/i })).not.toBeInTheDocument();
+
+    // Open session actions overflow menu -> no Permission mode fallback group
+    fireEvent.click(screen.getByRole("button", { name: "Session actions" }));
+    expect(screen.queryByRole("group", { name: /Permission mode/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Fork session" })).toBeInTheDocument();
+  });
+
+  it("renders Maintainer settings button on the right of title bar actions for maintainer mode", () => {
+    const onOpenBotSettings = vi.fn();
+    renderHeader({
+      mode: "maintainer",
+      session: makeSession({ id: "sess-bot" }),
+      title: "API Maintainer",
+      isRunning: false,
+      usage: null,
+      subagentCount: 0,
+      runningSubagentCount: 0,
+      inspectorOpen: false,
+      onToggleInspector: () => {},
+      onRenameTitle: async () => {},
+      onOpenBotSettings,
+      onFork: async () => {},
+      onCompact: async () => {},
+      onArchive: async () => {},
+      onDelete: async () => {},
+    });
+
+    const actions = screen.getByTestId("header-actions-slot");
+    const settingsBtn = within(actions).getByRole("button", { name: "Maintainer settings" });
+    expect(settingsBtn).toHaveAttribute("title", "Maintainer settings");
+    // Placed at the rightmost end of title bar actions
+    const buttons = within(actions).getAllByRole("button");
+    expect(buttons[buttons.length - 1]).toBe(settingsBtn);
+
+    fireEvent.click(settingsBtn);
+    expect(onOpenBotSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders Horsie settings button on the right of title bar actions for horsie mode", () => {
+    const onOpenBotSettings = vi.fn();
+    renderHeader({
+      mode: "horsie",
+      session: makeSession({ id: "sess-root" }),
+      title: "Horsie",
+      isRunning: false,
+      usage: null,
+      subagentCount: 0,
+      runningSubagentCount: 0,
+      inspectorOpen: false,
+      onToggleInspector: () => {},
+      onRenameTitle: async () => {},
+      onOpenBotSettings,
+      onFork: async () => {},
+      onCompact: async () => {},
+      onArchive: async () => {},
+      onDelete: async () => {},
+    });
+
+    const actions = screen.getByTestId("header-actions-slot");
+    const settingsBtn = within(actions).getByRole("button", { name: "Horsie settings" });
+    expect(settingsBtn).toHaveAttribute("title", "Horsie settings");
+    const buttons = within(actions).getAllByRole("button");
+    expect(buttons[buttons.length - 1]).toBe(settingsBtn);
+
+    fireEvent.click(settingsBtn);
+    expect(onOpenBotSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Maintainer / Horsie settings navigation and BotsTab selection", () => {
+  function jsonResponse(data: unknown, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const rootSpace = {
+    id: "__horsie_root__",
+    name: "HQ",
+    workspacePath: "/tmp/hq",
+    createdAt: "2026-01-01T00:00:00Z",
+    isRoot: true,
+    tags: [],
+  };
+  const apiSpace = {
+    id: "sp-api",
+    name: "API",
+    workspacePath: "/tmp/api",
+    createdAt: "2026-01-01T00:00:00Z",
+    isRoot: false,
+    tags: [],
+  };
+  const rootBot: Bot = {
+    id: "bot-root",
+    spaceId: "__horsie_root__",
+    name: "Horsie",
+    icon: "H",
+    sessionId: "sess-root",
+    botDir: "/tmp/bots/root",
+    autoCompactThreshold: 0.8,
+    workingHours: { enabled: false, startAt: "09:00", endAt: "18:00", days: [] },
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    isRunning: false,
+    paused: false,
+    thinkingLevel: "Medium",
+    target: { type: "Native", value: { providerId: "native", modelId: "test-model" } },
+  };
+  const apiBot: Bot = {
+    id: "bot-api",
+    spaceId: "sp-api",
+    name: "API Maintainer",
+    icon: "A",
+    sessionId: "sess-api",
+    botDir: "/tmp/bots/api",
+    autoCompactThreshold: 0.8,
+    workingHours: { enabled: false, startAt: "09:00", endAt: "18:00", days: [] },
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    isRunning: false,
+    paused: false,
+    thinkingLevel: "Medium",
+    target: { type: "Native", value: { providerId: "native", modelId: "test-model" } },
+  };
+
+  function makeChatSettingsHarness() {
+    const mockFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/status")) return jsonResponse({ authRequired: false, authenticated: true });
+      if (url.endsWith("/api/v1/spaces")) return jsonResponse({ spaces: [rootSpace, apiSpace] });
+      if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [rootBot, apiBot] });
+      if (url.endsWith("/api/v1/sessions")) {
+        return jsonResponse({
+          sessions: [
+            makeSession({ id: "sess-root", spaceId: "__horsie_root__", title: "Horsie" }),
+            makeSession({ id: "sess-api", spaceId: "sp-api", title: "API Maintainer" }),
+          ],
+        });
+      }
+      if (url.includes("/api/v1/user-inbox")) return jsonResponse({ openCount: 0, items: [] });
+      if (url.endsWith("/api/v1/external-agents/probe")) return jsonResponse({ runtimes: [] });
+      if (url.includes("/api/v1/sessions/sess-root/view")) {
+        return jsonResponse(makeView(makeSession({ id: "sess-root", spaceId: "__horsie_root__", title: "Horsie" }), []));
+      }
+      if (url.includes("/api/v1/sessions/sess-api/view")) {
+        return jsonResponse(makeView(makeSession({ id: "sess-api", spaceId: "sp-api", title: "API Maintainer" }), []));
+      }
+      if (url.endsWith("/api/v1/settings")) {
+        return jsonResponse({
+          theme: "system",
+          thinkingLevel: "Medium",
+          permissionMode: "Ask",
+          classifier: { timeoutSecs: 10 },
+          archiveRetentionDays: 30,
+          maxSubagentsPerSession: 4,
+        });
+      }
+      if (url.endsWith("/api/v1/providers")) return jsonResponse({ providers: [] });
+      if (url.includes("/api/v1/spaces/") && url.endsWith("/view")) {
+        return jsonResponse({
+          activeSpaceId: "sp-api",
+          spaces: [rootSpace, apiSpace],
+          sessions: [],
+          bots: [{ bot: apiBot, pendingInboxCount: 0 }],
+          rootBot: { bot: rootBot, pendingInboxCount: 0 },
+          openIssueCount: 0,
+          providers: [],
+          settings: { defaultThinkingLevel: "Medium", permissionMode: "Ask" },
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const client = new HorsieApiClient({ baseUrl: "", fetchImpl: mockFetch });
+    const eventStream = new HorsieEventStream({ url: "/api/v1/events" });
+    vi.spyOn(eventStream, "start").mockImplementation(() => {});
+    vi.spyOn(eventStream, "stop").mockImplementation(() => {});
+    return { client, eventStream };
+  }
+
+  function ChatOrSettingsShell() {
+    const { route } = useRouter();
+    const { slots, setTitleSlot, setActionsSlot } = useViewHeaderSlots();
+    if (route.kind === "settings") {
+      return <SettingsView spaceId={route.spaceId} tab={route.tab} />;
+    }
+    return (
+      <ViewHeaderContext.Provider value={slots}>
+        <div data-testid="shell-header">
+          <div ref={setTitleSlot} />
+          <div ref={setActionsSlot} />
+        </div>
+        {route.kind === "maintainer" ? (
+          <ChatView mode="maintainer" spaceId={route.spaceId} />
+        ) : (
+          <ChatView mode="horsie" />
+        )}
+      </ViewHeaderContext.Provider>
+    );
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    if (typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.scrollTo !== "function") {
+      HTMLElement.prototype.scrollTo = () => {};
+    }
+  });
+
+  it("navigates from Space Maintainer chat to BotsTab selecting that maintainer, and Esc returns", async () => {
+    const { client, eventStream } = makeChatSettingsHarness();
+    render(
+      <ThemeProvider>
+        <RouterProvider initialRoute={{ kind: "maintainer", spaceId: "sp-api" }}>
+          <AppStoreProvider client={client} stream={eventStream}>
+            <ChatOrSettingsShell />
+          </AppStoreProvider>
+        </RouterProvider>
+      </ThemeProvider>,
+    );
+
+    const settingsBtn = await screen.findByRole("button", { name: "Maintainer settings" });
+    fireEvent.click(settingsBtn);
+
+    // BotsTab opens with API Maintainer selected
+    const botsNav = await screen.findByRole("navigation", { name: "Bots" });
+    await waitFor(() => {
+      const apiBotBtn = within(botsNav).getByRole("button", { name: /API Maintainer/i });
+      expect(apiBotBtn).toHaveAttribute("aria-current", "true");
+    });
+
+    // Pressing Escape returns cleanly to the maintainer chat
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(await screen.findByRole("button", { name: "Maintainer settings" })).toBeInTheDocument();
+  });
+
+  it("navigates from Horsie root bot chat to BotsTab selecting Horsie, and Back returns", async () => {
+    const { client, eventStream } = makeChatSettingsHarness();
+    render(
+      <ThemeProvider>
+        <RouterProvider initialRoute={{ kind: "horsie" }}>
+          <AppStoreProvider client={client} stream={eventStream}>
+            <ChatOrSettingsShell />
+          </AppStoreProvider>
+        </RouterProvider>
+      </ThemeProvider>,
+    );
+
+    const settingsBtn = await screen.findByRole("button", { name: "Horsie settings" });
+    fireEvent.click(settingsBtn);
+
+    // BotsTab opens with Horsie root bot selected
+    const botsNav = await screen.findByRole("navigation", { name: "Bots" });
+    await waitFor(() => {
+      const horsieBtn = within(botsNav).getByRole("button", { name: /Horsie/i });
+      expect(horsieBtn).toHaveAttribute("aria-current", "true");
+    });
+
+    // Clicking Back returns cleanly to Horsie chat
+    fireEvent.click(screen.getAllByRole("button", { name: /Back/i })[0]);
+    expect(await screen.findByRole("button", { name: "Horsie settings" })).toBeInTheDocument();
   });
 });

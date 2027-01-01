@@ -378,19 +378,12 @@ describe("Session delete confirmation", () => {
             session={CODING_SESSION}
             title="Fix login race"
             usage={null}
-            providers={[]}
-            externalRuntimes={[]}
             isRunning={false}
-            permissionMode="Ask"
-            thinkingLevel="Medium"
             subagentCount={0}
             runningSubagentCount={0}
             inspectorOpen={false}
             onToggleInspector={() => {}}
             onRenameTitle={async () => {}}
-            onChangeTarget={async () => {}}
-            onChangeThinking={async () => {}}
-            onChangePermissionMode={async () => {}}
             onCompact={async () => {}}
             onFork={async () => {}}
             onArchive={async () => {}}
