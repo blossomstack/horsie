@@ -38,6 +38,7 @@ Per-user installs are refused unless you name them. This covers `%LOCALAPPDATA%\
 The path policy is a **pattern check that stops casual mistakes and common spellings**. It reads command text and paths; it does not watch what programs actually do. **It is not a sandbox.**
 
 ## Remaining risk
+- **Don't run Horsie elevated ("Run as administrator").** For a Git install under Program Files, Horsie relies on Windows to stop writes to it: that holds only for a normal, non-elevated Horsie. Elevated, Horsie and its agents can change Program Files, and the path policy only blocks direct Write/Edit into the install.
 - **A per-user Git install you named can still be changed by other programs running as your Windows user.** Horsie blocks its own agents from touching it, but it can't stop, for example, a malicious package install script run outside Horsie. If that program replaced `bash.exe`, the security gate could be weakened. Installing Git for Windows "for all users" (into Program Files) avoids this.
 - **Paths that only exist at run time are invisible to the gate, on Windows and Unix.**
   - Paths inside interpreter code (`perl -e`, `python -c`, awk, node, ruby) are found by scanning the text, so only literal paths are caught.

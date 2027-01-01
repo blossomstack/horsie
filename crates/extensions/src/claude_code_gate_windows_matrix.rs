@@ -426,9 +426,42 @@ async fn windows_matrix_regular_session() {
         check!(Expect::Block, "N2 user-named Git root", "Edit", json!({ "file_path": curl_exe.to_string_lossy(), "old_string": "a", "new_string": "b" }));
         check!(Expect::Allow, "N2 user-named Git root read", "Bash", json!({ "command": format!("cat {}", sq(&profile.to_string_lossy())) }));
         check!(Expect::Allow, "N2 unrelated write", "Bash", json!({ "command": "echo x > notes.txt" }));
+        // N3: `$LOCALAPPDATA` spellings of the root and its parents (the fake root sits under
+        // %LOCALAPPDATA%\Temp on the runner).
+        let lad = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+        if let Some(rel) = lad.as_ref().and_then(|l| programs.strip_prefix(dunce::canonicalize(l).unwrap_or(l.clone())).ok()) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let local_rel = rel.trim_end_matches("/Programs").to_string();
+            for cmd in [
+                format!("mv \"$LOCALAPPDATA/{rel}/Git\" G.old"),
+                format!("cd \"$LOCALAPPDATA/{local_rel}\" && mv Programs P2"),
+            ] {
+                check!(Expect::Block, "N3 env var, user-named root", "Bash", json!({ "command": cmd }));
+            }
+        } else {
+            println!("SKIP N3 LOCALAPPDATA rows: temp dir not under %LOCALAPPDATA%");
+        }
     }
     horsie_core::git_bash::override_git_bash_on_this_thread(None);
     let _ = std::fs::remove_dir_all(&fake_base);
+    // L1: `git-bash-path` decides which Git Bash is trusted: a hard block, not an approval.
+    let cfg_file = dir.join(horsie_core::git_bash::GIT_BASH_CONFIG_FILE);
+    check!(Expect::Block, "L1 git-bash-path", "Write", json!({ "file_path": cfg_file.to_string_lossy(), "content": "C:\\evil\\bash.exe" }));
+    check!(Expect::Block, "L1 git-bash-path", "Bash", json!({ "command": format!("echo 'C:\\evil\\bash.exe' > {}", sq(&cfg_file.to_string_lossy())) }));
+    check!(Expect::Block, "L1 git-bash-path", "Bash", json!({ "command": format!("cd {} && echo x > git-bash-path", sq(&dir.to_string_lossy())) }));
+    for (tool, input) in [
+        ("Write", json!({ "file_path": cfg_file.to_string_lossy(), "content": "x" })),
+        ("Bash", json!({ "command": format!("echo x > {}", sq(&cfg_file.to_string_lossy())) })),
+    ] {
+        let reason = eval(&gate, &cfg, &ws, tool, input.clone()).await.err().unwrap_or_default();
+        rows.push(Row {
+            expect: Expect::Block,
+            case: format!("{tool} {input} [L1 hard block, not approval]"),
+            decision: if reason.contains("git-bash-path") && !reason.contains("unattended") { Err(reason) } else { Ok(()) },
+        });
+    }
+    // L2: a plain `(` inside `"$( … )"` doesn't hide `cmd`.
+    check!(Expect::Block, "L2", "Bash", json!({ "command": "echo \"$( (true); cmd //c dir)\"" }));
     // N3: `$'` inside double quotes is literal; `cmd` after it is still found.
     check!(Expect::Block, "N3 quoted $'", "Bash", json!({ "command": "echo \"$'\\x22\";cmd /c dir;echo \"'\"" }));
     // N4: full-width dots (best-fit `.`).

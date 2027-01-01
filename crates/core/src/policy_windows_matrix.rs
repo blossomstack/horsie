@@ -297,9 +297,50 @@ fn windows_matrix_auto_mode_policy() {
             let ok = matches!(outcome, RuleOutcome::Deny(_));
             n2_rows.push(Row { expect: Expect::NotAllow, case: format!("bash mv Programs P2 in {} [M1 cwd above root, {mode:?}]", local.display()), got: format!("{outcome:?}"), ok });
         }
+        // N3: `$LOCALAPPDATA/...` spellings (the fake root sits under %LOCALAPPDATA%\Temp on the
+        // runner) are expanded and denied; an unknown variable or a `cd` asks.
+        let lad = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+        if let Some(rel) = lad.as_ref().and_then(|l| programs.strip_prefix(dunce::canonicalize(l).unwrap_or(l.clone())).ok()) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let local_rel = rel.trim_end_matches("/Programs").to_string();
+            for cmd in [
+                format!("mv \"$LOCALAPPDATA/{rel}/Git\" G.old"),
+                format!("mv \"${{LOCALAPPDATA}}/{rel}\" P2"),
+                format!("cd \"$LOCALAPPDATA/{local_rel}\" && mv Programs P2"),
+            ] {
+                deny_in_all_modes("bash", json!({ "command": cmd }), "N3 env var, user-named root", &mut n2_rows);
+            }
+        } else {
+            println!("SKIP N3 LOCALAPPDATA rows: temp dir not under %LOCALAPPDATA%");
+        }
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto] {
+            for cmd in ["cd \"$SOMEWHERE\" && mv Programs P2", "mv \"$X/Git\" G.old"] {
+                let outcome = evaluate_deterministic(mode, &call("bash", json!({ "command": cmd })), ToolRisk::Mutating, &ws);
+                let ok = !matches!(outcome, RuleOutcome::Allow(_));
+                n2_rows.push(Row { expect: Expect::NotAllow, case: format!("bash {cmd:?} [N3 opaque cd/$ asks, {mode:?}]"), got: format!("{outcome:?}"), ok });
+            }
+        }
     }
     crate::git_bash::override_git_bash_on_this_thread(None);
     let _ = std::fs::remove_dir_all(&fake_base);
+    // N2: device-namespace targets can't be pinned down: Write/Edit is denied in every mode, and
+    // a modifying shell command naming one asks in every mode (Full Auto included).
+    for p in [r"\\?\GLOBALROOT\Device\HarddiskVolume3\Users\x\git-bash-path", r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x"] {
+        deny_in_all_modes("write", json!({ "path": p, "content": "x" }), "N2 device namespace", &mut n2_rows);
+        deny_in_all_modes("edit", json!({ "path": p }), "N2 device namespace", &mut n2_rows);
+        for mode in [PermissionMode::Auto, PermissionMode::FullAuto, PermissionMode::Ask] {
+            let cmd = format!("echo x > {}", sh_quote(p));
+            let outcome = evaluate_deterministic(mode, &call("bash", json!({ "command": cmd.clone() })), ToolRisk::Mutating, &ws);
+            let ok = !matches!(outcome, RuleOutcome::Allow(_));
+            n2_rows.push(Row { expect: Expect::NotAllow, case: format!("bash {cmd:?} [N2 device namespace asks, {mode:?}]"), got: format!("{outcome:?}"), ok });
+        }
+    }
+    // L2: a plain `(` inside `"$( … )"` doesn't hide `cmd`.
+    for cmd in [r#"echo "$( (true); cmd //c dir)""#, r#"echo "$( (true); $'\x63md' //c dir)""#] {
+        let outcome = evaluate_deterministic(PermissionMode::Auto, &call("bash", json!({ "command": cmd })), ToolRisk::HighRisk, &ws);
+        let ok = !matches!(outcome, RuleOutcome::Allow(_));
+        n2_rows.push(Row { expect: Expect::NotAllow, case: format!("bash {cmd:?} [L2]"), got: format!("{outcome:?}"), ok });
+    }
     // M2: `xxd -r` writes and `rg --pre` runs a program, so neither counts as a plain read.
     assert!(!is_plain_reader_pipeline("xxd -r payload out.exe"));
     assert!(!is_plain_reader_pipeline("rg --pre ./evil.sh x"));
