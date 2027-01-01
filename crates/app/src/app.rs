@@ -5967,6 +5967,7 @@ impl TiApp {
         self.bot_schedules.clear();
         self.clear_active_bot_inbox();
         self.selected_issue_id = None;
+        self.kanban_sort_menu_lane = None;
         self.selected_issue_comments.clear();
         self.selected_issue_links.clear();
         self.reset_issue_overlay_ui_state();
@@ -28477,19 +28478,6 @@ impl TiApp {
                                                 div()
                                                     .relative()
                                                     .flex_shrink_0()
-                                                    .when(sort_menu_open, |el| {
-                                                        el.on_mouse_down_out(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if this.kanban_sort_menu_lane
-                                                                    == Some(col_status)
-                                                                {
-                                                                    this.kanban_sort_menu_lane =
-                                                                        None;
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        ))
-                                                    })
                                                     .child(
                                                         div()
                                                             .id(SharedString::from(format!(
@@ -28527,20 +28515,21 @@ impl TiApp {
                                                             } else {
                                                                 theme.muted_foreground
                                                             })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.kanban_sort_menu_lane =
-                                                                        if this.kanban_sort_menu_lane
-                                                                            == Some(col_status)
-                                                                        {
-                                                                            None
-                                                                        } else {
-                                                                            Some(col_status)
-                                                                        };
-                                                                    cx.notify();
-                                                                },
-                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.kanban_sort_menu_lane =
+                                                                            if sort_menu_open {
+                                                                                None
+                                                                            } else {
+                                                                                Some(col_status)
+                                                                            };
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
                                                             .child(if is_custom_sort {
                                                                 col_sort.short_label()
                                                             } else {
@@ -28575,6 +28564,17 @@ impl TiApp {
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap_0p5()
+                                                                .on_mouse_down_out(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this.kanban_sort_menu_lane
+                                                                            == Some(col_status)
+                                                                        {
+                                                                            this.kanban_sort_menu_lane =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
                                                                 .on_mouse_down(
                                                                     MouseButton::Left,
                                                                     |_, _, cx| {
@@ -34058,6 +34058,14 @@ impl Render for TiApp {
                     }
                     if this.active_page_viewer.is_some() {
                         this.close_page_viewer(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if matches!(this.active_view, ActiveView::Issues)
+                        && this.kanban_sort_menu_lane.is_some()
+                    {
+                        this.kanban_sort_menu_lane = None;
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }
