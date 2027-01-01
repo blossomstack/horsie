@@ -126,10 +126,28 @@ pub type SessionStatusProbe = Arc<
     dyn Fn(&str, chrono::DateTime<chrono::Utc>) -> SessionStatusSnapshot + Send + Sync,
 >;
 
+/// What a tool-initiated stop (`space_sessions stop`) did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStopOutcome {
+    /// The session was running a turn (or parked on background tasks).
+    pub was_running: bool,
+    /// Messages queued to run next once the stopped turn exited (e.g. sent while it waited on an
+    /// approval, or popped by the turn but never run). They are kept, never dropped. On a bot
+    /// session only user messages count: its queued wake-ups go back to its inbox.
+    pub queued_messages: usize,
+    /// A new turn started to run those queued messages, in queue order. `false` with queued
+    /// messages: the stopped turn hadn't exited yet; it starts them itself when it does.
+    pub queued_resumed: bool,
+}
+
 /// Async hook registered by `ServerState` so `space_sessions stop` can interrupt a running turn
-/// (and tear down external CLI resources) without archiving the session. Returns `was_running`.
+/// (and tear down external CLI resources) without archiving the session. Queued messages then run
+/// as the next turn.
 pub type SessionStopper = Arc<
-    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+    dyn Fn(
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = SessionStopOutcome> + Send>>
         + Send
         + Sync,
 >;
@@ -216,7 +234,7 @@ impl TiAdminContext {
         }
     }
 
-    pub(crate) async fn stop_session(&self, session_id: &str) -> bool {
+    pub(crate) async fn stop_session(&self, session_id: &str) -> SessionStopOutcome {
         let stopper = self
             .session_stopper
             .read()
@@ -225,9 +243,13 @@ impl TiAdminContext {
         if let Some(stop) = stopper {
             return stop(session_id.to_string()).await;
         }
-        self.store
-            .running_session_ids()
-            .is_some_and(|set| set.contains(session_id))
+        SessionStopOutcome {
+            was_running: self
+                .store
+                .running_session_ids()
+                .is_some_and(|set| set.contains(session_id)),
+            ..Default::default()
+        }
     }
 
     pub fn set_server_state(&self, state: Weak<ServerState>) {
@@ -2030,7 +2052,7 @@ impl Tool for TiBotsTool {
                             )),
                         };
                     }
-                    let was_running = self.admin.stop_session(&bot.session_id).await;
+                    let stopped = self.admin.stop_session(&bot.session_id).await;
                     return Ok(ToolResult::text(
                         &call.id,
                         &call.name,
@@ -2039,8 +2061,8 @@ impl Tool for TiBotsTool {
                             "bot_id": bot.id,
                             "session_id": bot.session_id,
                             "killed_pid": Value::Null,
-                            "was_running": was_running,
-                            "drained_pending": false,
+                            "was_running": stopped.was_running,
+                            "drained_pending": stopped.queued_resumed,
                         }))
                         .unwrap_or_default(),
                     ));

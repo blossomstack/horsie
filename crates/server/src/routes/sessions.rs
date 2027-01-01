@@ -10,9 +10,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use horsie_api::common::OkResponse;
 use horsie_api::sessions::{
-    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
-    MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
-    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
+    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DiscardedMessages,
+    ForkSessionRequest, InterruptSessionResponse, MessageListResponse, SendMessageRequest,
+    SendMessageResponse, Session, SessionListResponse, SessionUsageSummary, SessionViewResponse,
+    UpdateSessionRequest, UploadAttachmentResponse,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -406,14 +407,20 @@ pub async fn send_message(
 pub async fn interrupt_session(
     State(state): State<Arc<ServerState>>,
     Path(session_id): Path<String>,
-) -> ApiResult<Json<OkResponse>> {
+) -> ApiResult<Json<InterruptSessionResponse>> {
     if state.store.get_session(&session_id)?.is_none() {
         return Err(ServerError::not_found(format!(
             "session not found: {session_id}"
         )));
     }
-    let interrupted = state.interrupt_session(&session_id);
-    Ok(Json(OkResponse::new(interrupted)))
+    // A user's Stop clears the queue too, and says so (see `user_interrupt_session`).
+    let (interrupted, dropped) = state.user_interrupt_session(&session_id);
+    let discarded = (!dropped.is_empty()).then(|| {
+        let count = dropped.len() as u64;
+        let (message_ids, previews) = dropped.into_iter().map(|d| (d.id, d.preview)).unzip();
+        DiscardedMessages::new(count, previews, message_ids)
+    });
+    Ok(Json(InterruptSessionResponse::new(interrupted, discarded)))
 }
 
 pub async fn get_session_usage(

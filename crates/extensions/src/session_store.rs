@@ -5661,6 +5661,101 @@ impl SessionStore {
         })
     }
 
+    /// Removes the queued messages of `session_id` that a user's Stop drops, with the Comms feed
+    /// items mirrored for them, in one transaction, and returns them in queue order. With
+    /// `keep_unattended` (bot sessions, whose wake-ups go back to the inbox), unattended rows stay
+    /// queued; otherwise they are dropped too (e.g. a queued scheduled task).
+    pub fn discard_pending_messages_for_stop(
+        &self,
+        session_id: &str,
+        keep_unattended: bool,
+    ) -> Result<Vec<Message>> {
+        self.write(|tx| {
+            let rows = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT seq, id, message_json FROM pending_messages
+                         WHERE session_id = ?1 AND (?2 = 0 OR unattended = 0)
+                         ORDER BY unattended ASC, seq ASC",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(params![session_id, keep_unattended], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(storage_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(storage_err)?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (seq, id, raw) in rows {
+                tx.execute("DELETE FROM pending_messages WHERE seq = ?1", params![seq])
+                    .map_err(storage_err)?;
+                tx.execute(
+                    "DELETE FROM comms_feed_items WHERE id = ?1 AND recipient_session_id = ?2",
+                    params![id, session_id],
+                )
+                .map_err(storage_err)?;
+                match serde_json::from_str::<Message>(&raw) {
+                    Ok(msg) => out.push(msg),
+                    Err(err) => warn_unparseable_pending_message(session_id, &id, &raw, &err),
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Puts messages that were popped but never ran back at the FRONT of `session_id`'s queue,
+    /// keeping their order and mode, so they run before anything queued after them.
+    pub fn requeue_pending_messages_front(
+        &self,
+        session_id: &str,
+        messages: &[Message],
+        unattended: bool,
+    ) -> Result<()> {
+        self.write(|tx| {
+            for msg in messages.iter().rev() {
+                let json =
+                    serde_json::to_string(msg).map_err(|e| AgentError::Storage(e.to_string()))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO pending_messages
+                         (seq, id, session_id, message_json, created_at, unattended)
+                     VALUES ((SELECT COALESCE(MIN(seq), 1) - 1 FROM pending_messages),
+                             ?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        msg.id,
+                        session_id,
+                        json,
+                        msg.created_at.to_rfc3339(),
+                        unattended
+                    ],
+                )
+                .map_err(storage_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Number of queued messages of `session_id`; interactive ones only with `interactive_only`.
+    pub fn count_pending_messages(
+        &self,
+        session_id: &str,
+        interactive_only: bool,
+    ) -> Result<usize> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT COUNT(*) FROM pending_messages WHERE session_id = ?1 AND (?2 = 0 OR unattended = 0)",
+            params![session_id, interactive_only],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n as usize)
+        .map_err(|e| AgentError::Storage(e.to_string()))
+    }
+
     pub fn clear_pending_messages(&self, session_id: &str) -> Result<()> {
         let conn = self.db.lock().expect("sqlite mutex poisoned");
         conn.execute(

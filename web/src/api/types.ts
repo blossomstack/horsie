@@ -9,6 +9,13 @@ export interface OkResponse {
   ok: boolean;
 }
 
+/** `POST /sessions/{id}/interrupt`: a user Stop also drops the session's queued messages. */
+export interface InterruptSessionResponse {
+  ok: boolean;
+  /** Set only when queued messages were dropped; one short preview each, in queue order. */
+  discardedMessages?: { count: number; previews: string[]; messageIds: string[] };
+}
+
 export interface AuthStatusResponse {
   authRequired: boolean;
   authenticated: boolean;

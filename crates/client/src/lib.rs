@@ -42,8 +42,9 @@ use horsie_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPo
 use horsie_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
 use horsie_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
-    MessageListResponse, SendMessageRequest, SendMessageResponse, Session, SessionListResponse,
-    SessionUsageSummary, SessionViewResponse, UpdateSessionRequest, UploadAttachmentResponse,
+    InterruptSessionResponse, MessageListResponse, SendMessageRequest, SendMessageResponse,
+    Session, SessionListResponse, SessionUsageSummary, SessionViewResponse, UpdateSessionRequest,
+    UploadAttachmentResponse,
 };
 use horsie_api::settings::{
     AgyAuthStatus, ClaudeCodeAuthStatus, CreateCustomProviderRequest, CustomProviderKind,
@@ -494,7 +495,12 @@ impl TiClient {
         .await
     }
 
-    pub async fn interrupt_session(&self, session_id: &str) -> ClientResult<OkResponse> {
+    /// A user Stop: interrupts the turn and drops the session's queued messages, reporting them in
+    /// `discarded_messages`.
+    pub async fn interrupt_session(
+        &self,
+        session_id: &str,
+    ) -> ClientResult<InterruptSessionResponse> {
         self.post_empty(&["sessions", session_id, "interrupt"])
             .await
     }
