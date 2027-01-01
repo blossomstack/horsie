@@ -35588,8 +35588,9 @@ mod shell_layout_tests {
 #[cfg(test)]
 mod state_machine_tests {
     use super::{
-        OptimisticSendOutcome, SessionRunState, apply_optimistic_user_messages,
-        hydrate_session_run_from_view, reconcile_optimistic_send_outcome, server_identity,
+        OptimisticSendOutcome, SessionRunState, apply_discarded_messages,
+        apply_optimistic_user_messages, hydrate_session_run_from_view,
+        reconcile_optimistic_send_outcome, server_identity,
     };
     use crate::settings::{ServerConnectionConfig, ServerMode};
     use horsie_core::{ApprovalRequest, Message, QuestionRequest};
