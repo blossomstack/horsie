@@ -29,8 +29,12 @@ use crate::pages::{
     parse_ti_page_uri, safe_page_asset_cache_filename, section_choice_progress,
 };
 use crate::user_inbox::{
-    UrgencyTone, UserInboxState, UserInboxStatusFilter, format_approval_args_preview,
-    format_remaining_countdown, is_timed_out_note, kind_label, link_button_label,
+    APPROVAL_OPTION_DENY, APPROVAL_QUESTION_ID, FormTarget, InstantMode, KeyAction,
+    MAX_KEYBOARD_OPTIONS, NotePolicy, PromptKind, QuestionDraft, QuestionForm, SubmitError,
+    UrgencyTone, UserInboxState, UserInboxStatusFilter, answer_summary, approval_decision_from_answers,
+    approval_question, format_approval_args_preview,
+    format_remaining_countdown, instant_mode, key_action,
+    is_timed_out_note, link_button_label, prompt_kind, saved_answer, selection_hint,
     should_show_urgency_pill, status_label, truncate_preview, urgency_label, urgency_tone,
 };
 use horsie_api::comms::{
@@ -40,7 +44,10 @@ use horsie_api::comms::{
 use horsie_api::pages::{
     CalloutTone, ChoiceBlock, ChoiceKind, PageBlock, PageBlockResponse, PageStatus, PageSummary,
 };
-use horsie_api::user_inbox::{UserInboxItem, UserInboxStatus};
+use horsie_api::user_inbox::{
+    AnswerUserInboxItemRequest, UserInboxAnswer, UserInboxAnswerInput, UserInboxItem,
+    UserInboxQuestion, UserInboxStatus,
+};
 use horsie_server::bot_inbox_tool::turn_end_failure_notice;
 use horsie_server::notifications::NotificationPayload;
 use horsie_server::ti_tools::TiStateChange;
@@ -1765,6 +1772,8 @@ pub struct TiApp {
     user_inbox_space_select: Entity<SelectState<Vec<SpaceOption>>>,
     user_inbox_note_input: Entity<InputState>,
     user_inbox_question_input: Entity<InputState>,
+    /// Focus target for inbox / inline-approval keyboard shortcuts (1–6, Enter).
+    user_inbox_focus: FocusHandle,
     user_inbox_countdown_ticker_running: bool,
     sessions: Vec<SessionMeta>,
     active_session: Option<SessionMeta>,
@@ -3304,21 +3313,17 @@ impl TiApp {
             &user_inbox_note_input,
             window,
             |this, input, event: &InputEvent, window, cx| match event {
+                // The note (or deny reason) of the form bound to this input.
                 InputEvent::Change => {
-                    if let Some(item_id) = this.user_inbox.active_note_item_id.clone() {
+                    if let Some(target) = this.user_inbox.active_note.clone() {
                         let val = input.read(cx).value().to_string();
-                        this.user_inbox.set_note_draft(&item_id, val);
+                        this.form_entry(&target).note = val;
+                        cx.notify();
                     }
                 }
                 InputEvent::PressEnter { .. } => {
-                    if let Some(item_id) = this.user_inbox.active_note_item_id.clone() {
-                        let val = input.read(cx).value().to_string();
-                        this.user_inbox.set_note_draft(&item_id, val);
-                        let note = this.user_inbox.peek_note_submission(&item_id);
-                        // Only clear the editor once the server accepted the note.
-                        if this.resolve_user_inbox_item(item_id, "done", note, cx) {
-                            input.update(cx, |state, cx| state.set_value("", window, cx));
-                        }
+                    if let Some(target) = this.user_inbox.active_note.clone() {
+                        this.submit_form(target, true, window, cx);
                     }
                 }
                 _ => {}
@@ -3327,16 +3332,24 @@ impl TiApp {
         let sub_user_inbox_question = cx.subscribe_in(
             &user_inbox_question_input,
             window,
-            |this, input, event: &InputEvent, _window, cx| match event {
+            |this, input, event: &InputEvent, window, cx| match event {
+                // The "Other…" text of the (form, question) bound to this input.
                 InputEvent::Change => {
-                    if let Some(item_id) = this.user_inbox.active_question_item_id.clone() {
-                        if this.user_inbox.synced_question_input_item_id.as_deref()
-                            == Some(item_id.as_str())
+                    if let Some((target, qid)) = this.user_inbox.active_other.clone() {
+                        if this.user_inbox.synced_other.as_ref()
+                            == Some(&(target.clone(), qid.clone()))
                         {
                             let val = input.read(cx).value().to_string();
-                            this.user_inbox.set_question_draft(&item_id, val);
+                            if let Some(draft) = this.form_entry(&target).drafts.get_mut(&qid) {
+                                draft.set_other_text(val);
+                            }
                             cx.notify();
                         }
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some((target, _)) = this.user_inbox.active_other.clone() {
+                        this.submit_form(target, true, window, cx);
                     }
                 }
                 _ => {}
@@ -3942,6 +3955,7 @@ impl TiApp {
             issue_link_expanded_ids: HashSet::new(),
             issue_editing: false,
             issue_overlay_focus_handle: cx.focus_handle(),
+            user_inbox_focus: cx.focus_handle(),
             new_issue_title_input,
             issue_edit_title_input,
             issue_edit_desc_input,
@@ -10501,160 +10515,542 @@ impl TiApp {
         .detach();
     }
 
-    fn activate_user_inbox_question_input(
+    // ---- Inbox v2 question forms (For Me cards and the inline chat approval) ----
+
+    /// Questions, saved answers and kind behind a form.
+    fn form_context(
+        &self,
+        target: &FormTarget,
+    ) -> Option<(Vec<UserInboxQuestion>, Vec<UserInboxAnswer>, PromptKind)> {
+        match target {
+            FormTarget::Inbox(id) => {
+                let item = self.user_inbox.item(id)?;
+                Some((
+                    item.questions.clone().unwrap_or_default(),
+                    item.answers.clone().unwrap_or_default(),
+                    prompt_kind(item),
+                ))
+            }
+            FormTarget::ChatApproval(..) => {
+                Some((vec![approval_question()], Vec::new(), PromptKind::Approval))
+            }
+        }
+    }
+
+    /// The form for `target`, (re)built when missing or when the item's questions changed
+    /// (a re-posted item).
+    fn form_entry(&mut self, target: &FormTarget) -> &mut QuestionForm {
+        let (questions, answers, _) = self
+            .form_context(target)
+            .unwrap_or_else(|| (Vec::new(), Vec::new(), PromptKind::Question));
+        let stale = self
+            .user_inbox
+            .forms
+            .get(target)
+            .is_none_or(|f| !f.matches(&questions));
+        if stale {
+            self.user_inbox
+                .forms
+                .insert(target.clone(), QuestionForm::new(&questions, &answers));
+        }
+        let form = self.user_inbox.forms.get_mut(target).expect("form inserted above");
+        form.reconcile_drafts(&questions, &answers);
+        form
+    }
+
+    /// A render-time view of a form (without creating it).
+    fn form_snapshot(
+        &self,
+        target: &FormTarget,
+        questions: &[UserInboxQuestion],
+        answers: &[UserInboxAnswer],
+    ) -> QuestionForm {
+        let mut form = self
+            .user_inbox
+            .forms
+            .get(target)
+            .filter(|f| f.matches(questions))
+            .cloned()
+            .unwrap_or_else(|| QuestionForm::new(questions, answers));
+        form.reconcile_drafts(questions, answers);
+        form
+    }
+
+    fn focus_form(&mut self, target: &FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let FormTarget::Inbox(id) = target {
+            self.user_inbox.focused_item_id = Some(id.clone());
+        }
+        self.focus_inbox_keys_unless_typing(window, cx);
+    }
+
+    fn inbox_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        gpui::Focusable::focus_handle(self.user_inbox_note_input.read(cx), cx).is_focused(window)
+            || gpui::Focusable::focus_handle(self.user_inbox_question_input.read(cx), cx)
+                .is_focused(window)
+    }
+
+    /// Give the card the keyboard (1–6, Enter) unless the click landed in a text input,
+    /// which focused itself first (this runs in the bubble phase).
+    fn focus_inbox_keys_unless_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inbox_text_input_focused(window, cx) {
+            self.user_inbox_focus.focus(window, cx);
+        }
+    }
+
+    fn form_toggle_option(
         &mut self,
-        item_id: String,
+        target: FormTarget,
+        question_id: String,
+        option_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let draft = self.user_inbox.question_draft(&item_id).to_string();
-        self.user_inbox.active_question_item_id = Some(item_id.clone());
-        self.user_inbox.synced_question_input_item_id = Some(item_id);
+        let Some((questions, _, _)) = self.form_context(&target) else {
+            return;
+        };
+        let Some(q) = questions.iter().find(|q| q.id == question_id) else {
+            return;
+        };
+        self.form_entry(&target).toggle(q, &option_id);
+        self.focus_form(&target, window, cx);
+        cx.notify();
+    }
+
+    /// "Other…": expand the field and bind the shared text input to it.
+    fn form_toggle_other(
+        &mut self,
+        target: FormTarget,
+        question_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.form_entry(&target).toggle_other(&question_id) else {
+            return;
+        };
+        if open {
+            self.activate_form_other(target, question_id, window, cx);
+        } else {
+            // Closing discards the text; unbind the shared input so it isn't written back.
+            let key = Some((target, question_id));
+            if self.user_inbox.active_other == key {
+                self.user_inbox.active_other = None;
+                self.user_inbox.synced_other = None;
+                self.user_inbox_question_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn activate_form_other(
+        &mut self,
+        target: FormTarget,
+        question_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_form_inputs(cx);
+        let text = self
+            .form_entry(&target)
+            .drafts
+            .get(&question_id)
+            .map(|d| d.other_text.clone())
+            .unwrap_or_default();
+        let key = (target.clone(), question_id);
+        self.user_inbox.active_other = Some(key.clone());
+        self.user_inbox.synced_other = Some(key);
+        if let FormTarget::Inbox(id) = &target {
+            self.user_inbox.focused_item_id = Some(id.clone());
+        }
         self.user_inbox_question_input.update(cx, |state, cx| {
-            state.set_value(draft, window, cx);
+            state.set_value(text, window, cx);
             state.focus(window, cx);
         });
         cx.notify();
     }
 
+    /// Bind the shared note input to a form (the deny reason for approvals).
+    fn form_open_note(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_form_inputs(cx);
+        let note = {
+            let form = self.form_entry(&target);
+            form.note_open = true;
+            form.note.clone()
+        };
+        if let FormTarget::Inbox(id) = &target {
+            self.user_inbox.focused_item_id = Some(id.clone());
+        }
+        self.user_inbox.active_note = Some(target);
+        self.user_inbox_note_input.update(cx, |state, cx| {
+            state.set_value(note, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Copies the shared inputs' current text into the forms they are bound to.
+    fn flush_form_inputs(&mut self, cx: &mut Context<Self>) {
+        if let Some((target, qid)) = self.user_inbox.synced_other.clone() {
+            let val = self.user_inbox_question_input.read(cx).value().to_string();
+            if let Some(draft) = self.form_entry(&target).drafts.get_mut(&qid) {
+                draft.set_other_text(val);
+            }
+        }
+        if let Some(target) = self.user_inbox.active_note.clone() {
+            let val = self.user_inbox_note_input.read(cx).value().to_string();
+            self.form_entry(&target).note = val;
+        }
+    }
+
+    /// Keeps the shared "Other…" input showing the bound question's text after the binding
+    /// moved (e.g. the bound item was answered and disappeared).
     fn flush_pending_user_inbox_question_input_sync(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.user_inbox.active_question_item_id.clone();
-        if target == self.user_inbox.synced_question_input_item_id {
+        if self.user_inbox.active_other == self.user_inbox.synced_other {
             return;
         }
-        let draft = target
-            .as_deref()
-            .map(|id| self.user_inbox.question_draft(id).to_string())
-            .unwrap_or_default();
-        self.user_inbox.synced_question_input_item_id = target;
-        self.user_inbox_question_input
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
-    }
-
-    fn submit_user_inbox_approval(
-        &mut self,
-        item_id: String,
-        request_id: String,
-        decision: ApprovalDecision,
-        cx: &mut Context<Self>,
-    ) {
-        if self.user_inbox.submitting_item_ids.contains(&item_id) {
-            return;
-        }
-        let Some(client) = self.server_client.clone() else {
-            self.user_inbox.error = Some("Not connected to server.".to_string());
-            cx.notify();
-            return;
+        let text = match self.user_inbox.active_other.clone() {
+            Some((target, qid)) => self
+                .form_entry(&target)
+                .drafts
+                .get(&qid)
+                .map(|d| d.other_text.clone())
+                .unwrap_or_default(),
+            None => String::new(),
         };
-        self.user_inbox.submitting_item_ids.insert(item_id.clone());
-        self.user_inbox.error = None;
-        let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        self.runtime.spawn(async move {
-            let res = client
-                .submit_approval_decision(&request_id, &payload)
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    tracing::warn!(request_id = %request_id, error = %err, "inbox submit_approval_decision failed");
-                    format!("Failed to submit approval decision: {err}")
-                });
-            let _ = tx.send(res);
-        });
-        let generation = self.server_generation.current();
-        cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |app, cx| match res {
-                // The inbox was reset for a different server; this result is stale.
-                _ if !app.server_generation.is_current(generation) => {}
-                Ok(Ok(())) => {}
-                Ok(Err(msg)) => {
-                    app.user_inbox.submitting_item_ids.remove(&item_id);
-                    app.user_inbox.error = Some(msg);
-                    cx.notify();
-                }
-                Err(_) => {
-                    app.user_inbox.submitting_item_ids.remove(&item_id);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+        self.user_inbox.synced_other = self.user_inbox.active_other.clone();
+        self.user_inbox_question_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
     }
 
-    fn submit_user_inbox_question(
+    /// Submit (`final_`) or save progress for a form.
+    fn submit_form(
         &mut self,
-        item_id: String,
-        request_id: String,
-        declined: bool,
+        target: FormTarget,
+        final_: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.user_inbox.submitting_item_ids.contains(&item_id) {
+        self.flush_form_inputs(cx);
+        let Some((questions, answers, kind)) = self.form_context(&target) else {
+            return;
+        };
+        let (ready, inputs, note) = {
+            let form = self.form_entry(&target);
+            let ready = if final_ {
+                form.is_complete(&questions, &answers)
+            } else {
+                form.can_save_partial(&questions, &answers)
+            };
+            (ready, form.answer_inputs(&questions, &answers), form.note_for_submit(kind.note_policy()))
+        };
+        if !ready {
             return;
         }
+        match target {
+            FormTarget::Inbox(item_id) => {
+                self.submit_user_inbox_answers(item_id, inputs, note, final_, cx);
+            }
+            FormTarget::ChatApproval(session_id, request_id) => {
+                if let Some(decision) = approval_decision_from_answers(&inputs, note) {
+                    // Keep this request's form (choice + deny reason) so a failed submit that
+                    // restores the approval still shows it; drop older requests' forms.
+                    let current = FormTarget::ChatApproval(session_id.clone(), request_id);
+                    self.user_inbox.forms.retain(|t, _| {
+                        !matches!(t, FormTarget::ChatApproval(sid, _) if *sid == session_id)
+                            || *t == current
+                    });
+                    self.submit_approval(&session_id, decision, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// One-step prompts (legacy, approvals, a lone single-select `ask_user`): send this option
+    /// now. Deny on an approval opens the optional reason field instead.
+    fn choose_instant(
+        &mut self,
+        target: FormTarget,
+        option_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((questions, _, kind)) = self.form_context(&target) else {
+            return;
+        };
+        let Some(mode) = instant_mode(kind, &questions) else {
+            return;
+        };
+        let Some(q) = questions.first() else {
+            return;
+        };
+        let deny = mode == InstantMode::Approval && option_id == APPROVAL_OPTION_DENY;
+        {
+            let form = self.form_entry(&target);
+            form.drafts.insert(
+                q.id.clone(),
+                QuestionDraft {
+                    option_ids: vec![option_id],
+                    touched: true,
+                    ..QuestionDraft::default()
+                },
+            );
+            form.deny_open = deny;
+        }
+        if deny {
+            self.form_open_note(target, window, cx);
+        } else {
+            self.submit_form(target, true, window, cx);
+        }
+    }
+
+    /// Approval: send Deny with the (optional) reason.
+    fn confirm_deny(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_entry(&target).drafts.insert(
+            APPROVAL_QUESTION_ID.to_string(),
+            QuestionDraft {
+                option_ids: vec![APPROVAL_OPTION_DENY.to_string()],
+                touched: true,
+                ..QuestionDraft::default()
+            },
+        );
+        self.submit_form(target, true, window, cx);
+    }
+
+    fn cancel_deny(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        {
+            let form = self.form_entry(&target);
+            form.deny_open = false;
+            form.drafts.clear();
+        }
+        if self.user_inbox.active_note.as_ref() == Some(&target) {
+            self.user_inbox.active_note = None;
+            self.user_inbox_note_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn submit_user_inbox_answers(
+        &mut self,
+        item_id: String,
+        inputs: Vec<UserInboxAnswerInput>,
+        note: Option<String>,
+        final_: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.server_client.clone() else {
-            self.user_inbox.error = Some("Not connected to server.".to_string());
+            self.user_inbox
+                .record_item_error(&item_id, "", SubmitError::Offline);
             cx.notify();
             return;
         };
-        let (selected, freeform) = if declined {
-            (Vec::new(), None)
-        } else {
-            if self.user_inbox.active_question_item_id.as_deref() == Some(item_id.as_str())
-                && self.user_inbox.synced_question_input_item_id.as_deref()
-                    == Some(item_id.as_str())
-            {
-                let current_val = self.user_inbox_question_input.read(cx).value().to_string();
-                self.user_inbox.set_question_draft(&item_id, current_val);
-            }
-            self.user_inbox.take_question_submission(&item_id)
-        };
-        self.user_inbox.submitting_item_ids.insert(item_id.clone());
-        self.user_inbox.error = None;
-        let payload = SubmitQuestionAnswerRequest::new(selected, freeform, declined);
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        // One answer in flight per item: a double click or repeated key sends once.
+        if !self.user_inbox.begin_submit(&item_id) {
+            return;
+        }
+        self.user_inbox.item_errors.remove(&item_id);
+        let req = AnswerUserInboxItemRequest::new(inputs.clone(), note);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request_item_id = item_id.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .submit_question_answer(&request_id, &payload)
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    tracing::warn!(request_id = %request_id, error = %err, "inbox submit_question_answer failed");
-                    format!("Failed to submit question answer: {err}")
-                });
+            let res = client.answer_user_inbox_item(&request_item_id, &req).await;
             let _ = tx.send(res);
         });
         let generation = self.server_generation.current();
         cx.spawn(async move |this, cx| {
             let res = rx.await;
-            let _ = this.update(cx, |app, cx| match res {
-                // The inbox was reset for a different server; this result is stale.
-                _ if !app.server_generation.is_current(generation) => {}
-                Ok(Ok(())) => {
-                    app.user_inbox.clear_item_ephemeral_state(&item_id);
-                    app.user_inbox.synced_question_input_item_id = None;
-                    app.user_inbox.sync_active_question_item();
-                    cx.notify();
+            let _ = this.update(cx, |app, cx| {
+                if !app.server_generation.is_current(generation) {
+                    return;
                 }
-                Ok(Err(msg)) => {
-                    app.user_inbox.submitting_item_ids.remove(&item_id);
-                    app.user_inbox.error = Some(msg);
-                    cx.notify();
+                app.user_inbox.submitting_item_ids.remove(&item_id);
+                match res {
+                    Ok(Ok(updated)) => {
+                        if !final_ {
+                            if let Some(form) =
+                                app.user_inbox.forms.get_mut(&FormTarget::Inbox(item_id.clone()))
+                            {
+                                form.drop_saved(&inputs);
+                            }
+                        }
+                        app.user_inbox.upsert_item(updated);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(item_id = %item_id, error = %err, "answer_user_inbox_item failed");
+                        let error = SubmitError::from_client(&err);
+                        let title = app
+                            .user_inbox
+                            .item(&item_id)
+                            .map(|i| i.title.clone())
+                            .unwrap_or_default();
+                        let conflict = error == SubmitError::Conflict;
+                        app.user_inbox.record_item_error(&item_id, &title, error);
+                        if conflict {
+                            app.refresh_user_inbox(cx);
+                        }
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {
-                    app.user_inbox.submitting_item_ids.remove(&item_id);
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn acknowledge_user_inbox_item(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let Some(ref client) = self.server_client else {
+            self.user_inbox
+                .record_item_error(&item_id, "", SubmitError::Offline);
+            cx.notify();
+            return;
+        };
+        self.user_inbox.busy_item_id = Some(item_id.clone());
+        match self
+            .runtime
+            .block_on(client.acknowledge_user_inbox_item(&item_id, None))
+        {
+            Ok(updated) => self.user_inbox.upsert_item(updated),
+            Err(err) => {
+                self.user_inbox.busy_item_id = None;
+                let title = self
+                    .user_inbox
+                    .item(&item_id)
+                    .map(|i| i.title.clone())
+                    .unwrap_or_default();
+                let error = SubmitError::from_client(&err);
+                let conflict = error == SubmitError::Conflict;
+                self.user_inbox.record_item_error(&item_id, &title, error);
+                if conflict {
+                    self.refresh_user_inbox(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Decline an `ask_user` prompt from the inbox (the agent's turn resumes right away,
+    /// as with Decline in the session view). Dismiss alone doesn't answer the turn.
+    fn decline_user_inbox_question(&mut self, item_id: String, request_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.server_client.clone() else {
+            self.user_inbox
+                .record_item_error(&item_id, "", SubmitError::Offline);
+            cx.notify();
+            return;
+        };
+        if !self.user_inbox.begin_submit(&item_id) {
+            return;
+        }
+        self.user_inbox.item_errors.remove(&item_id);
+        let payload = SubmitQuestionAnswerRequest::new(Vec::new(), None, true);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let _ = tx.send(client.submit_question_answer(&request_id, &payload).await);
+        });
+        let generation = self.server_generation.current();
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.server_generation.is_current(generation) {
+                    return;
+                }
+                app.user_inbox.submitting_item_ids.remove(&item_id);
+                let title = app
+                    .user_inbox
+                    .item(&item_id)
+                    .map(|i| i.title.clone())
+                    .unwrap_or_default();
+                match res {
+                    // Not delivered: answered elsewhere in the meantime.
+                    Ok(Ok(resp)) if !resp.delivered => {
+                        app.user_inbox
+                            .record_item_error(&item_id, &title, SubmitError::Conflict);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        app.user_inbox
+                            .record_item_error(&item_id, &title, SubmitError::from_client(&err));
+                    }
+                    Err(_) => {}
+                }
+                app.refresh_user_inbox(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Digits 1–6 pick an option of the focused card's active question; Enter submits.
+    fn handle_user_inbox_key(
+        &mut self,
+        target: Option<FormTarget>,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return false;
+        }
+        let text_input_focused = self.inbox_text_input_focused(window, cx);
+        let Some(target) = target.or_else(|| {
+            self.user_inbox
+                .keyboard_item_id()
+                .map(FormTarget::Inbox)
+        }) else {
+            return false;
+        };
+        let Some((questions, answers, kind)) = self.form_context(&target) else {
+            return false;
+        };
+        // Keys follow the controls: nothing while offline, submitting or timed out.
+        let mut locked = self.server_client.is_none();
+        if let FormTarget::Inbox(id) = &target {
+            locked |= self.user_inbox_offline()
+                || self.user_inbox.is_item_locked(id, chrono::Utc::now())
+                || self
+                    .user_inbox
+                    .item(id)
+                    .is_none_or(|i| !matches!(i.status, UserInboxStatus::Open));
+        }
+        let form = self.form_snapshot(&target, &questions, &answers);
+        match key_action(kind, &questions, &form, ks.key.as_str(), text_input_focused, locked) {
+            KeyAction::None => false,
+            KeyAction::Acknowledge => {
+                if let FormTarget::Inbox(id) = target {
+                    self.acknowledge_user_inbox_item(id, cx);
+                }
+                true
+            }
+            KeyAction::Submit => {
+                self.submit_form(target, true, window, cx);
+                true
+            }
+            KeyAction::ConfirmDeny => {
+                self.confirm_deny(target, window, cx);
+                true
+            }
+            KeyAction::OpenDeny => {
+                self.choose_instant(target, APPROVAL_OPTION_DENY.to_string(), window, cx);
+                true
+            }
+            KeyAction::Choose(option_id) => {
+                self.choose_instant(target, option_id, window, cx);
+                true
+            }
+            KeyAction::Pick(n) => {
+                let applied = self.form_entry(&target).pick_by_number(&questions, n);
+                if applied {
+                    cx.notify();
+                }
+                applied
+            }
+        }
     }
 
     fn resolve_user_inbox_item(
@@ -10684,8 +11080,6 @@ impl TiApp {
                 false
             }
         };
-        // On failure the note draft (and open note editor) are kept for a retry.
-        self.user_inbox.finish_note_submission(&item_id, succeeded);
         cx.notify();
         succeeded
     }
@@ -10709,33 +11103,6 @@ impl TiApp {
                 self.user_inbox.error = Some(format!("Failed to reopen item: {err}"));
             }
         }
-        cx.notify();
-    }
-
-    fn open_user_inbox_note_editor(
-        &mut self,
-        item_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let draft = self
-            .user_inbox
-            .note_drafts
-            .get(&item_id)
-            .cloned()
-            .unwrap_or_default();
-        self.user_inbox.active_note_item_id = Some(item_id);
-        self.user_inbox_note_input.update(cx, |state, cx| {
-            state.set_value(draft, window, cx);
-            state.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    fn cancel_user_inbox_note_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.user_inbox.active_note_item_id = None;
-        self.user_inbox_note_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
     }
 
@@ -10769,6 +11136,695 @@ impl TiApp {
         }
     }
 
+    fn user_inbox_offline(&self) -> bool {
+        self.server_client.is_none()
+            || !matches!(self.server_connection_state, ConnectionState::Connected)
+    }
+
+    /// The bottom of a For Me card: the question form for open question items, otherwise
+    /// Got it (FYI), Done / Dismiss (pre-v2 server) or Reopen, plus the link.
+    #[allow(clippy::too_many_arguments)]
+    fn render_user_inbox_card_actions(
+        &self,
+        item: &UserInboxItem,
+        kind: PromptKind,
+        questions: &[UserInboxQuestion],
+        answers: &[UserInboxAnswer],
+        is_busy: bool,
+        is_submitting: bool,
+        error: Option<String>,
+        link: Option<String>,
+        timed_out: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let item_id = item.id.clone();
+        let is_open = matches!(item.status, UserInboxStatus::Open);
+        let offline = self.user_inbox_offline();
+
+        let mut extras: Vec<AnyElement> = Vec::new();
+        let dismiss = {
+            let id = item_id.clone();
+            Button::new(SharedString::from(format!("user-inbox-dismiss-{item_id}")))
+                .ghost()
+                .small()
+                .label("Dismiss")
+                .disabled(is_busy || offline)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.resolve_user_inbox_item(id.clone(), "dismissed", None, cx);
+                }))
+                .into_any_element()
+        };
+        if let Some(url) = link {
+            let label = link_button_label(&url);
+            extras.push(
+                Button::new(SharedString::from(format!("user-inbox-link-{item_id}")))
+                    .outline()
+                    .small()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.handle_ti_link_url(&url, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let session_id = item
+            .pending_approval
+            .as_ref()
+            .map(|r| r.session_id.clone())
+            .or_else(|| item.pending_question.as_ref().map(|q| q.session_id.clone()));
+        if let (true, Some(sid)) = (is_open && kind.is_system(), session_id) {
+            let url = format!("horsie://session/{sid}");
+            extras.push(
+                Button::new(SharedString::from(format!("user-inbox-open-session-{item_id}")))
+                    .ghost()
+                    .small()
+                    .label("Open session")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.handle_ti_link_url(&url, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let answerable = matches!(
+            kind,
+            PromptKind::Question | PromptKind::Legacy | PromptKind::Approval | PromptKind::AskUser
+        );
+        if is_open && answerable && !questions.is_empty() {
+            match (kind, item.pending_question.as_ref()) {
+                // ask_user: Decline answers the waiting turn (Dismiss would leave it blocked).
+                (PromptKind::AskUser, Some(req)) => {
+                    let id = item_id.clone();
+                    let rid = req.id.clone();
+                    extras.insert(
+                        0,
+                        Button::new(SharedString::from(format!("user-inbox-decline-{item_id}")))
+                            .ghost()
+                            .small()
+                            .label("Decline")
+                            .disabled(is_submitting || offline)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decline_user_inbox_question(id.clone(), rid.clone(), cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                (PromptKind::Legacy, _) => {}
+                _ => extras.insert(0, dismiss),
+            }
+            return self.render_question_form(
+                FormTarget::Inbox(item_id),
+                kind,
+                questions,
+                answers,
+                offline || timed_out,
+                is_submitting,
+                error,
+                extras,
+                cx,
+            );
+        }
+
+        let mut row = div().pt_1().flex().items_center().gap_1p5().flex_wrap();
+        if is_open && kind == PromptKind::Fyi {
+            let id = item_id.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("user-inbox-ack-{item_id}")))
+                    .primary()
+                    .small()
+                    .label("Got it")
+                    .disabled(is_busy || offline)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.acknowledge_user_inbox_item(id.clone(), cx);
+                    })),
+            );
+        } else if is_open {
+            if !kind.is_system() {
+                let id = item_id.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!("user-inbox-done-{item_id}")))
+                        .primary()
+                        .small()
+                        .label("Done")
+                        .disabled(is_busy || offline)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resolve_user_inbox_item(id.clone(), "done", None, cx);
+                        })),
+                );
+            }
+            row = row.child(dismiss);
+        } else if !kind.is_system() {
+            let id = item_id.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("user-inbox-reopen-{item_id}")))
+                    .outline()
+                    .small()
+                    .label("Reopen")
+                    .disabled(is_busy || offline)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reopen_user_inbox_item(id.clone(), cx);
+                    })),
+            );
+        }
+        let row = row.children(extras);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(error, |el, err| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::rgba(0xf8514999))
+                        .bg(gpui::rgba(0xf851491a))
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(err),
+                )
+            })
+            .child(row)
+            .into_any_element()
+    }
+
+    /// One rendering path for inbox questions, legacy Done / Not now, approvals and
+    /// `ask_user`, used by the For Me cards and the inline chat approval (same as the web
+    /// `QuestionForm`). Keys: 1–6 pick an option of the active question, Enter submits.
+    #[allow(clippy::too_many_arguments)]
+    fn render_question_form(
+        &self,
+        target: FormTarget,
+        kind: PromptKind,
+        questions: &[UserInboxQuestion],
+        answers: &[UserInboxAnswer],
+        disabled: bool,
+        submitting: bool,
+        error: Option<String>,
+        extra_actions: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let form = self.form_snapshot(&target, questions, answers);
+        let key = match &target {
+            FormTarget::Inbox(id) => format!("inbox-{id}"),
+            FormTarget::ChatApproval(_, rid) => format!("chat-{rid}"),
+        };
+        let locked = disabled || submitting;
+        let policy = kind.note_policy();
+        let instant = instant_mode(kind, questions);
+        let complete = form.is_complete(questions, answers);
+        let partial = instant.is_none() && form.can_save_partial(questions, answers);
+        let active_qid = form.active_question(questions).map(|q| q.id.clone());
+        let multi_question = questions.len() > 1;
+        let danger: gpui::Hsla = rgb(0xf85149).into();
+
+        let mut body = div().w_full().flex().flex_col().gap_2();
+
+        // A lone single-select ask_user: each option answers right away.
+        if let (Some(InstantMode::Single), Some(q)) = (instant, questions.first()) {
+            let mut row = div().flex().flex_wrap().gap_1p5();
+            for (oi, opt) in q.options.iter().enumerate() {
+                let t = target.clone();
+                let oid = opt.id.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!("qf-choose-{key}-{}", opt.id)))
+                        .outline()
+                        .small()
+                        .label(if oi < MAX_KEYBOARD_OPTIONS {
+                            format!("{}  {}", opt.label, oi + 1)
+                        } else {
+                            opt.label.clone()
+                        })
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_instant(t.clone(), oid.clone(), window, cx);
+                        })),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(q.prompt.clone()),
+                )
+                .child(row);
+        }
+
+        if instant.is_none() {
+            for (qi, q) in questions.iter().enumerate() {
+                let saved = saved_answer(answers, &q.id).cloned();
+                let draft = form.drafts.get(&q.id).cloned();
+                match (draft, saved) {
+                    (None, Some(saved)) => {
+                        let t = target.clone();
+                        let qid = q.id.clone();
+                        let q_clone = q.clone();
+                        body = body.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .text_xs()
+                                .child(
+                                    Icon::new(IconName::CircleCheck)
+                                        .xsmall()
+                                        .text_color(rgb(0x3fb950)),
+                                )
+                                .child(div().text_color(theme.muted_foreground).child(q.prompt.clone()))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(answer_summary(&saved)),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new(SharedString::from(format!("qf-change-{key}-{qid}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Change")
+                                        .disabled(locked)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.form_entry(&t).edit_saved(&q_clone, &saved);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
+                    (Some(draft), saved) => {
+                        let is_active = multi_question && active_qid.as_deref() == Some(q.id.as_str());
+                        let show_prompt = kind != PromptKind::Approval || multi_question;
+                        let mut block = div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .when(is_active, |el| {
+                                el.pl_2().border_l_2().border_color(theme.primary.opacity(0.6))
+                            });
+                        block = block.child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_2()
+                                .flex_wrap()
+                                .when(show_prompt, |el| {
+                                    el.child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(if multi_question {
+                                                format!("{}. {}", qi + 1, q.prompt)
+                                            } else {
+                                                q.prompt.clone()
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(selection_hint(q)),
+                                ),
+                        );
+                        let mut chips = div().flex().flex_wrap().gap_1p5();
+                        for (oi, opt) in q.options.iter().enumerate() {
+                            let on = draft.option_ids.iter().any(|id| id == &opt.id);
+                            let is_deny = kind == PromptKind::Approval && opt.id == "deny";
+                            let accent = if is_deny { danger } else { theme.primary };
+                            let t = target.clone();
+                            let qid = q.id.clone();
+                            let oid = opt.id.clone();
+                            chips = chips.child(
+                                div()
+                                    .id(SharedString::from(format!("qf-opt-{key}-{}-{}", q.id, opt.id)))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if on { accent } else { theme.border })
+                                    .bg(if on { accent.opacity(0.14) } else { theme.background })
+                                    .when(!locked, |el| {
+                                        el.cursor_pointer().hover(|s| s.border_color(accent))
+                                    })
+                                    .when(locked, |el| el.opacity(0.55))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    // Radio (round) or checkbox (square) indicator.
+                                    .child(
+                                        div()
+                                            .size(px(14.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .border_1()
+                                            .border_color(if on { accent } else { theme.muted_foreground })
+                                            .bg(if on { accent } else { theme.background })
+                                            .when(q.multi, |el| el.rounded_sm())
+                                            .when(!q.multi, |el| el.rounded_full())
+                                            .when(on, |el| {
+                                                el.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(10.0))
+                                                        .text_color(rgb(0xffffff)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child(opt.label.clone()),
+                                            )
+                                            .when_some(opt.description.clone(), |el, d| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(d),
+                                                )
+                                            }),
+                                    )
+                                    .when(oi < MAX_KEYBOARD_OPTIONS, |el| {
+                                        el.child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{}", oi + 1)),
+                                        )
+                                    })
+                                    .when(!locked, |el| {
+                                        el.on_click(cx.listener(move |this, _, window, cx| {
+                                            this.form_toggle_option(
+                                                t.clone(),
+                                                qid.clone(),
+                                                oid.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                            );
+                        }
+                        if q.allow_other && !q.options.is_empty() {
+                            let t = target.clone();
+                            let qid = q.id.clone();
+                            let on = draft.other_open || !draft.other_text.trim().is_empty();
+                            chips = chips.child(
+                                div()
+                                    .id(SharedString::from(format!("qf-other-{key}-{}", q.id)))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if on { theme.primary } else { theme.border })
+                                    .bg(if on { theme.primary.opacity(0.14) } else { theme.background })
+                                    .when(!locked, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.border_color(theme.primary))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.form_toggle_other(t.clone(), qid.clone(), window, cx);
+                                            }))
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child("Other…"),
+                            );
+                        }
+                        if !q.options.is_empty() {
+                            block = block.child(chips);
+                        }
+                        if q.allow_other && draft.other_open {
+                            let bound = self.user_inbox.active_other.as_ref()
+                                == Some(&(target.clone(), q.id.clone()));
+                            if bound {
+                                block = block.child(Input::new(&self.user_inbox_question_input).small());
+                            } else {
+                                let t = target.clone();
+                                let qid = q.id.clone();
+                                let preview = if draft.other_text.trim().is_empty() {
+                                    if q.options.is_empty() { "Type your answer…".to_string() } else { "Other…".to_string() }
+                                } else {
+                                    draft.other_text.clone()
+                                };
+                                block = block.child(
+                                    div()
+                                        .id(SharedString::from(format!("qf-other-input-{key}-{}", q.id)))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(theme.primary))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.activate_form_other(t.clone(), qid.clone(), window, cx);
+                                        }))
+                                        .child(preview),
+                                );
+                            }
+                        }
+                        if let Some(saved) = saved {
+                            let t = target.clone();
+                            let qid = q.id.clone();
+                            block = block.child(
+                                Button::new(SharedString::from(format!("qf-keep-{key}-{qid}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(format!("Keep “{}”", answer_summary(&saved)))
+                                    .disabled(locked)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.form_entry(&t).keep_saved(&qid);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        body = body.child(block);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+
+        // Note (optional) or deny reason.
+        let show_note = match policy {
+            NotePolicy::Optional => form.note_open,
+            NotePolicy::DenyReason => form.deny_open,
+            NotePolicy::None => false,
+        };
+        if show_note {
+            let bound = self.user_inbox.active_note.as_ref() == Some(&target);
+            if bound {
+                body = body.child(Input::new(&self.user_inbox_note_input).small());
+            } else {
+                let t = target.clone();
+                let preview = if form.note.trim().is_empty() {
+                    if policy == NotePolicy::DenyReason {
+                        "Reason for denying (optional)…".to_string()
+                    } else {
+                        "Add a note (optional)…".to_string()
+                    }
+                } else {
+                    form.note.clone()
+                };
+                body = body.child(
+                    div()
+                        .id(SharedString::from(format!("qf-note-{key}")))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(theme.primary))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.form_open_note(t.clone(), window, cx);
+                        }))
+                        .child(preview),
+                );
+            }
+        }
+
+        if let Some(err) = error {
+            body = body.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(danger.opacity(0.6))
+                    .bg(danger.opacity(0.1))
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(err),
+            );
+        }
+
+        // Action row.
+        let mut actions = div().pt_1().flex().items_center().gap_1p5().flex_wrap();
+        match (instant, questions.first()) {
+            (Some(InstantMode::Legacy), Some(q)) => {
+                for (oi, opt) in q.options.iter().enumerate() {
+                    let t = target.clone();
+                    let oid = opt.id.clone();
+                    let btn = Button::new(SharedString::from(format!("qf-legacy-{key}-{}", opt.id)))
+                        .small()
+                        .label(opt.label.clone())
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_instant(t.clone(), oid.clone(), window, cx);
+                        }));
+                    actions = actions.child(if oi == 0 { btn.primary() } else { btn.outline() });
+                }
+            }
+            // Approvals: Allow once / Allow for session send on click; Deny asks for an
+            // optional reason, then Confirm deny.
+            (Some(InstantMode::Approval), Some(_)) if form.deny_open => {
+                let t = target.clone();
+                let t_cancel = target.clone();
+                actions = actions
+                    .child(
+                        Button::new(SharedString::from(format!("qf-confirm-deny-{key}")))
+                            .danger()
+                            .small()
+                            .label(if submitting { "Denying…" } else { "Confirm deny" })
+                            .disabled(locked)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_deny(t.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("qf-cancel-deny-{key}")))
+                            .outline()
+                            .small()
+                            .label("Cancel")
+                            .disabled(locked)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cancel_deny(t_cancel.clone(), window, cx);
+                            })),
+                    );
+            }
+            (Some(InstantMode::Approval), Some(q)) => {
+                for (oi, opt) in q.options.iter().enumerate() {
+                    let t = target.clone();
+                    let oid = opt.id.clone();
+                    let is_deny = opt.id == APPROVAL_OPTION_DENY;
+                    let label = if is_deny { "Deny…".to_string() } else { opt.label.clone() };
+                    let btn = Button::new(SharedString::from(format!("qf-approve-{key}-{}", opt.id)))
+                        .small()
+                        .label(if oi < MAX_KEYBOARD_OPTIONS {
+                            format!("{label}  {}", oi + 1)
+                        } else {
+                            label
+                        })
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_instant(t.clone(), oid.clone(), window, cx);
+                        }));
+                    actions = actions.child(if is_deny {
+                        btn.danger()
+                    } else if oi == 0 {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    });
+                }
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+            let t = target.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("qf-submit-{key}")))
+                    .primary()
+                    .small()
+                    .label(if submitting { "Submitting…" } else { "Submit" })
+                    .disabled(locked || !complete)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.submit_form(t.clone(), true, window, cx);
+                    })),
+            );
+            if partial {
+                let t = target.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("qf-save-{key}")))
+                        .outline()
+                        .small()
+                        .label("Save progress")
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.submit_form(t.clone(), false, window, cx);
+                        })),
+                );
+            }
+            }
+        }
+        if policy == NotePolicy::Optional && !form.note_open {
+            let t = target.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("qf-add-note-{key}")))
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::assets::IconName::Pencil)
+                    .label("Add note")
+                    .disabled(locked)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.form_open_note(t.clone(), window, cx);
+                    })),
+            );
+        }
+        actions = actions.children(extra_actions);
+        if kind != PromptKind::Legacy {
+            let (answered, open) = form.answered_draft_count(questions);
+            let n_options = questions
+                .first()
+                .map(|q| q.options.len().min(MAX_KEYBOARD_OPTIONS))
+                .unwrap_or(0);
+            let hint = match instant {
+                Some(InstantMode::Approval) if form.deny_open => "Enter to confirm".to_string(),
+                Some(_) => format!("1–{n_options} to choose"),
+                None if open > 0 => {
+                    format!("{answered}/{open} answered · 1–6 to pick · Enter to submit")
+                }
+                None => "Enter to submit".to_string(),
+            };
+            actions = actions.child(div().flex_1()).child(
+                div().text_xs().text_color(theme.muted_foreground).child(hint),
+            );
+        }
+        body.child(actions).into_any_element()
+    }
+
     fn render_user_inbox_view(
         &self,
         window: &mut Window,
@@ -10789,8 +11845,6 @@ impl TiApp {
             .count_for_filter(UserInboxStatusFilter::Resolved);
         let is_loading = self.user_inbox.loading;
         let error_msg = self.user_inbox.error.clone();
-        let active_note_item_id = self.user_inbox.active_note_item_id.clone();
-        let active_question_item_id = self.user_inbox.active_question_item_id.clone();
         let busy_item_id = self.user_inbox.busy_item_id.clone();
         let now_utc = chrono::Utc::now();
 
@@ -11008,18 +12062,15 @@ impl TiApp {
                     let is_busy = busy_item_id.as_deref() == Some(item_id.as_str());
                     let is_submitting = self.user_inbox.submitting_item_ids.contains(&item_id);
                     let is_open = matches!(item.status, UserInboxStatus::Open);
-                    let is_note_open = active_note_item_id.as_deref() == Some(item_id.as_str());
+                    let kind = prompt_kind(&item);
+                    let questions = item.questions.clone().unwrap_or_default();
+                    let answers = item.answers.clone().unwrap_or_default();
+                    let item_error = self.user_inbox.item_errors.get(&item_id).cloned();
                     let live_approval = if is_open {
                         item.pending_approval.clone()
                     } else {
                         None
                     };
-                    let live_question = if is_open {
-                        item.pending_question.clone()
-                    } else {
-                        None
-                    };
-                    let has_live_inline = live_approval.is_some() || live_question.is_some();
                     let is_timed_out_history =
                         !is_open && is_timed_out_note(item.resolution_note.as_deref());
                     let expires_countdown = if is_open && live_approval.is_some() {
@@ -11107,28 +12158,45 @@ impl TiApp {
                                 .unwrap_or_else(|| item.space_id.clone())
                         });
                     let ts_label = format_comms_timestamp(&item.created_at);
-                    let meta_line = format!("{space_label} · {} · {ts_label}", kind_label(&item.kind));
+                    let meta_line = format!("{space_label} · {} · {ts_label}", kind.badge(&item));
                     let summary_md = item.summary.clone();
                     let link_opt = item.link.clone().filter(|l| !l.trim().is_empty());
                     let resolution_note =
                         item.resolution_note.clone().filter(|n| !n.trim().is_empty());
                     let status_text = status_label(&item.status);
-
-                    let id_done = item_id.clone();
-                    let id_note_toggle = item_id.clone();
-                    let id_note_save = item_id.clone();
-                    let id_dismiss = item_id.clone();
-                    let id_reopen = item_id.clone();
+                    let is_focused = is_open
+                        && self.user_inbox.focused_item_id.as_deref() == Some(item_id.as_str());
                     let card_border_color: gpui::Hsla = if live_approval.is_some() {
                         rgb(0xd29922).into()
-                    } else if live_question.is_some() {
+                    } else if is_focused {
                         theme.primary
                     } else {
                         theme.border
                     };
+                    let id_focus = item_id.clone();
+                    let actions_el = self.render_user_inbox_card_actions(
+                        &item,
+                        kind,
+                        &questions,
+                        &answers,
+                        is_busy,
+                        is_submitting,
+                        item_error,
+                        link_opt,
+                        expires_countdown.as_deref() == Some("Timed out"),
+                        cx,
+                    );
 
                     div()
                         .id(SharedString::from(format!("user-inbox-card-{item_id}")))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.user_inbox.focused_item_id = Some(id_focus.clone());
+                                this.focus_inbox_keys_unless_typing(window, cx);
+                                cx.notify();
+                            }),
+                        )
                         .p_4()
                         .rounded_lg()
                         .bg(theme.sidebar)
@@ -11219,7 +12287,7 @@ impl TiApp {
                                 .text_color(theme.foreground)
                                 .child(item.title.clone()),
                         )
-                        .when(!has_live_inline && !summary_md.trim().is_empty(), |el| {
+                        .when(!summary_md.trim().is_empty(), |el| {
                             el.child(
                                 div()
                                     .text_xs()
@@ -11249,13 +12317,6 @@ impl TiApp {
                             let countdown_is_expired =
                                 expires_countdown.as_deref() == Some("Timed out");
                             let toggle_id = item_id.clone();
-                            let id_allow = item_id.clone();
-                            let req_allow = req.id.clone();
-                            let id_session = item_id.clone();
-                            let req_session = req.id.clone();
-                            let id_deny = item_id.clone();
-                            let req_deny = req.id.clone();
-                            let session_url = format!("horsie://session/{}", req.session_id);
                             let reason_text = req.reason.clone();
                             let show_reason = !reason_text.trim().is_empty();
 
@@ -11415,368 +12476,44 @@ impl TiApp {
                                                     )
                                                 }),
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .pt_1()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .flex_wrap()
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "user-inbox-approve-once-{item_id}"
-                                                        )))
-                                                        .primary()
-                                                        .small()
-                                                        .label(if is_submitting {
-                                                            "Submitting…"
-                                                        } else {
-                                                            "Allow"
-                                                        })
-                                                        .disabled(is_submitting)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.submit_user_inbox_approval(
-                                                                    id_allow.clone(),
-                                                                    req_allow.clone(),
-                                                                    ApprovalDecision::AllowOnce,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "user-inbox-approve-session-{item_id}"
-                                                        )))
-                                                        .outline()
-                                                        .small()
-                                                        .label("Allow for session")
-                                                        .disabled(is_submitting)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.submit_user_inbox_approval(
-                                                                    id_session.clone(),
-                                                                    req_session.clone(),
-                                                                    ApprovalDecision::AllowForSession,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "user-inbox-deny-{item_id}"
-                                                        )))
-                                                        .danger()
-                                                        .small()
-                                                        .label("Deny")
-                                                        .disabled(is_submitting)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.submit_user_inbox_approval(
-                                                                    id_deny.clone(),
-                                                                    req_deny.clone(),
-                                                                    ApprovalDecision::Deny(
-                                                                        "User denied tool execution"
-                                                                            .to_string(),
-                                                                    ),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-open-session-appr-{item_id}"
-                                                )))
-                                                .ghost()
-                                                .small()
-                                                .label("Open session")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.handle_ti_link_url(
-                                                            &session_url,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                            ),
-                                    ),
+                                    }),
                             )
                         })
-                        .when_some(live_question, |el, q| {
-                            let allow_multiple = q.allow_multiple;
-                            let show_freeform = q.allow_freeform || q.options.is_empty();
-                            let is_active_freeform =
-                                active_question_item_id.as_deref() == Some(item_id.as_str());
-                            let selected_set = self
-                                .user_inbox
-                                .selected_question_options
-                                .get(&item_id)
-                                .cloned()
-                                .unwrap_or_default();
-                            let saved_draft = self.user_inbox.question_draft(&item_id).to_string();
-                            let has_answer =
-                                !selected_set.is_empty() || !saved_draft.trim().is_empty();
-                            let hint = if !q.options.is_empty() && allow_multiple {
-                                "Select one or more"
-                            } else if !q.options.is_empty() {
-                                "Select one"
-                            } else {
-                                "Type a response"
-                            };
-                            let id_submit = item_id.clone();
-                            let req_submit = q.id.clone();
-                            let id_decline = item_id.clone();
-                            let req_decline = q.id.clone();
-                            let id_activate = item_id.clone();
-                            let session_url = format!("horsie://session/{}", q.session_id);
-
-                            el.child(
-                                div()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(theme.background)
-                                    .border_1()
-                                    .border_color(theme.primary.opacity(0.45))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme.foreground)
-                                                    .child("Question"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(hint),
-                                            ),
-                                    )
-                                    .when(!q.prompt.trim().is_empty(), |el| {
-                                        el.child(
+                        // Resolved: answers collapsed to the choice.
+                        .when(!is_open && kind != PromptKind::Legacy, |el| {
+                            el.children(questions.iter().filter_map(|q| {
+                                let a = saved_answer(&answers, &q.id)?;
+                                Some(
+                                    div()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .text_xs()
+                                        .child(
+                                            Icon::new(IconName::CircleCheck)
+                                                .xsmall()
+                                                .text_color(rgb(0x3fb950)),
+                                        )
+                                        .child(
                                             div()
-                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(q.prompt.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
-                                                .child(self.markdown_view(
-                                                    SharedString::from(format!(
-                                                        "user-inbox-q-prompt-{item_id}"
-                                                    )),
-                                                    SharedString::from(q.prompt.clone()),
-                                                    cx,
-                                                )),
-                                        )
-                                    })
-                                    .when(!q.options.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_1p5()
-                                                .children(q.options.iter().enumerate().map(
-                                                    |(idx, opt)| {
-                                                        let selected =
-                                                            selected_set.contains(&opt.id);
-                                                        let opt_id = opt.id.clone();
-                                                        let opt_label = opt.label.clone();
-                                                        let opt_desc = opt.description.clone();
-                                                        let click_item_id = item_id.clone();
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "user-inbox-qopt-{item_id}-{idx}-{}",
-                                                                opt.id
-                                                            )))
-                                                            .px_2p5()
-                                                            .py_1p5()
-                                                            .rounded_md()
-                                                            .cursor_pointer()
-                                                            .bg(if selected {
-                                                                theme.primary.opacity(0.15)
-                                                            } else {
-                                                                theme.secondary
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if selected {
-                                                                theme.primary
-                                                            } else {
-                                                                theme.border
-                                                            })
-                                                            .hover(|s| {
-                                                                s.border_color(theme.primary)
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.user_inbox
-                                                                        .click_question_option(
-                                                                            &click_item_id,
-                                                                            &opt_id,
-                                                                            allow_multiple,
-                                                                        );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_0p5()
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(theme.foreground)
-                                                                    .child(opt_label),
-                                                            )
-                                                            .when_some(opt_desc, |d, desc| {
-                                                                d.child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            theme.muted_foreground,
-                                                                        )
-                                                                        .child(desc),
-                                                                )
-                                                            })
-                                                    },
-                                                )),
-                                        )
-                                    })
-                                    .when(show_freeform, |el| {
-                                        if is_active_freeform {
-                                            el.child(
-                                                Input::new(&self.user_inbox_question_input).small(),
-                                            )
-                                        } else {
-                                            let preview = if saved_draft.trim().is_empty() {
-                                                "Type a custom response...".to_string()
-                                            } else {
-                                                saved_draft
-                                            };
-                                            el.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "user-inbox-q-input-activate-{id_activate}"
-                                                    )))
-                                                    .px_2p5()
-                                                    .py_1p5()
-                                                    .rounded_md()
-                                                    .bg(theme.secondary)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.border_color(theme.primary))
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.activate_user_inbox_question_input(
-                                                                id_activate.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(preview),
-                                            )
-                                        }
-                                    })
-                                    .child(
-                                        div()
-                                            .pt_1()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "user-inbox-q-submit-{item_id}"
-                                                        )))
-                                                        .primary()
-                                                        .small()
-                                                        .label(if is_submitting {
-                                                            "Submitting…"
-                                                        } else {
-                                                            "Submit"
-                                                        })
-                                                        .disabled(is_submitting || !has_answer)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.submit_user_inbox_question(
-                                                                    id_submit.clone(),
-                                                                    req_submit.clone(),
-                                                                    false,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "user-inbox-q-decline-{item_id}"
-                                                        )))
-                                                        .ghost()
-                                                        .small()
-                                                        .label("Decline")
-                                                        .disabled(is_submitting)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.submit_user_inbox_question(
-                                                                    id_decline.clone(),
-                                                                    req_decline.clone(),
-                                                                    true,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-open-session-q-{item_id}"
-                                                )))
-                                                .ghost()
-                                                .small()
-                                                .label("Open session")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.handle_ti_link_url(
-                                                            &session_url,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                            ),
-                                    ),
-                            )
+                                                .child(answer_summary(a)),
+                                        ),
+                                )
+                            }))
                         })
                         .when_some(resolution_note, |el, note| {
                             if is_timed_out_history {
@@ -11796,172 +12533,21 @@ impl TiApp {
                                 )
                             }
                         })
-                        .when(is_open && is_note_open, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.user_inbox_note_input).small()),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "user-inbox-note-save-{id_note_save}"
-                                        )))
-                                        .primary()
-                                        .small()
-                                        .label("Save & Done")
-                                        .disabled(is_busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let note =
-                                                this.user_inbox.peek_note_submission(&id_note_save);
-                                            if this.resolve_user_inbox_item(
-                                                id_note_save.clone(),
-                                                "done",
-                                                note,
-                                                cx,
-                                            ) {
-                                                this.user_inbox_note_input.update(cx, |state, cx| {
-                                                    state.set_value("", window, cx)
-                                                });
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "user-inbox-note-cancel-{item_id}"
-                                        )))
-                                        .ghost()
-                                        .small()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.cancel_user_inbox_note_editor(window, cx);
-                                        })),
-                                    ),
-                            )
-                        })
-                        .when(!has_live_inline, |el| {
-                            el.child(
-                                div()
-                                    .pt_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(div().flex().items_center().gap_2().when_some(
-                                        link_opt,
-                                        |el, url| {
-                                            let label = link_button_label(&url);
-                                            el.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "user-inbox-link-{item_id}"
-                                                )))
-                                                .outline()
-                                                .small()
-                                                .label(label)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.handle_ti_link_url(&url, window, cx);
-                                                })),
-                                            )
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .when(is_open, |el| {
-                                                el.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "user-inbox-dismiss-{id_dismiss}"
-                                                    )))
-                                                    .ghost()
-                                                    .small()
-                                                    .label("Dismiss")
-                                                    .disabled(is_busy)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let note = this
-                                                            .user_inbox
-                                                            .peek_note_submission(&id_dismiss);
-                                                        this.resolve_user_inbox_item(
-                                                            id_dismiss.clone(),
-                                                            "dismissed",
-                                                            note,
-                                                            cx,
-                                                        );
-                                                    })),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "user-inbox-add-note-{id_note_toggle}"
-                                                    )))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(gpui_kit::assets::IconName::Pencil)
-                                                    .tooltip("Add note & Done")
-                                                    .disabled(is_busy)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_user_inbox_note_editor(
-                                                                id_note_toggle.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "user-inbox-done-{id_done}"
-                                                    )))
-                                                    .primary()
-                                                    .small()
-                                                    .label("Done")
-                                                    .disabled(is_busy)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let note = this
-                                                            .user_inbox
-                                                            .peek_note_submission(&id_done);
-                                                        this.resolve_user_inbox_item(
-                                                            id_done.clone(),
-                                                            "done",
-                                                            note,
-                                                            cx,
-                                                        );
-                                                    })),
-                                                )
-                                            })
-                                            .when(!is_open, |el| {
-                                                el.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "user-inbox-reopen-{id_reopen}"
-                                                    )))
-                                                    .outline()
-                                                    .small()
-                                                    .label("Reopen")
-                                                    .disabled(is_busy)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.reopen_user_inbox_item(
-                                                            id_reopen.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                                )
-                                            }),
-                                    ),
-                            )
-                        })
+                        .child(actions_el)
                         .into_any_element()
                 })
                 .collect();
 
+            let notice = self.user_inbox.notice.clone();
+            let offline = self.user_inbox_offline();
             div()
                 .id("user-inbox-scroll")
+                .track_focus(&self.user_inbox_focus)
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if this.handle_user_inbox_key(None, event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -11975,6 +12561,49 @@ impl TiApp {
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .when(offline, |el| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(0xd29922))
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child("Not connected to the server. Answers are disabled until it reconnects."),
+                            )
+                        })
+                        .when_some(notice, |el, text| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.6))
+                                    .bg(theme.secondary)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(text),
+                                    )
+                                    .child(
+                                        Button::new("user-inbox-notice-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.user_inbox.notice = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
                         .when_some(error_msg, |el, err| {
                             el.child(
                                 div()
@@ -16109,26 +16738,49 @@ impl TiApp {
         let generation = self.server_generation.current();
         let req_id = req.id.clone();
         let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
-        let (tx, mut rx) = futures_mpsc::unbounded::<Result<(), String>>();
+        let (tx, mut rx) = futures_mpsc::unbounded::<Result<bool, String>>();
         self.runtime.spawn(async move {
             let res = client
                 .submit_approval_decision(&req_id, &payload)
                 .await
-                .map(|_| ())
+                .map(|resp| resp.delivered)
                 .map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
         });
         let sid = session_id.to_string();
         cx.spawn(async move |this, cx| {
-            if let Some(Err(err)) = rx.next().await {
-                let _ = this.update(cx, |app, cx| {
-                    if !app.server_generation.is_current(generation) {
-                        return;
-                    }
-                    tracing::warn!(request_id = %req.id, error = %err, "submit_approval_decision failed");
-                    app.restore_failed_approval(&sid, req, err);
-                    cx.notify();
-                });
+            match rx.next().await {
+                Some(Err(err)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.server_generation.is_current(generation) {
+                            return;
+                        }
+                        tracing::warn!(request_id = %req.id, error = %err, "submit_approval_decision failed");
+                        app.restore_failed_approval(&sid, req, err);
+                        cx.notify();
+                    });
+                }
+                // Not delivered: the prompt was already answered (e.g. from the inbox or
+                // another device). Same message as web's 409; the card stays closed.
+                Some(Ok(false)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.server_generation.is_current(generation) {
+                            return;
+                        }
+                        // Unbinds the note input (its stale text is never read back, and
+                        // the next binding overwrites it) and drops this session's forms.
+                        let notice = app.user_inbox.on_approval_not_delivered(&sid);
+                        app.session_runs
+                            .entry(sid.clone())
+                            .or_default()
+                            .notices
+                            .push((notice, true));
+                        // The approval's inbox item changed too.
+                        app.refresh_user_inbox(cx);
+                        cx.notify();
+                    });
+                }
+                _ => {}
             }
         })
         .detach();
@@ -30828,9 +31480,20 @@ impl TiApp {
                         .and_then(|r| r.pending_approval.clone())
                 }),
                 |el, req| {
-                    let sid_allow = req.session_id.clone();
-                    let sid_session = req.session_id.clone();
-                    let sid_deny = req.session_id.clone();
+                    // Same question form as the For Me card (keys 1–6, Enter once focused).
+                    let target = FormTarget::ChatApproval(req.session_id.clone(), req.id.clone());
+                    let approval_form = self.render_question_form(
+                        target.clone(),
+                        PromptKind::Approval,
+                        &[approval_question()],
+                        &[],
+                        self.server_client.is_none(),
+                        false,
+                        None,
+                        Vec::new(),
+                        cx,
+                    );
+                    let key_target = target.clone();
                     let args_preview = if req.tool_name == "bash" {
                         req.arguments
                             .get("command")
@@ -30861,6 +31524,26 @@ impl TiApp {
                             .pt_2()
                             .child(
                                 div()
+                                    .id("chat-approval-card")
+                                    .track_focus(&self.user_inbox_focus)
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.focus_inbox_keys_unless_typing(window, cx);
+                                        }),
+                                    )
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if this.handle_user_inbox_key(
+                                                Some(key_target.clone()),
+                                                event,
+                                                window,
+                                                cx,
+                                            ) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .p_3()
                                     .rounded_lg()
                                     .bg(theme.secondary)
@@ -30910,60 +31593,7 @@ impl TiApp {
                                             .text_color(theme.foreground)
                                             .child(args_preview),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("approval-allow-once")
-                                                    .primary()
-                                                    .xsmall()
-                                                    .label("Allow")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.submit_approval(
-                                                                &sid_allow,
-                                                                ApprovalDecision::AllowOnce,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("approval-allow-session")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Allow for Session")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.submit_approval(
-                                                                &sid_session,
-                                                                ApprovalDecision::AllowForSession,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("approval-deny")
-                                                    .danger()
-                                                    .xsmall()
-                                                    .label("Deny")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.submit_approval(
-                                                                &sid_deny,
-                                                                ApprovalDecision::Deny(
-                                                                    "User denied tool execution"
-                                                                        .to_string(),
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
+                                    .child(approval_form),
                             ),
                     )
                 },

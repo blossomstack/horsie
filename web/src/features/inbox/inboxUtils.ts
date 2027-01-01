@@ -137,22 +137,6 @@ export function upsertInboxItem(
   return next;
 }
 
-/**
- * Pure helper for preserving per-item note drafts across modal closes and failed submits.
- * Only clears the draft when `succeeded` is true.
- */
-export function applyNoteSubmissionResult(
-  drafts: Record<string, string>,
-  itemId: string,
-  succeeded: boolean,
-): Record<string, string> {
-  if (!succeeded) return drafts;
-  if (!(itemId in drafts)) return drafts;
-  const next = { ...drafts };
-  delete next[itemId];
-  return next;
-}
-
 export function linkButtonLabel(link: string): string {
   const trimmed = link.trim();
   if (/^(horsie|ti):\/\/page\//i.test(trimmed)) return "Open Page";

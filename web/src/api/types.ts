@@ -365,6 +365,44 @@ export interface UserInboxItem {
   pendingApproval?: ApprovalRequest;
   pendingQuestion?: QuestionRequest;
   expiresAt?: string;
+  /** v2: `Question` (incl. legacy, approvals, `ask_user`) or `Fyi`. Absent on pre-v2 servers. */
+  itemType?: UserInboxItemType;
+  questions?: UserInboxQuestion[];
+  /** Saved answers (partial while `Open`). */
+  answers?: UserInboxAnswer[];
+  /** `true` for pre-v2 items: one computed `status` question (Done / Not now). */
+  legacy?: boolean;
+}
+
+export type UserInboxItemType = "Fyi" | "Question";
+
+export interface UserInboxQuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface UserInboxQuestion {
+  id: string;
+  prompt: string;
+  options: UserInboxQuestionOption[];
+  multi: boolean;
+  allowOther: boolean;
+  defaultOptionIds?: string[];
+}
+
+export interface UserInboxAnswer {
+  questionId: string;
+  optionIds: string[];
+  optionLabels: string[];
+  otherText?: string;
+  answeredAt?: string;
+}
+
+export interface UserInboxAnswerInput {
+  questionId: string;
+  optionIds: string[];
+  otherText?: string;
 }
 
 export interface UserInboxListResponse {

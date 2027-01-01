@@ -39,7 +39,10 @@ use horsie_api::pages::{
     SubmitPageRequest, SubmitPageResponse,
 };
 use horsie_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
-use horsie_api::user_inbox::{ResolveUserInboxItemRequest, UserInboxItem, UserInboxListResponse};
+use horsie_api::user_inbox::{
+    AcknowledgeUserInboxItemRequest, AnswerUserInboxItemRequest, ResolveUserInboxItemRequest,
+    UserInboxItem, UserInboxListResponse,
+};
 use horsie_api::sessions::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, ForkSessionRequest,
     InterruptSessionResponse, MessageListResponse, SendMessageRequest, SendMessageResponse,
@@ -887,6 +890,26 @@ impl TiClient {
 
     pub async fn reopen_user_inbox_item(&self, id: &str) -> ClientResult<UserInboxItem> {
         self.post_empty(&["user-inbox", id, "reopen"]).await
+    }
+
+    /// Saves answers to one or more questions (partial answers are kept; the item is `Done`
+    /// once every question is answered). A 409 means the system prompt is no longer pending.
+    pub async fn answer_user_inbox_item(
+        &self,
+        id: &str,
+        req: &AnswerUserInboxItemRequest,
+    ) -> ClientResult<UserInboxItem> {
+        self.post_json(&["user-inbox", id, "answer"], req).await
+    }
+
+    /// "Got it" for `Fyi` items.
+    pub async fn acknowledge_user_inbox_item(
+        &self,
+        id: &str,
+        note: Option<&str>,
+    ) -> ClientResult<UserInboxItem> {
+        let req = AcknowledgeUserInboxItemRequest::new(note.map(str::to_string));
+        self.post_json(&["user-inbox", id, "acknowledge"], &req).await
     }
 
     // -------------------------------------------------------------------------
