@@ -169,6 +169,9 @@ export function KanbanFilterBar({
   const handleOpenSuggestionsClick = () => {
     const input = inputRef.current;
     if (input) {
+      if (document.activeElement !== input) {
+        suppressNextFocusOpenRef.current = true;
+      }
       input.focus();
       setCursorPos(input.selectionStart ?? input.value.length);
     }
@@ -190,6 +193,7 @@ export function KanbanFilterBar({
       <div ref={containerRef} className="relative flex min-w-0 flex-1 items-center">
         <button
           type="button"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={handleOpenSuggestionsClick}
           aria-label="Show filter suggestions"
           title="Filter suggestions"

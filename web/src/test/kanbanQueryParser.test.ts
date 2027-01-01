@@ -226,6 +226,8 @@ describe("queryParser: token helpers & autocomplete", () => {
     expect(toggleQueryToken("label:bug", "is:open")).toBe("label:bug is:open");
     expect(toggleQueryToken("is:open label:bug", "is:open")).toBe("label:bug");
     expect(toggleQueryToken("label:bug is:open", "is:open")).toBe("label:bug");
+    expect(toggleQueryToken("is:open label:bug is:open", "is:open")).toBe("label:bug");
+    expect(toggleQueryToken("is:open IS:OPEN", "is:open")).toBe("");
   });
 
   it("suggests top-level qualifiers on empty input or qualifier prefix", () => {

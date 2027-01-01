@@ -337,13 +337,18 @@ export function hasQueryToken(query: string, token: string): boolean {
 export function toggleQueryToken(query: string, token: string): string {
   const target = token.trim().toLowerCase();
   const spans = tokenizeQuery(query);
-  const existing = spans.find((span) => span.raw.toLowerCase() === target);
-  if (existing) {
-    const before = query.slice(0, existing.start).trimEnd();
-    const after = query.slice(existing.end).trimStart();
-    if (!before) return after;
-    if (!after) return before;
-    return `${before} ${after}`;
+  const matching = spans.filter((span) => span.raw.toLowerCase() === target);
+  if (matching.length > 0) {
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const span of matching) {
+      const segment = query.slice(cursor, span.start).trim();
+      if (segment) parts.push(segment);
+      cursor = span.end;
+    }
+    const tail = query.slice(cursor).trim();
+    if (tail) parts.push(tail);
+    return parts.join(" ");
   }
   const trimmed = query.trim();
   return trimmed ? `${trimmed} ${token}` : token;

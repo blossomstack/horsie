@@ -150,4 +150,25 @@ describe("KanbanFilterBar", () => {
     expect(input.value).toBe("");
     expect(document.activeElement).toBe(input);
   });
+
+  it("toggles the suggestions popover open and closed via the filter button", () => {
+    render(<Harness />);
+    const input = screen.getByLabelText("Search issues") as HTMLInputElement;
+    const toggleBtn = screen.getByRole("button", { name: "Show filter suggestions" });
+
+    // Initially closed and unfocused
+    expect(screen.queryByTestId("kanban-filter-autocomplete")).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(input);
+
+    // First click focuses input and opens suggestions popover
+    fireEvent.mouseDown(toggleBtn);
+    fireEvent.click(toggleBtn);
+    expect(document.activeElement).toBe(input);
+    expect(screen.getByTestId("kanban-filter-autocomplete")).toBeInTheDocument();
+
+    // Second click closes suggestions popover
+    fireEvent.mouseDown(toggleBtn);
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByTestId("kanban-filter-autocomplete")).not.toBeInTheDocument();
+  });
 });
