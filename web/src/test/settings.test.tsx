@@ -16,6 +16,8 @@ import {
   hasRealProvider,
   mergeModels,
   normalizeExternalAgents,
+  parseArchiveRetentionDays,
+  parseMaxSubagentsPerSession,
   resolveSettingsTab,
   toUsageBars,
   wizardChoiceToTarget,
@@ -69,26 +71,24 @@ describe("settings routes", () => {
 });
 
 describe("advanced settings draft", () => {
-  it("returns null when unchanged and a minimal patch otherwise", () => {
+  it("returns null when unchanged and a minimal patch otherwise (preserving timeoutSecs)", () => {
     const draft = createAdvancedDraft(SETTINGS);
     expect(buildAdvancedUpdate(SETTINGS, draft)).toBeNull();
-    expect(
-      buildAdvancedUpdate(SETTINGS, { ...draft, maxSubagentsPerSession: "8", titleModelId: "m" }),
-    ).toEqual({ maxSubagentsPerSession: 8, titleModel: { providerId: undefined, modelId: "m" } });
-    expect(buildAdvancedUpdate(SETTINGS, { ...draft, classifierTimeoutSecs: "20" })).toEqual({
-      classifier: { providerId: "anthropic", modelId: "claude-haiku", timeoutSecs: 20 },
+    expect(buildAdvancedUpdate(SETTINGS, { ...draft, titleModelId: "m" })).toEqual({
+      titleModel: { providerId: undefined, modelId: "m" },
+    });
+    expect(buildAdvancedUpdate(SETTINGS, { ...draft, classifierModelId: "claude-sonnet" })).toEqual({
+      classifier: { providerId: "anthropic", modelId: "claude-sonnet", timeoutSecs: 10 },
     });
   });
 
-  it("rejects invalid numbers", () => {
-    const draft = createAdvancedDraft(SETTINGS);
-    expect(() => buildAdvancedUpdate(SETTINGS, { ...draft, archiveRetentionDays: "abc" })).toThrow(
-      /whole number/,
-    );
-    expect(() => buildAdvancedUpdate(SETTINGS, { ...draft, archiveRetentionDays: "0" })).toThrow(
-      /at least 1/,
-    );
-    expect(() => buildAdvancedUpdate(SETTINGS, { ...draft, classifierTimeoutSecs: "0" })).toThrow();
+  it("validates archive retention (>= 1) and max subagents (>= 0, where 0 disables)", () => {
+    expect(parseArchiveRetentionDays("30")).toBe(30);
+    expect(() => parseArchiveRetentionDays("abc")).toThrow(/whole number/);
+    expect(() => parseArchiveRetentionDays("0")).toThrow(/at least 1/);
+    expect(parseMaxSubagentsPerSession("0")).toBe(0);
+    expect(parseMaxSubagentsPerSession("8")).toBe(8);
+    expect(() => parseMaxSubagentsPerSession("-1")).toThrow(/whole number/);
   });
 });
 
@@ -202,8 +202,30 @@ interface MockSpace {
   computerControlAllowedApps: string[];
 }
 
-function makeFetch(patches: unknown[], initialSpaces: MockSpace[] = []) {
+const TEST_BOT = {
+  id: "bot-1",
+  spaceId: "sp-1",
+  sessionId: "sess-bot-1",
+  name: "Maintainer",
+  icon: "🤖",
+  thinkingLevel: "Medium" as const,
+  botDir: "/tmp/bot-1",
+  autoCompactThreshold: 1000,
+  paused: false,
+  workingHours: { enabled: false, startAt: "09:00", endAt: "18:00", days: [1, 2, 3, 4, 5] },
+  createdAt: "2026-01-01T00:00:00Z",
+  updatedAt: "2026-01-01T00:00:00Z",
+};
+
+interface MockCalls {
+  patches: unknown[];
+  botPatches: unknown[];
+  compacts: Array<{ url: string; body: unknown }>;
+}
+
+function makeFetch(calls: MockCalls, initialSpaces: MockSpace[] = []) {
   const spacesList: MockSpace[] = initialSpaces.map((s) => ({ ...s }));
+  let currentBot = { ...TEST_BOT };
   return vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
     const json = (data: unknown, status = 200) =>
@@ -229,7 +251,18 @@ function makeFetch(patches: unknown[], initialSpaces: MockSpace[] = []) {
       }
       return json({ spaces: spacesList });
     }
-    if (url.endsWith("/api/v1/bots")) return json({ bots: [] });
+    if (url.endsWith("/api/v1/bots")) return json({ bots: [currentBot] });
+    if (url.endsWith(`/api/v1/bots/${TEST_BOT.id}`) && init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body));
+      calls.botPatches.push(body);
+      currentBot = { ...currentBot, ...body };
+      return json(currentBot);
+    }
+    if (url.endsWith(`/api/v1/sessions/${TEST_BOT.sessionId}/compact`) && init?.method === "POST") {
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      calls.compacts.push({ url, body });
+      return json({ compactedCount: 12 });
+    }
     if (url.endsWith("/api/v1/sessions")) return json({ sessions: [] });
     if (url.includes("/api/v1/user-inbox")) return json({ openCount: 0, items: [] });
     if (url.endsWith("/api/v1/providers")) {
@@ -238,7 +271,7 @@ function makeFetch(patches: unknown[], initialSpaces: MockSpace[] = []) {
     if (url.endsWith("/api/v1/settings")) {
       if (init?.method === "PATCH") {
         const body = JSON.parse(String(init.body));
-        patches.push(body);
+        calls.patches.push(body);
         return json({ ...SETTINGS, ...body });
       }
       return json(SETTINGS);
@@ -278,14 +311,14 @@ function makeFetch(patches: unknown[], initialSpaces: MockSpace[] = []) {
 
 let currentRoute: AppRoute = { kind: "horsie" };
 
-function RoutedSettings() {
+function RoutedSettings({ initialTab = "general" }: { initialTab?: "general" | "advanced" | "bots" }) {
   const { route, navigate } = useRouter();
   useEffect(() => {
     currentRoute = route;
   }, [route]);
   if (route.kind !== "settings") {
     return (
-      <button type="button" onClick={() => navigate({ kind: "settings", tab: "advanced" })}>
+      <button type="button" onClick={() => navigate({ kind: "settings", tab: initialTab })}>
         open settings
       </button>
     );
@@ -293,13 +326,17 @@ function RoutedSettings() {
   return <SettingsView spaceId={route.spaceId} tab={route.tab} />;
 }
 
-function renderSettings(patches: unknown[] = [], spaces: MockSpace[] = []) {
-  const client = new HorsieApiClient({ fetchImpl: makeFetch(patches, spaces) });
+function renderSettings(
+  calls: MockCalls = { patches: [], botPatches: [], compacts: [] },
+  initialTab: "general" | "advanced" | "bots" = "general",
+  spaces: MockSpace[] = [],
+) {
+  const client = new HorsieApiClient({ fetchImpl: makeFetch(calls, spaces) });
   return render(
     <ThemeProvider>
       <RouterProvider initialRoute={{ kind: "comms" }}>
         <AppStoreProvider client={client} stream={new HorsieEventStream()}>
-          <RoutedSettings />
+          <RoutedSettings initialTab={initialTab} />
         </AppStoreProvider>
       </RouterProvider>
     </ThemeProvider>,
@@ -322,16 +359,20 @@ describe("SettingsView", () => {
     vi.restoreAllMocks();
   });
 
-  it("switches tabs, saves Advanced settings, and Esc restores the previous view", async () => {
-    const patches: unknown[] = [];
-    renderSettings(patches);
+  it("switches tabs, saves General settings, and Esc restores the previous view", async () => {
+    const calls: MockCalls = { patches: [], botPatches: [], compacts: [] };
+    renderSettings(calls, "general");
     fireEvent.click(await screen.findByText("open settings"));
 
-    const maxInput = await screen.findByLabelText("Max Subagents per Session");
-    fireEvent.change(maxInput, { target: { value: "6" } });
+    const maxInput = await screen.findByLabelText("Max subagents per session");
+    // General tab matches Desktop: no Default Thinking Level or Tool Permission Mode
+    expect(screen.queryByLabelText("Default Thinking Level")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Tool Permission Mode")).not.toBeInTheDocument();
+
+    fireEvent.change(maxInput, { target: { value: "0" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
-    await waitFor(() => expect(patches).toEqual([{ maxSubagentsPerSession: 6 }]));
-    expect(await screen.findByText("Advanced settings saved")).toBeInTheDocument();
+    await waitFor(() => expect(calls.patches).toEqual([{ maxSubagentsPerSession: 0 }]));
+    expect(await screen.findByText("General settings saved.")).toBeInTheDocument();
 
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(within(nav).getByText("Stats"));
@@ -345,29 +386,95 @@ describe("SettingsView", () => {
   });
 
   it("shows validation errors without saving", async () => {
-    const patches: unknown[] = [];
-    renderSettings(patches);
+    const calls: MockCalls = { patches: [], botPatches: [], compacts: [] };
+    renderSettings(calls, "general");
     fireEvent.click(await screen.findByText("open settings"));
-    fireEvent.change(await screen.findByLabelText("Archive Retention (days)"), {
+    fireEvent.change(await screen.findByLabelText("Delete archived sessions after (days)"), {
       target: { value: "-1" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     expect(await screen.findByText(/whole number/)).toBeInTheDocument();
-    expect(patches).toEqual([]);
+    expect(calls.patches).toEqual([]);
+  });
+
+  it("aligns Classifier & Utility (Advanced) tab with Desktop", async () => {
+    renderSettings(undefined, "advanced");
+    fireEvent.click(await screen.findByText("open settings"));
+    expect(await screen.findByText("Auto Mode Safety Classifier")).toBeInTheDocument();
+    expect(screen.getByText("Title Generation Model")).toBeInTheDocument();
+    expect(screen.getByText("None (disables Auto mode)")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Timeout (seconds)")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Fleet maintainer instructions")).not.toBeInTheDocument();
+  });
+
+  it("omits Auto-Compact Threshold from Bot General and never sends it on save", async () => {
+    const calls: MockCalls = { patches: [], botPatches: [], compacts: [] };
+    renderSettings(calls, "bots");
+    fireEvent.click(await screen.findByText("open settings"));
+
+    const nameInput = await screen.findByLabelText("Bot Name");
+    expect(screen.queryByText(/Auto-Compact Threshold/i)).not.toBeInTheDocument();
+    expect(screen.getByText("Auto-compact enabled")).toBeInTheDocument();
+
+    // Save a name change and verify autoCompactThreshold is NOT in the PATCH payload.
+    fireEvent.change(nameInput, { target: { value: "Renamed Bot" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(calls.botPatches).toHaveLength(1));
+    expect(calls.botPatches[0]).not.toHaveProperty("autoCompactThreshold");
+    expect(calls.botPatches[0]).toMatchObject({ name: "Renamed Bot" });
+
+    // Compact now button triggers POST /sessions/:sessionId/compact
+    fireEvent.click(screen.getByRole("button", { name: /Compact now/i }));
+    await waitFor(() => expect(calls.compacts).toHaveLength(1));
+    expect(await screen.findByText("Compacted 12 older messages.")).toBeInTheDocument();
+  });
+
+  it("marks Working Hours dirty and rejects empty Start/End when enabled", async () => {
+    const calls: MockCalls = { patches: [], botPatches: [], compacts: [] };
+    renderSettings(calls, "bots");
+    fireEvent.click(await screen.findByText("open settings"));
+
+    await screen.findByLabelText("Bot Name");
+    // Enable Working Hours and save first so saved values are enabled with 09:00–18:00.
+    fireEvent.click(screen.getByRole("switch", { name: /Toggle working hours/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(calls.botPatches).toHaveLength(1));
+
+    // Clearing Start marks the form dirty and fails validation instead of silently saving "09:00".
+    const startInput = screen.getByLabelText("Start (local)") as HTMLInputElement;
+    fireEvent.change(startInput, { target: { value: "" } });
+    expect(startInput.value).toBe("");
+    const saveBtn = screen.getByRole("button", { name: "Save Changes" });
+    expect(saveBtn).toBeEnabled();
+    fireEvent.click(saveBtn);
+    expect(
+      await screen.findByRole("alert"),
+    ).toHaveTextContent(/Enter valid 24h HH:MM times for working hours\./);
+    expect(calls.botPatches).toHaveLength(1);
+
+    // Clearing End also fails validation.
+    fireEvent.change(startInput, { target: { value: "09:00" } });
+    const endInput = screen.getByLabelText("End (local)") as HTMLInputElement;
+    fireEvent.change(endInput, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(
+      await screen.findByRole("alert"),
+    ).toHaveTextContent(/Enter valid 24h HH:MM times for working hours\./);
+    expect(calls.botPatches).toHaveLength(1);
   });
 
   it("Back button restores the previous view", async () => {
-    renderSettings();
+    renderSettings(undefined, "general");
     fireEvent.click(await screen.findByText("open settings"));
-    await screen.findByLabelText("Max Subagents per Session");
+    await screen.findByLabelText("Max subagents per session");
     fireEvent.click(screen.getAllByRole("button", { name: /Back/ })[0]);
     await waitFor(() => expect(currentRoute).toEqual({ kind: "comms" }));
   });
 
   it("renders grouped Desktop-style sidebar sections and left-aligned content without mx-auto", async () => {
-    renderSettings();
+    renderSettings(undefined, "general");
     fireEvent.click(await screen.findByText("open settings"));
-    await screen.findByLabelText("Max Subagents per Session");
+    await screen.findByLabelText("Max subagents per session");
 
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     expect(within(nav).getByText("GENERAL")).toBeInTheDocument();
@@ -378,8 +485,8 @@ describe("SettingsView", () => {
     const content = screen.getByTestId("settings-content-container");
     expect(content.className).not.toContain("mx-auto");
 
-    fireEvent.click(within(nav).getByRole("button", { name: "General" }));
-    await waitFor(() => expect(currentRoute).toEqual({ kind: "settings", tab: "general" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Advanced" }));
+    await waitFor(() => expect(currentRoute).toEqual({ kind: "settings", tab: "advanced" }));
     expect(screen.getByTestId("settings-content-container").className).not.toContain("mx-auto");
   });
 
@@ -413,9 +520,9 @@ describe("SettingsView", () => {
         computerControlAllowedApps: [],
       },
     ];
-    renderSettings([], spaces);
+    renderSettings(undefined, "general", spaces);
     fireEvent.click(await screen.findByText("open settings"));
-    await screen.findByLabelText("Max Subagents per Session");
+    await screen.findByLabelText("Max subagents per session");
 
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(within(nav).getByRole("button", { name: "Spaces" }));

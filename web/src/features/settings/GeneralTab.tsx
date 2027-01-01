@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { LogOut, Monitor, Moon, Sparkles, Sun } from "lucide-react";
-import type { AgentTarget, PermissionMode, ProviderInfo, ThinkingLevel } from "../../api";
+import type { AgentTarget, ProviderInfo } from "../../api";
 import {
   updateSettings,
   type FullSettings,
@@ -14,17 +14,17 @@ import {
   type ThemePreference,
 } from "../../state";
 import { useReportDirty } from "./dirtyState";
+import { parseArchiveRetentionDays, parseMaxSubagentsPerSession } from "./settingsLogic";
 import {
   BTN_SECONDARY,
   FieldLabel,
   InlineBanner,
+  INPUT_CLASS,
   radioGroupKeyDown,
   SaveBar,
-  SELECT_CLASS,
   SettingsCard,
   SettingsPageHeader,
   TargetSelector,
-  THINKING_LEVELS,
   ToggleSwitch,
 } from "./shared";
 
@@ -32,13 +32,6 @@ const THEME_OPTIONS: Array<{ value: ThemePreference; label: string; icon: typeof
   { value: "light", label: "Light", icon: Sun },
   { value: "dark", label: "Dark", icon: Moon },
   { value: "system", label: "System", icon: Monitor },
-];
-
-const PERMISSION_MODES: Array<{ value: PermissionMode; label: string; description: string }> = [
-  { value: "Ask", label: "Ask", description: "Prompt before running sensitive tools" },
-  { value: "Auto", label: "Auto (Classifier)", description: "Auto-approve safe tool calls via classifier" },
-  { value: "Plan", label: "Plan", description: "Read-only planning mode" },
-  { value: "FullAuto", label: "Full Auto", description: "Approve all tool calls automatically" },
 ];
 
 /**
@@ -87,10 +80,14 @@ export function GeneralTab({
   const [defaultTarget, setDefaultTarget] = useState<AgentTarget | undefined>(
     settings.defaultTarget,
   );
-  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(settings.thinkingLevel);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>(settings.permissionMode);
   const [rootBotAutonomy, setRootBotAutonomy] = useState<"confirm" | "full">(
     settings.rootBotAutonomy === "full" ? "full" : "confirm",
+  );
+  const [archiveRetentionDays, setArchiveRetentionDays] = useState<string>(
+    String(settings.archiveRetentionDays),
+  );
+  const [maxSubagentsPerSession, setMaxSubagentsPerSession] = useState<string>(
+    String(settings.maxSubagentsPerSession),
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -103,29 +100,31 @@ export function GeneralTab({
   if (formSettings !== settings) {
     setFormSettings(settings);
     setDefaultTarget(settings.defaultTarget);
-    setThinkingLevel(settings.thinkingLevel);
-    setPermissionMode(settings.permissionMode);
     setRootBotAutonomy(settings.rootBotAutonomy === "full" ? "full" : "confirm");
+    setArchiveRetentionDays(String(settings.archiveRetentionDays));
+    setMaxSubagentsPerSession(String(settings.maxSubagentsPerSession));
   }
 
-  const dirty =
-    JSON.stringify(defaultTarget ?? null) !== JSON.stringify(settings.defaultTarget ?? null) ||
-    thinkingLevel !== settings.thinkingLevel ||
-    permissionMode !== settings.permissionMode ||
-    rootBotAutonomy !== (settings.rootBotAutonomy === "full" ? "full" : "confirm");
+  const baseAutonomy = settings.rootBotAutonomy === "full" ? "full" : "confirm";
+  const targetChanged =
+    JSON.stringify(defaultTarget ?? null) !== JSON.stringify(settings.defaultTarget ?? null);
+  const autonomyChanged = rootBotAutonomy !== baseAutonomy;
+  const retentionChanged = archiveRetentionDays !== String(settings.archiveRetentionDays);
+  const maxSubagentsChanged = maxSubagentsPerSession !== String(settings.maxSubagentsPerSession);
+  const dirty = targetChanged || autonomyChanged || retentionChanged || maxSubagentsChanged;
   useReportDirty(dirty);
 
   const handleRevert = () => {
     setDefaultTarget(settings.defaultTarget);
-    setThinkingLevel(settings.thinkingLevel);
-    setPermissionMode(settings.permissionMode);
-    setRootBotAutonomy(settings.rootBotAutonomy === "full" ? "full" : "confirm");
+    setRootBotAutonomy(baseAutonomy);
+    setArchiveRetentionDays(String(settings.archiveRetentionDays));
+    setMaxSubagentsPerSession(String(settings.maxSubagentsPerSession));
     setError(null);
     setSavedMsg(null);
   };
 
   const handleSave = async () => {
-    if (saving) return;
+    if (saving || !dirty) return;
     if (
       defaultTarget?.type === "Native" &&
       (!defaultTarget.value.providerId.trim() || !defaultTarget.value.modelId.trim())
@@ -133,16 +132,27 @@ export function GeneralTab({
       setError("Please specify a model ID for the selected Native provider.");
       return;
     }
+    const req: UpdateSettingsRequest = {};
+    try {
+      if (targetChanged) {
+        if (defaultTarget) req.defaultTarget = defaultTarget;
+        else req.clearDefaultTarget = true;
+      }
+      if (autonomyChanged) req.rootBotAutonomy = rootBotAutonomy;
+      if (retentionChanged) {
+        req.archiveRetentionDays = parseArchiveRetentionDays(archiveRetentionDays);
+      }
+      if (maxSubagentsChanged) {
+        req.maxSubagentsPerSession = parseMaxSubagentsPerSession(maxSubagentsPerSession);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Invalid input.");
+      return;
+    }
     setSaving(true);
     setError(null);
     setSavedMsg(null);
     try {
-      const req: UpdateSettingsRequest = {
-        thinkingLevel,
-        permissionMode,
-        rootBotAutonomy,
-        ...(defaultTarget ? { defaultTarget } : { clearDefaultTarget: true }),
-      };
       const updated = await updateSettings(api, req);
       onSettingsSaved(updated);
       setSavedMsg("General settings saved.");
@@ -157,12 +167,12 @@ export function GeneralTab({
     <div className="space-y-5">
       <SettingsPageHeader
         title="General"
-        description="Appearance, global default agent runtime, tool permissions, and root bot autonomy."
+        description="Default model, root bot autonomy, appearance, and session archive & subagent limits."
         actions={
           onOpenSetupWizard ? (
             <button type="button" onClick={onOpenSetupWizard} className={BTN_SECONDARY}>
               <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-              Setup Wizard
+              Run Setup Wizard
             </button>
           ) : undefined
         }
@@ -174,55 +184,19 @@ export function GeneralTab({
         <InlineBanner tone="success" message={savedMsg} onDismiss={() => setSavedMsg(null)} />
       )}
 
-      <AppearanceCard />
-
       <SettingsCard
-        title="Global Default Runtime & Model"
-        description="Used by new coding sessions and bots that do not specify a space or bot override."
+        title="Default Model"
+        description="For new sessions and bots in spaces without their own default. With none, a new session must name its model."
       >
-        <div className="space-y-4">
-          <TargetSelector
-            value={defaultTarget}
-            onChange={setDefaultTarget}
-            providers={providers}
-            externalAgents={settings.externalAgents}
-            allowInherit={true}
-            inheritLabel="Auto-detect available runtime"
-            idPrefix="global-default"
-          />
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <FieldLabel label="Default Thinking Level" htmlFor="global-thinking">
-              <select
-                id="global-thinking"
-                value={thinkingLevel}
-                onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
-                className={SELECT_CLASS}
-              >
-                {THINKING_LEVELS.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    {lvl}
-                  </option>
-                ))}
-              </select>
-            </FieldLabel>
-
-            <FieldLabel label="Tool Permission Mode" htmlFor="global-permission-mode">
-              <select
-                id="global-permission-mode"
-                value={permissionMode}
-                onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}
-                className={SELECT_CLASS}
-              >
-                {PERMISSION_MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label} — {m.description}
-                  </option>
-                ))}
-              </select>
-            </FieldLabel>
-          </div>
-        </div>
+        <TargetSelector
+          value={defaultTarget}
+          onChange={setDefaultTarget}
+          providers={providers}
+          externalAgents={settings.externalAgents}
+          allowInherit={true}
+          inheritLabel="None"
+          idPrefix="global-default"
+        />
       </SettingsCard>
 
       <SettingsCard
@@ -232,11 +206,11 @@ export function GeneralTab({
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
-              Full autonomy mode (<code className="text-[0.75rem]">root_bot_autonomy</code>)
+              {rootBotAutonomy === "full" ? "Full Control" : "Confirm (Default)"}
             </div>
             <p className="text-[0.75rem] text-[var(--text-secondary)]">
               {rootBotAutonomy === "full"
-                ? "Full autonomy: Horsie can create spaces, configure bots, and manage fleet settings without asking for confirmation first."
+                ? "Full control: Horsie can create spaces, configure bots, and manage fleet settings without asking for confirmation first."
                 : "Confirm first (recommended): Horsie will ask for your confirmation before making sensitive fleet or space-level changes."}
             </p>
           </div>
@@ -246,6 +220,39 @@ export function GeneralTab({
             onChange={(checked) => setRootBotAutonomy(checked ? "full" : "confirm")}
             ariaLabel="Toggle full autonomy for root bot"
           />
+        </div>
+      </SettingsCard>
+
+      <AppearanceCard />
+
+      <SettingsCard title="Session Archive & Subagents">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <FieldLabel
+            label="Delete archived sessions after (days)"
+            hint="Archived sessions older than this are deleted."
+            htmlFor="archive-retention"
+          >
+            <input
+              id="archive-retention"
+              inputMode="numeric"
+              className={INPUT_CLASS}
+              value={archiveRetentionDays}
+              onChange={(e) => setArchiveRetentionDays(e.target.value)}
+            />
+          </FieldLabel>
+          <FieldLabel
+            label="Max subagents per session"
+            hint="0 disables subagents."
+            htmlFor="max-subagents"
+          >
+            <input
+              id="max-subagents"
+              inputMode="numeric"
+              className={INPUT_CLASS}
+              value={maxSubagentsPerSession}
+              onChange={(e) => setMaxSubagentsPerSession(e.target.value)}
+            />
+          </FieldLabel>
         </div>
       </SettingsCard>
 

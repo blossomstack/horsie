@@ -27,7 +27,7 @@ export interface SettingsNavGroupMeta {
 }
 
 export const SETTINGS_TAB_META: SettingsTabMeta[] = [
-  { id: "general", label: "General", description: "Theme, defaults, and Horsie autonomy" },
+  { id: "general", label: "General", description: "Default model, autonomy, appearance, and limits" },
   { id: "spaces", label: "Spaces", description: "Workspaces, tags, defaults, permissions" },
   { id: "bots", label: "Bots", description: "Maintainers, instructions, memory, schedules" },
   { id: "providers", label: "Native Providers", description: "API keys and models" },
@@ -36,7 +36,7 @@ export const SETTINGS_TAB_META: SettingsTabMeta[] = [
     label: "External Agents",
     description: "Claude Code, Pi Agent, Antigravity",
   },
-  { id: "advanced", label: "Advanced", description: "Classifier, utility model, limits" },
+  { id: "advanced", label: "Advanced", description: "Safety classifier and utility models" },
   { id: "stats", label: "Stats", description: "Usage, cost, and token breakdowns" },
 ];
 
@@ -161,33 +161,9 @@ export function mergeModels(curated: string[], discovered: string[]): string[] {
   return out;
 }
 
-// ---- Advanced ----
+// ---- General limits & Advanced (Classifier & Utility) ----
 
-export interface AdvancedDraft {
-  classifierProviderId: string;
-  classifierModelId: string;
-  classifierTimeoutSecs: string;
-  titleProviderId: string;
-  titleModelId: string;
-  archiveRetentionDays: string;
-  maxSubagentsPerSession: string;
-  fleetMaintainerInstructionsMd: string;
-}
-
-export function createAdvancedDraft(settings: FullSettings): AdvancedDraft {
-  return {
-    classifierProviderId: settings.classifier.providerId ?? "",
-    classifierModelId: settings.classifier.modelId ?? "",
-    classifierTimeoutSecs: String(settings.classifier.timeoutSecs),
-    titleProviderId: settings.titleModel?.providerId ?? "",
-    titleModelId: settings.titleModel?.modelId ?? "",
-    archiveRetentionDays: String(settings.archiveRetentionDays),
-    maxSubagentsPerSession: String(settings.maxSubagentsPerSession),
-    fleetMaintainerInstructionsMd: settings.fleetMaintainerInstructionsMd ?? "",
-  };
-}
-
-function parseNonNegativeInt(raw: string, field: string): number {
+export function parseNonNegativeInt(raw: string, field: string): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
     throw new Error(`${field} must be a whole number ≥ 0`);
@@ -195,9 +171,35 @@ function parseNonNegativeInt(raw: string, field: string): number {
   return Number(trimmed);
 }
 
+export function parseArchiveRetentionDays(raw: string): number {
+  const days = parseNonNegativeInt(raw, "Archive retention");
+  if (days === 0) throw new Error("Archive retention must be at least 1 day");
+  return days;
+}
+
+export function parseMaxSubagentsPerSession(raw: string): number {
+  return parseNonNegativeInt(raw, "Max subagents");
+}
+
+export interface AdvancedDraft {
+  classifierProviderId: string;
+  classifierModelId: string;
+  titleProviderId: string;
+  titleModelId: string;
+}
+
+export function createAdvancedDraft(settings: FullSettings): AdvancedDraft {
+  return {
+    classifierProviderId: settings.classifier.providerId ?? "",
+    classifierModelId: settings.classifier.modelId ?? "",
+    titleProviderId: settings.titleModel?.providerId ?? "",
+    titleModelId: settings.titleModel?.modelId ?? "",
+  };
+}
+
 /**
- * Builds a minimal PATCH body from the Advanced draft; throws a user-facing error on invalid
- * numeric input. Returns `null` when nothing changed.
+ * Builds a minimal PATCH body from the Advanced (Classifier & Utility) draft.
+ * Returns `null` when nothing changed. Preserves `settings.classifier.timeoutSecs`.
  */
 export function buildAdvancedUpdate(
   settings: FullSettings,
@@ -209,15 +211,12 @@ export function buildAdvancedUpdate(
 
   if (
     draft.classifierProviderId !== base.classifierProviderId ||
-    draft.classifierModelId !== base.classifierModelId ||
-    draft.classifierTimeoutSecs !== base.classifierTimeoutSecs
+    draft.classifierModelId !== base.classifierModelId
   ) {
-    const timeout = parseNonNegativeInt(draft.classifierTimeoutSecs, "Classifier timeout");
-    if (timeout === 0) throw new Error("Classifier timeout must be at least 1 second");
     req.classifier = {
       providerId: opt(draft.classifierProviderId),
       modelId: opt(draft.classifierModelId),
-      timeoutSecs: timeout,
+      timeoutSecs: settings.classifier.timeoutSecs,
     };
   }
   if (draft.titleProviderId !== base.titleProviderId || draft.titleModelId !== base.titleModelId) {
@@ -225,19 +224,6 @@ export function buildAdvancedUpdate(
       providerId: opt(draft.titleProviderId),
       modelId: opt(draft.titleModelId),
     };
-  }
-  if (draft.archiveRetentionDays !== base.archiveRetentionDays) {
-    const days = parseNonNegativeInt(draft.archiveRetentionDays, "Archive retention");
-    if (days === 0) throw new Error("Archive retention must be at least 1 day");
-    req.archiveRetentionDays = days;
-  }
-  if (draft.maxSubagentsPerSession !== base.maxSubagentsPerSession) {
-    const n = parseNonNegativeInt(draft.maxSubagentsPerSession, "Max subagents");
-    if (n === 0) throw new Error("Max subagents must be at least 1");
-    req.maxSubagentsPerSession = n;
-  }
-  if (draft.fleetMaintainerInstructionsMd !== base.fleetMaintainerInstructionsMd) {
-    req.fleetMaintainerInstructionsMd = draft.fleetMaintainerInstructionsMd;
   }
   return Object.keys(req).length > 0 ? req : null;
 }

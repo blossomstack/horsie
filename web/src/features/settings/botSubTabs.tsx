@@ -8,19 +8,20 @@ import {
   Folder,
   FolderOpen,
   Loader2,
+  Minimize2,
   Pause,
   Play,
   Plug,
   Plus,
   RefreshCw,
-  RotateCcw,
   Trash2,
   Upload,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { confirmDiscard, useReportDirty } from "./dirtyState";
 import remarkGfm from "remark-gfm";
-import type { AgentTarget, Bot, ProviderInfo, ThinkingLevel } from "../../api";
+import type { AgentTarget, Bot, BotWorkingHours, ProviderInfo, ThinkingLevel } from "../../api";
+import { compactSession } from "../../api/chat";
 import { ConfirmDialog } from "../../components";
 import {
   createBotSchedule,
@@ -39,7 +40,6 @@ import {
   pauseBotSchedule,
   putBotMemoryFile,
   reloadBotMcp,
-  resetBotWorker,
   resumeBot,
   resumeBotSchedule,
   setBotPluginEnabled,
@@ -79,13 +79,75 @@ import {
 // 1. General Sub-Tab (strictly scoped to `bot.id`)
 // ============================================================================
 
+const WORKING_DAYS: ReadonlyArray<{ num: number; label: string }> = [
+  { num: 1, label: "Mon" },
+  { num: 2, label: "Tue" },
+  { num: 3, label: "Wed" },
+  { num: 4, label: "Thu" },
+  { num: 5, label: "Fri" },
+  { num: 6, label: "Sat" },
+  { num: 7, label: "Sun" },
+];
+
+const TIME_24H_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function normalizeWorkingHours(wh?: BotWorkingHours): BotWorkingHours {
+  const days = Array.from(
+    new Set((wh?.days ?? []).filter((d) => Number.isInteger(d) && d >= 1 && d <= 7)),
+  ).sort((a, b) => a - b);
+  return {
+    enabled: Boolean(wh?.enabled),
+    startAt: wh?.startAt !== undefined ? wh.startAt.trim() : "09:00",
+    endAt: wh?.endAt !== undefined ? wh.endAt.trim() : "18:00",
+    days,
+  };
+}
+
+function sameWorkingHours(a: BotWorkingHours, b?: BotWorkingHours): boolean {
+  const na = normalizeWorkingHours(a);
+  const nb = normalizeWorkingHours(b);
+  return (
+    na.enabled === nb.enabled &&
+    na.startAt === nb.startAt &&
+    na.endAt === nb.endAt &&
+    na.days.length === nb.days.length &&
+    na.days.every((d, i) => d === nb.days[i])
+  );
+}
+
+function validateWorkingHours(wh: BotWorkingHours): string | null {
+  if (!wh.enabled) return null;
+  const start = wh.startAt.trim();
+  const end = wh.endAt.trim();
+  if (!TIME_24H_RE.test(start) || !TIME_24H_RE.test(end)) {
+    return "Enter valid 24h HH:MM times for working hours.";
+  }
+  if (start === end) {
+    return "Working hours start and end times must be different.";
+  }
+  if (wh.days.length === 0) {
+    return "Select at least one day for working hours.";
+  }
+  return null;
+}
+
+function formatWorkingDaysSummary(days: number[]): string {
+  const sorted = [...days].sort((a, b) => a - b);
+  if (sorted.length === 7) return "Every day";
+  if (sorted.length === 5 && sorted.every((d, i) => d === i + 1)) return "Mon–Fri";
+  if (sorted.length === 2 && sorted[0] === 6 && sorted[1] === 7) return "Sat–Sun";
+  return sorted
+    .map((d) => WORKING_DAYS.find((opt) => opt.num === d)?.label ?? String(d))
+    .join(", ");
+}
+
 export interface BotGeneralDraft {
   botId: string;
   name: string;
   icon: string;
   target?: AgentTarget;
   thinkingLevel: ThinkingLevel;
-  autoCompactThreshold: number;
+  workingHours: BotWorkingHours;
 }
 
 export function createBotGeneralDraft(bot: Bot): BotGeneralDraft {
@@ -95,7 +157,7 @@ export function createBotGeneralDraft(bot: Bot): BotGeneralDraft {
     icon: bot.icon,
     target: bot.target,
     thinkingLevel: bot.thinkingLevel,
-    autoCompactThreshold: bot.autoCompactThreshold,
+    workingHours: normalizeWorkingHours(bot.workingHours),
   };
 }
 
@@ -110,7 +172,7 @@ export function isBotGeneralDraftDirty(draft: BotGeneralDraft, bot: Bot): boolea
     draft.icon !== bot.icon ||
     !sameTarget(draft.target, bot.target) ||
     draft.thinkingLevel !== bot.thinkingLevel ||
-    draft.autoCompactThreshold !== bot.autoCompactThreshold
+    !sameWorkingHours(draft.workingHours, bot.workingHours)
   );
 }
 
@@ -127,10 +189,9 @@ export function rebaseBotGeneralDraft(draft: BotGeneralDraft, prev: Bot, next: B
     icon: draft.icon === prev.icon ? next.icon : draft.icon,
     target: sameTarget(draft.target, prev.target) ? next.target : draft.target,
     thinkingLevel: draft.thinkingLevel === prev.thinkingLevel ? next.thinkingLevel : draft.thinkingLevel,
-    autoCompactThreshold:
-      draft.autoCompactThreshold === prev.autoCompactThreshold
-        ? next.autoCompactThreshold
-        : draft.autoCompactThreshold,
+    workingHours: sameWorkingHours(draft.workingHours, prev.workingHours)
+      ? normalizeWorkingHours(next.workingHours)
+      : draft.workingHours,
   };
 }
 
@@ -155,7 +216,7 @@ export function BotGeneralSubTab({
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [confirmAvatarDelete, setConfirmAvatarDelete] = useState(false);
-  const [actionBusy, setActionBusy] = useState<"pause" | "reset" | null>(null);
+  const [actionBusy, setActionBusy] = useState<"pause" | "compact" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -172,6 +233,19 @@ export function BotGeneralSubTab({
       setError("Bot name cannot be empty.");
       return;
     }
+    const normalizedWh = normalizeWorkingHours(scopedDraft.workingHours);
+    const whError = validateWorkingHours(normalizedWh);
+    if (whError) {
+      setError(whError);
+      return;
+    }
+    const workingHoursPayload: BotWorkingHours = normalizedWh.enabled
+      ? normalizedWh
+      : {
+          ...normalizedWh,
+          startAt: normalizedWh.startAt || "09:00",
+          endAt: normalizedWh.endAt || "18:00",
+        };
     const targetBotId = bot.id;
     setSaving(true);
     setError(null);
@@ -181,7 +255,7 @@ export function BotGeneralSubTab({
         name: scopedDraft.name.trim(),
         icon: scopedDraft.icon.trim() || "🤖",
         thinkingLevel: scopedDraft.thinkingLevel,
-        autoCompactThreshold: Math.max(0, Math.floor(scopedDraft.autoCompactThreshold || 0)),
+        workingHours: workingHoursPayload,
         ...(scopedDraft.target ? { target: scopedDraft.target } : { clearTarget: true }),
       });
       onBotUpdated(updated);
@@ -243,15 +317,19 @@ export function BotGeneralSubTab({
     }
   };
 
-  const handleResetWorker = async () => {
-    setActionBusy("reset");
+  const handleCompactNow = async () => {
+    setActionBusy("compact");
     setError(null);
     setStatusMsg(null);
     try {
-      await resetBotWorker(api, bot.sessionId);
-      setStatusMsg("Interrupt sent to the bot's current turn.");
+      const res = await compactSession(api, bot.sessionId, 8);
+      setStatusMsg(
+        res.compactedCount === 0
+          ? "History is already compact (nothing to compact yet)."
+          : `Compacted ${res.compactedCount} older messages.`,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to interrupt the bot.");
+      setError(err instanceof Error ? err.message : "Compaction failed.");
     } finally {
       setActionBusy(null);
     }
@@ -328,7 +406,7 @@ export function BotGeneralSubTab({
                 />
               </FieldLabel>
 
-              <FieldLabel label="Fallback Emoji" htmlFor={`bot-icon-${bot.id}`}>
+              <FieldLabel label="Fallback Icon" htmlFor={`bot-icon-${bot.id}`}>
                 <input
                   id={`bot-icon-${bot.id}`}
                   type="text"
@@ -339,33 +417,12 @@ export function BotGeneralSubTab({
                 />
               </FieldLabel>
             </div>
-
-            <FieldLabel
-              label="Auto-Compact Threshold (tokens)"
-              hint="0 disables automatic context compaction"
-              htmlFor={`bot-compact-${bot.id}`}
-            >
-              <input
-                id={`bot-compact-${bot.id}`}
-                type="number"
-                min={0}
-                step={1000}
-                value={scopedDraft.autoCompactThreshold}
-                onChange={(e) =>
-                  onDraftChange({
-                    ...scopedDraft,
-                    autoCompactThreshold: Number(e.target.value) || 0,
-                  })
-                }
-                className={INPUT_CLASS}
-              />
-            </FieldLabel>
           </div>
         </div>
       </SettingsCard>
 
       <SettingsCard
-        title="Runtime, Model & Thinking"
+        title="Agent Target"
         description="Leave as inherit to follow the space default, then the global default."
       >
         <div className="space-y-4">
@@ -375,7 +432,7 @@ export function BotGeneralSubTab({
             providers={providers}
             externalAgents={settings.externalAgents}
             allowInherit={true}
-            inheritLabel="Follow space / global default"
+            inheritLabel="Space default"
             idPrefix={`bot-${bot.id}`}
           />
           <FieldLabel label="Thinking Level" htmlFor={`bot-thinking-${bot.id}`}>
@@ -401,40 +458,161 @@ export function BotGeneralSubTab({
       </SettingsCard>
 
       <SettingsCard
-        title="Lifecycle Controls"
-        description="Pause wake-ups & scheduled turns, or reset a wedged worker session."
+        title="Actions / Lifecycle"
+        description={
+          bot.paused
+            ? "Background wake-ups and schedules are paused. Direct messages still work."
+            : "Pause background wake-ups and schedules, or compact context."
+        }
+        badge={<StatusBadge tone="neutral">Auto-compact enabled</StatusBadge>}
       >
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={actionBusy !== null}
-            onClick={() => void handleTogglePause()}
-            className={BTN_SECONDARY}
-          >
-            {actionBusy === "pause" ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : bot.paused ? (
-              <Play className="h-3.5 w-3.5 text-[var(--status-running)]" />
-            ) : (
-              <Pause className="h-3.5 w-3.5 text-[var(--status-warning)]" />
-            )}
-            {bot.paused ? "Resume Bot" : "Pause Bot"}
-          </button>
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => void handleTogglePause()}
+              className={bot.paused ? BTN_PRIMARY : BTN_SECONDARY}
+            >
+              {actionBusy === "pause" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : bot.paused ? (
+                <Play className="h-3.5 w-3.5" />
+              ) : (
+                <Pause className="h-3.5 w-3.5 text-[var(--status-warning)]" />
+              )}
+              {bot.paused ? "Resume" : "Pause"}
+            </button>
 
-          <button
-            type="button"
-            disabled={actionBusy !== null}
-            onClick={() => void handleResetWorker()}
-            className={BTN_SECONDARY}
-            title="Interrupt the bot's in-flight turn (no dedicated worker-reset API exists yet)"
-          >
-            {actionBusy === "reset" ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3.5 w-3.5" />
+            <button
+              type="button"
+              disabled={actionBusy !== null}
+              onClick={() => void handleCompactNow()}
+              className={BTN_SECONDARY}
+            >
+              {actionBusy === "compact" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Minimize2 className="h-3.5 w-3.5" />
+              )}
+              Compact now
+            </button>
+          </div>
+
+          <div className="border-t border-[var(--border-subtle)] pt-3 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-[0.8125rem] font-medium text-[var(--text-primary)]">
+                  Working Hours
+                </div>
+                <p className="text-[0.75rem] text-[var(--text-secondary)]">
+                  {scopedDraft.workingHours.enabled
+                    ? validateWorkingHours(scopedDraft.workingHours) ??
+                      `${scopedDraft.workingHours.startAt} – ${scopedDraft.workingHours.endAt} local (${formatWorkingDaysSummary(scopedDraft.workingHours.days)})`
+                    : "Off"}
+                </p>
+              </div>
+              <ToggleSwitch
+                id={`bot-working-hours-${bot.id}`}
+                checked={scopedDraft.workingHours.enabled}
+                onChange={(enabled) =>
+                  onDraftChange({
+                    ...scopedDraft,
+                    workingHours: {
+                      ...scopedDraft.workingHours,
+                      enabled,
+                      days:
+                        enabled && scopedDraft.workingHours.days.length === 0
+                          ? [1, 2, 3, 4, 5]
+                          : scopedDraft.workingHours.days,
+                    },
+                  })
+                }
+                ariaLabel={`Toggle working hours for ${bot.name}`}
+              />
+            </div>
+
+            {scopedDraft.workingHours.enabled && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="w-[8rem]">
+                    <FieldLabel label="Start (local)" htmlFor={`bot-wh-start-${bot.id}`}>
+                      <input
+                        id={`bot-wh-start-${bot.id}`}
+                        type="text"
+                        placeholder="09:00"
+                        value={scopedDraft.workingHours.startAt}
+                        onChange={(e) =>
+                          onDraftChange({
+                            ...scopedDraft,
+                            workingHours: {
+                              ...scopedDraft.workingHours,
+                              startAt: e.target.value,
+                            },
+                          })
+                        }
+                        className={INPUT_CLASS}
+                      />
+                    </FieldLabel>
+                  </div>
+                  <div className="w-[8rem]">
+                    <FieldLabel label="End (local)" htmlFor={`bot-wh-end-${bot.id}`}>
+                      <input
+                        id={`bot-wh-end-${bot.id}`}
+                        type="text"
+                        placeholder="18:00"
+                        value={scopedDraft.workingHours.endAt}
+                        onChange={(e) =>
+                          onDraftChange({
+                            ...scopedDraft,
+                            workingHours: {
+                              ...scopedDraft.workingHours,
+                              endAt: e.target.value,
+                            },
+                          })
+                        }
+                        className={INPUT_CLASS}
+                      />
+                    </FieldLabel>
+                  </div>
+                </div>
+
+                <FieldLabel label="Days">
+                  <div className="flex flex-wrap gap-1.5">
+                    {WORKING_DAYS.map(({ num, label }) => {
+                      const active = scopedDraft.workingHours.days.includes(num);
+                      return (
+                        <button
+                          key={num}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            const nextDays = active
+                              ? scopedDraft.workingHours.days.filter((d) => d !== num)
+                              : [...scopedDraft.workingHours.days, num].sort((a, b) => a - b);
+                            onDraftChange({
+                              ...scopedDraft,
+                              workingHours: {
+                                ...scopedDraft.workingHours,
+                                days: nextDays,
+                              },
+                            });
+                          }}
+                          className={`rounded-md border px-2.5 py-1 text-[0.75rem] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "border-[var(--accent)] bg-[var(--bg-surface-elevated)] text-[var(--text-primary)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-rail-global)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </FieldLabel>
+              </div>
             )}
-            Interrupt Turn
-          </button>
+          </div>
         </div>
       </SettingsCard>
 

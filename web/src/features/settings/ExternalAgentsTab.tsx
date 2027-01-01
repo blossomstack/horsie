@@ -181,7 +181,7 @@ function RuntimeCard({
       <div className="flex flex-col gap-3">
         {probe?.error && status.bannerTone && <InlineBanner tone={status.bannerTone} message={probe.error} />}
         <div className="grid gap-3 sm:grid-cols-2">
-          <FieldLabel label="Binary Path" htmlFor={`${idp}-bin`}>
+          <FieldLabel label="Binary Path Override" htmlFor={`${idp}-bin`}>
             <input
               id={`${idp}-bin`}
               className={INPUT_CLASS}
@@ -207,7 +207,7 @@ function RuntimeCard({
               ))}
             </datalist>
           </FieldLabel>
-          <FieldLabel label="Default Thinking" htmlFor={`${idp}-thinking`}>
+          <FieldLabel label="Default Thinking Level" htmlFor={`${idp}-thinking`}>
             <select
               id={`${idp}-thinking`}
               className={SELECT_CLASS}
@@ -227,29 +227,6 @@ function RuntimeCard({
               ))}
             </select>
           </FieldLabel>
-          {meta.key === "claudeCode" && (
-            <FieldLabel
-              label="Background Task Timeout (s)"
-              hint="How long an idle CLI with background tasks stays alive"
-              htmlFor={`${idp}-bg`}
-            >
-              <input
-                id={`${idp}-bg`}
-                type="number"
-                min={0}
-                className={INPUT_CLASS}
-                value={config.backgroundTaskTimeoutSecs ?? ""}
-                placeholder="7200"
-                onChange={(e) =>
-                  onChange({
-                    ...config,
-                    backgroundTaskTimeoutSecs:
-                      e.target.value === "" ? undefined : Math.max(0, Number(e.target.value)),
-                  })
-                }
-              />
-            </FieldLabel>
-          )}
         </div>
 
         <FieldLabel label="Curated Models" hint="Shown in model pickers for this runtime">
