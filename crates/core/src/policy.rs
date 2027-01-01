@@ -1573,9 +1573,9 @@ pub fn split_read_only_pipeline(cmd: &str) -> Option<Vec<String>> {
     Some(stages)
 }
 
-/// Quote-aware splitter for `&&`-chained read-only commands (leaving single `|` intact for
-/// [`split_read_only_pipeline`], while rejecting standalone `&`, `&&&`, `||`, `|&`, `;`,
-/// redirection, subshells, backticks, unescaped `$`, newlines, and empty segments).
+/// Quote-aware splitter for `&&`- and `;`-chained read-only commands (leaving single `|`
+/// intact for [`split_read_only_pipeline`], while rejecting standalone `&`, `&&&`, `||`, `|&`,
+/// `;;`, redirection, subshells, backticks, unescaped `$`, newlines, and empty segments).
 fn split_read_only_and_chains(cmd: &str) -> Option<Vec<String>> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -1647,7 +1647,19 @@ fn split_read_only_and_chains(cmd: &str) -> Option<Vec<String>> {
                 segments.push(seg.to_string());
                 current.clear();
             }
-            ';' | '>' | '<' | '`' | '$' | '(' | ')' | '\n' | '\r' => {
+            // `a; b` runs both: fine when every segment is read-only. `;;` is `case` syntax.
+            ';' => {
+                if matches!(chars.peek(), Some(';')) {
+                    return None;
+                }
+                let seg = current.trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg.to_string());
+                current.clear();
+            }
+            '>' | '<' | '`' | '$' | '(' | ')' | '\n' | '\r' => {
                 return None;
             }
             other => current.push(other),
@@ -1662,9 +1674,219 @@ fn split_read_only_and_chains(cmd: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
-/// Splits a read-only shell command across `&&` chains and single-pipe `|` stages.
-fn split_read_only_command_stages(raw_cmd: &str) -> Option<Vec<String>> {
+/// Drops the redirections that can't write anything (`2>/dev/null`, `>/dev/null`,
+/// `1>/dev/null`, `2>&1`, `1>&2`, `>&2`) so read-only splitting doesn't reject them. Only an
+/// unquoted `>` that starts a word (optionally after a lone `1`/`2` fd) and ends the word
+/// qualifies; every other redirection is left in place for the splitters to reject.
+fn strip_safe_read_only_redirections(cmd: &str) -> String {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\'' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    let d = chars[i];
+                    out.push(d);
+                    i += 1;
+                    if d == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if d == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                out.push(c);
+                i += 1;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '>' => match safe_redirection_end(&chars, i, &out) {
+                Some((fd_len, end)) => {
+                    for _ in 0..fd_len {
+                        out.pop();
+                    }
+                    out.push(' ');
+                    i = end;
+                }
+                None => {
+                    out.push(c);
+                    i += 1;
+                }
+            },
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// For the unquoted `>` at `chars[gt]` (with `before` = the command text so far), returns
+/// `(fd chars to drop from before, index after the redirection)` if it is a harmless
+/// redirection (see [`strip_safe_read_only_redirections`]).
+fn safe_redirection_end(chars: &[char], gt: usize, before: &str) -> Option<(usize, usize)> {
+    let mut rev = before.chars().rev();
+    let fd_len = match rev.next() {
+        None => 0,
+        Some(c) if c.is_whitespace() => 0,
+        Some('1' | '2') => match rev.next() {
+            None => 1,
+            Some(c) if c.is_whitespace() => 1,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut j = gt + 1;
+    match chars.get(j) {
+        Some('&') => {
+            if !matches!(chars.get(j + 1), Some('1' | '2')) {
+                return None;
+            }
+            j += 2;
+        }
+        Some('>') | None => return None,
+        _ => {
+            while matches!(chars.get(j), Some(' ' | '\t')) {
+                j += 1;
+            }
+            let target: Vec<char> = "/dev/null".chars().collect();
+            if chars.get(j..j + target.len()) != Some(&target[..]) {
+                return None;
+            }
+            j += target.len();
+        }
+    }
+    match chars.get(j) {
+        None => Some((fd_len, j)),
+        Some(c) if c.is_whitespace() || matches!(c, '|' | ';' | '&') => Some((fd_len, j)),
+        _ => None,
+    }
+}
+
+/// Splits a leading `cd <dir> && <rest>` off a read-only command, returning the directory
+/// (resolved against `working_dir`) and `<rest>`, whose relative paths must then be judged
+/// against that directory. Only one literal target qualifies: absolute, `~`, `~/…`, or
+/// starting with `.`/`..` (never `CDPATH`-searched), not a sensitive path, and followed by
+/// `&&` so `<rest>` only runs if the `cd` succeeded. Anything else returns `None`.
+pub fn split_leading_read_only_cd(raw_cmd: &str, working_dir: &Path) -> Option<(PathBuf, String)> {
     let trimmed = raw_cmd.trim();
+    let after = trimmed.strip_prefix("cd")?;
+    if !after.starts_with([' ', '\t']) {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut split_at = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => i += 1,
+                '&' if chars.get(i + 1) == Some(&'&') => {
+                    split_at = Some(i);
+                    break;
+                }
+                ';' | '|' | '&' | '\n' | '\r' | '>' | '<' | '(' | ')' | '`' | '$' => return None,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    let at = split_at?;
+    let head: String = chars[..at].iter().collect();
+    let rest: String = chars[at + 2..].iter().collect();
+    let rest = rest.trim();
+    if rest.is_empty() || has_unquoted_semicolon(rest) {
+        // `cd D && a; b` runs `b` from the ORIGINAL cwd when the `cd` fails.
+        return None;
+    }
+    let words = tokenize_shell_words(&head)?;
+    let [WordExpr::Literal(cd), WordExpr::Literal(target)] = words.as_slice() else {
+        return None;
+    };
+    if cd != "cd" || target.is_empty() {
+        return None;
+    }
+    // Bash expands only an unquoted, unescaped `~` (`cd '~/x'` enters `./~/x`).
+    let raw_target = head.trim_start()[2..].trim();
+    if target.starts_with('~') && raw_target != target {
+        return None;
+    }
+    let anchored = target == "~"
+        || target.starts_with("~/")
+        || target == "."
+        || target == ".."
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || crate::native_path::word_is_absolute(target);
+    if !anchored {
+        return None;
+    }
+    let dir = resolve_path(working_dir, target);
+    if crate::native_path::is_unresolvable(&dir) || is_sensitive_secret_path(&dir) {
+        return None;
+    }
+    Some((dir, rest.to_string()))
+}
+
+/// Whether `cmd` has a `;` outside quotes and escapes.
+fn has_unquoted_semicolon(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') | (None, '\\') => {
+                chars.next();
+            }
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';') => return true,
+            (None, _) => {}
+        }
+    }
+    false
+}
+
+/// Splits a read-only shell command across `&&`/`;` chains and single-pipe `|` stages, after
+/// dropping harmless `/dev/null` and fd-dup redirections.
+fn split_read_only_command_stages(raw_cmd: &str) -> Option<Vec<String>> {
+    let stripped = strip_safe_read_only_redirections(raw_cmd);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return Some(Vec::new());
     }
@@ -1688,6 +1910,10 @@ pub fn is_read_only_bash_command(raw_cmd: &str, working_dir: &Path) -> bool {
 /// Like [`is_read_only_bash_command`], additionally allowing explicitly manifest-listed
 /// read-only executables from `bot_dir/bin/` (validated via `bot_dir/readonly-bin.json`,
 /// canonicalized, non-symlink, regular executable file strictly inside `bot_dir/bin/`).
+///
+/// For Space Maintainer Bots this is a convenience guard against accidental writes and
+/// execution, not a strict read-isolation boundary: e.g. `gh` uses the user's GitHub token, and
+/// maintainers may be able to read other local data.
 pub fn is_read_only_bash_command_for_bot(
     raw_cmd: &str,
     working_dir: &Path,
@@ -1725,18 +1951,52 @@ fn is_strictly_read_only_simple_command(
     working_dir: &Path,
     bot_dir: Option<&Path>,
 ) -> bool {
-    let Some(tokens) = split_shell_tokens(cmd) else {
+    let Some(words) = tokenize_shell_words(cmd) else {
         return false;
     };
+    let mut tokens = Vec::with_capacity(words.len());
+    // Whether each token's glob/brace characters were all quoted (so the shell passes them on
+    // literally).
+    let mut quoted_metachars = Vec::with_capacity(words.len());
+    for word in words {
+        match word {
+            WordExpr::Dynamic(_) => return false,
+            WordExpr::Literal(s) => {
+                quoted_metachars.push(has_glob_or_brace_metachar(&s));
+                tokens.push(s);
+            }
+            WordExpr::HasGlobOrBrace(s) => {
+                quoted_metachars.push(false);
+                tokens.push(s);
+            }
+        }
+    }
     let Some(prog) = tokens.first().map(String::as_str) else {
         return false;
     };
     let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
 
-    for &arg in &args {
+    for (idx, &arg) in args.iter().enumerate() {
         if !arg.starts_with('-') {
-            let candidate = resolve_path(working_dir, arg);
-            if is_sensitive_secret_path(&candidate) {
+            // Quoted text that is a program, not a path, is read literally: a `gh --jq`/
+            // `--template` expression (`'{t: .title}'`) or an `rg` EXCLUDE glob
+            // (`-g '!**/build/**'`). Other quoted patterns can still be expanded by the program
+            // itself (`git grep -- '.en[v]'`, `rg -g '.env*'`), so they stay patterns.
+            let prev = idx.checked_sub(1).map(|i| args[i]);
+            let literal = quoted_metachars[idx + 1]
+                && match prog {
+                    "gh" => matches!(prev, Some("--jq" | "-q" | "--template" | "-t")),
+                    "rg" => {
+                        matches!(prev, Some("-g" | "--glob" | "--iglob")) && arg.starts_with('!')
+                    }
+                    _ => false,
+                };
+            let sensitive = if literal {
+                is_sensitive_secret_literal_path(&resolve_literal_path(working_dir, arg))
+            } else {
+                is_sensitive_secret_path(&resolve_path(working_dir, arg))
+            };
+            if sensitive {
                 return false;
             }
         } else if let Some((_, val)) = arg.split_once('=') {
@@ -1770,6 +2030,21 @@ fn is_strictly_read_only_simple_command(
         }),
         "git" => is_read_only_git_command(&args),
         "curl" => is_read_only_curl_command(&args),
+        "gh" => is_read_only_gh_command(&args),
+        // Network inspection: no write modes (`lsof -r` only repeats the listing).
+        "lsof" => true,
+        // `dig -f <file>` (batch) and `-k <keyfile>` read files and echo their contents.
+        "dig" => !args
+            .iter()
+            .any(|a| a.starts_with("-f") || a.starts_with("-k")),
+        // macOS `ipconfig`: only the `get*`/`ifcount` queries (`set`, `setverbose` change state).
+        "ipconfig" => matches!(
+            args.first().copied(),
+            Some("getifaddr" | "getoption" | "getpacket" | "getv6packet" | "getsummary" | "ifcount")
+        ),
+        // `sqlite3` stays denied, even with `-readonly`: SQL functions (`writefile()`,
+        // `load_extension()`), `ATTACH` and dot-commands (`.output`, `.shell`, `.load`) write
+        // files or run code, and `<data_dir>/horsie.db` holds every space's data.
         "cargo" => matches!(
             args.first().copied(),
             Some("metadata" | "tree" | "--version")
@@ -2361,7 +2636,18 @@ pub fn is_read_only_git_command(args: &[&str]) -> bool {
 
     match sub {
         "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "ls-files" | "ls-tree"
-        | "rev-list" => true,
+        | "rev-list" | "for-each-ref" => true,
+        // `git grep -O<cmd>` / `--open-files-in-pager[=<cmd>]` (or any unique prefix, e.g.
+        // `--op`) runs a program on the matches.
+        // `-f <file>` reads patterns from a file (as for grep/rg).
+        "grep" => {
+            !has_file_input_flag(rest)
+                && !rest.iter().any(|a| {
+                    let name = a.split_once('=').map_or(*a, |(k, _)| k);
+                    (a.starts_with('-') && !a.starts_with("--") && a.contains('O'))
+                        || (name.len() >= 4 && "--open-files-in-pager".starts_with(name))
+                })
+        }
         // `git worktree` allows only `list` (blocks add/remove/prune/move/lock/unlock/repair).
         "worktree" => {
             matches!(rest.first().copied(), Some("list"))
@@ -2409,6 +2695,91 @@ pub fn is_read_only_git_command(args: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Strict read-only check for `gh` (GitHub CLI): only listing/viewing subcommands
+/// (`pr list|view|diff|checks|status`, `issue list|view|status`, `run list|view`,
+/// `workflow list|view`, `release list|view`, `repo view`, `label list`, `search …`) and
+/// GET-only `gh api`. `-w`/`--web` (opens a browser) is rejected everywhere.
+pub fn is_read_only_gh_command(args: &[&str]) -> bool {
+    let Some((&group, rest)) = args.split_first() else {
+        return false;
+    };
+    // `-w` alone or in a bundle of short flags (`-cw`); values like `-label:wontfix` are not.
+    if args.iter().any(|a| {
+        *a == "--web"
+            || a.starts_with("--web=")
+            || a.strip_prefix('-').is_some_and(|s| {
+                !s.starts_with('-')
+                    && s.contains('w')
+                    && s.chars().all(|c| c.is_ascii_alphabetic())
+            })
+    }) {
+        return false;
+    }
+    if group == "api" {
+        return is_read_only_gh_api_command(rest);
+    }
+    let Some(&sub) = rest.first() else {
+        return false;
+    };
+    match group {
+        "pr" => matches!(sub, "list" | "view" | "diff" | "checks" | "status"),
+        "issue" => matches!(sub, "list" | "view" | "status"),
+        "run" | "workflow" | "release" => matches!(sub, "list" | "view"),
+        "repo" => sub == "view",
+        "label" => sub == "list",
+        "search" => matches!(sub, "prs" | "issues" | "repos" | "commits" | "code"),
+        _ => false,
+    }
+}
+
+/// `gh api` with exactly one REST endpoint, GET/HEAD only: any body flag (`-f`, `-F`,
+/// `--field`, `--raw-field`, `--input`) switches it to POST, so only an explicit allowlist of
+/// output/header flags is accepted. `graphql` is rejected (it is always a POST).
+fn is_read_only_gh_api_command(args: &[&str]) -> bool {
+    let mut endpoints = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if !arg.starts_with('-') {
+            if arg.eq_ignore_ascii_case("graphql") {
+                return false;
+            }
+            endpoints += 1;
+            i += 1;
+            continue;
+        }
+        let (name, attached) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        };
+        match name {
+            "--paginate" | "--slurp" | "-i" | "--include" | "--silent" | "--verbose" => {
+                if attached.is_some() {
+                    return false;
+                }
+                i += 1;
+            }
+            "-q" | "--jq" | "-t" | "--template" | "-H" | "--header" | "--cache" | "--hostname"
+            | "-p" | "--preview" | "-X" | "--method" => {
+                let val = if let Some(v) = attached {
+                    i += 1;
+                    v
+                } else if let Some(v) = args.get(i + 1) {
+                    i += 2;
+                    *v
+                } else {
+                    return false;
+                };
+                if matches!(name, "-X" | "--method") && !is_read_only_http_method(val) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    endpoints == 1
 }
 
 /// Strict read-only check for `curl`: allows only plain HTTP/HTTPS GET/HEAD requests
@@ -2534,6 +2905,21 @@ pub fn is_read_only_curl_command(args: &[&str]) -> bool {
                         return false;
                     }
                 }
+                // Response headers to stdout (`-`) or nowhere, never to a file.
+                "dump-header" => {
+                    let val = if let Some(v) = attached_val {
+                        i += 1;
+                        v
+                    } else if let Some(v) = args.get(i + 1) {
+                        i += 2;
+                        *v
+                    } else {
+                        return false;
+                    };
+                    if val != "-" && val != "/dev/null" {
+                        return false;
+                    }
+                }
                 "url" => {
                     let val = if let Some(v) = attached_val {
                         i += 1;
@@ -2569,7 +2955,7 @@ pub fn is_read_only_curl_command(args: &[&str]) -> bool {
                 | 'G' => {
                     ci += 1;
                 }
-                'X' | 'm' | 'A' | 'e' | 'H' | 'w' | 'o' => {
+                'X' | 'm' | 'A' | 'e' | 'H' | 'w' | 'o' | 'D' => {
                     let rest_in_tok: String = chars[ci + 1..].iter().collect();
                     let val: &str = if !rest_in_tok.is_empty() {
                         &rest_in_tok
@@ -2587,6 +2973,11 @@ pub fn is_read_only_curl_command(args: &[&str]) -> bool {
                         }
                         'o' => {
                             if val != "/dev/null" {
+                                return false;
+                            }
+                        }
+                        'D' => {
+                            if val != "-" && val != "/dev/null" {
                                 return false;
                             }
                         }
@@ -3508,6 +3899,16 @@ fn is_sensitive_windows_path(resolved_path: &Path) -> bool {
 /// Identifies sensitive credential, system, shell-startup, and git-hook paths (failing closed
 /// when glob/brace expansions could match any sensitive directory or filename).
 pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
+    is_sensitive_secret_path_mode(resolved_path, true)
+}
+
+/// [`is_sensitive_secret_path`] for a path whose glob/brace characters are literal (a quoted
+/// shell word): only the exact-path checks apply.
+fn is_sensitive_secret_literal_path(resolved_path: &Path) -> bool {
+    is_sensitive_secret_path_mode(resolved_path, false)
+}
+
+fn is_sensitive_secret_path_mode(resolved_path: &Path, as_pattern: bool) -> bool {
     if cfg!(windows) && is_sensitive_windows_path(resolved_path) {
         return true;
     }
@@ -3569,7 +3970,7 @@ pub fn is_sensitive_secret_path(resolved_path: &Path) -> bool {
 
     // Fail closed on glob/brace expansions that could match sensitive system dirs, secret dirs,
     // or sensitive filenames (e.g. `/et[c]/passwd`, `~/.ss[h]/id_rsa`, `.en[v]`, `/{etc,tmp}/...`).
-    if has_glob_or_brace_metachar(&s) {
+    if as_pattern && has_glob_or_brace_metachar(&s) {
         for sys_dir in ["/etc", "/private/etc", "/system", "/usr"] {
             if path_pattern_could_reach(resolved_path, Path::new(sys_dir)) {
                 return true;
@@ -5467,5 +5868,169 @@ mod tests {
         std::os::unix::fs::symlink(&other, ws.join("[y]")).unwrap();
         assert!(!matches!(eval_auto(&ws_escape, &ws, ctx), RuleOutcome::Allow(_)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #HorsieDev/225: commands maintainers were denied under the claude_code runtime, and the
+    /// writes/mutations that must stay denied. Denials are asserted on every OS; the allow rows
+    /// only on Unix (Windows reads words like `%(refname:short)` as unpinnable drive-relative
+    /// paths and fails closed, #HorsieDev/214).
+    #[test]
+    fn maintainer_read_only_matrix_issue_225() {
+        let ws = std::env::temp_dir();
+        let allowed = [
+            // `;` chains and harmless redirections
+            "date -u; df -h /; git -C /tmp/a status -sb; git -C /tmp/b status -sb",
+            "git -C /tmp/a log --oneline origin/main..HEAD; git -C /tmp/a diff --stat origin/main...HEAD | tail -25",
+            "rg -n \"delete_page|archive_page\" /tmp/x/crates /tmp/x/src 2>/dev/null | head -20",
+            "ls 2>&1 | head",
+            "ls >/dev/null 2>&1 && pwd",
+            "ls 2> /dev/null",
+            // git
+            "git -C /tmp/a for-each-ref --sort=-committerdate --count=5 --format='%(refname:short) %(committerdate:relative)'",
+            "git -C /tmp/a grep -n -i \"pattern\" origin/main -- iac | head -20",
+            // gh
+            "gh pr list --repo blossomstack/horsie --state open",
+            "gh pr view 187 --repo blossomstack/horsie --json title,state,mergeable,statusCheckRollup,additions,deletions,files --jq '{t: .title, f: [.files[].path]}'",
+            "gh pr view 195 --json title,state",
+            "gh pr diff 195",
+            "gh pr checks 195",
+            "gh run view 123 --log-failed",
+            "gh run list --limit 5",
+            "gh issue list --state open",
+            "gh api repos/blossomstack/horsie/pulls/195 --jq .title",
+            "gh api -X GET repos/o/r/actions/runs --paginate",
+            // curl (GET)
+            "curl -s https://horsie.tthh.ca/",
+            "curl -s -o /dev/null -m 10 -D - https://horsie.tthh.ca/ | grep -i -E '^(cf-|server|set-cookie)'",
+            "curl -sS --dump-header - https://example.com/",
+            // network inspection
+            "lsof -nP -iTCP:7421 -sTCP:LISTEN",
+            "ipconfig getifaddr en0",
+            "dig +short horsie.tthh.ca",
+            "dig +short horsie.tthh.ca @1.1.1.1",
+            "gh pr list --search \"-label:wontfix\"",
+            "rg -n foo -g '!**/build/**' --glob '!**/DerivedData/**' .",
+        ];
+        let denied = [
+            // chains/redirections that write or hide a mutation
+            "ls; rm -rf /tmp/x",
+            "date; touch /tmp/y",
+            "ls;; ls",
+            "ls > /tmp/x",
+            "ls >> /dev/null",
+            "ls 2>/tmp/err",
+            "ls 2>/dev/nullx",
+            "ls &>/dev/null",
+            "ls 2>&1 > /tmp/out",
+            "ls 2>&3",
+            "ls 3>/dev/null",
+            "ls x2>/dev/null",
+            "ls 2>/dev/null & rm -rf /tmp/x",
+            // cd is only accepted by callers that re-root the rest (split_leading_read_only_cd)
+            "cd /tmp/x && gh pr view 1",
+            // git
+            "git -C /tmp/a grep -O vim foo",
+            "git grep -nO foo",
+            "git grep --open-files-in-pager=vim foo",
+            "git grep --op foo",
+            // gh mutations and non-read subcommands
+            "gh pr merge 1",
+            "gh pr create --title x --body y",
+            "gh pr comment 1 --body x",
+            "gh pr checkout 1",
+            "gh pr view 1 --web",
+            "gh pr view 1 -w",
+            "gh issue close 1",
+            "gh run download 1",
+            "gh run rerun 1",
+            "gh repo clone o/r",
+            "gh auth token",
+            "gh api -X POST repos/o/r/issues",
+            "gh api --method=PATCH repos/o/r",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api repos/o/r/issues -F title=x",
+            "gh api repos/o/r --input body.json",
+            "gh api graphql",
+            "gh api",
+            "gh",
+            // curl writes/uploads/non-GET
+            "curl -o out.txt https://example.com/",
+            "curl -O https://example.com/x",
+            "curl -d a=b https://example.com/",
+            "curl --data a=b https://example.com/",
+            "curl -T f https://example.com/",
+            "curl --upload-file f https://example.com/",
+            "curl -X POST https://example.com/",
+            "curl -D headers.txt https://example.com/",
+            "curl --dump-header=h.txt https://example.com/",
+            // quoted text is read literally, but secrets stay denied quoted or as patterns
+            "cat '/etc/passwd'",
+            "cat /et{c,x}/passwd",
+            "cat '.env'",
+            "cat .en[v]",
+            // programs that expand quoted patterns themselves, or read files
+            "git grep --no-index -h . -- '.en[v]'",
+            "rg --hidden -g '.env*' KEY .",
+            "git grep -f /tmp/patterns foo",
+            "git grep -nf /tmp/patterns",
+            "dig -f /tmp/names",
+            "dig -f/tmp/names",
+            "dig -k /tmp/key example.com",
+            "gh pr view 1 -cw",
+            // sqlite3 stays denied (see is_strictly_read_only_simple_command)
+            "sqlite3 -readonly /tmp/x.db \"select 1\"",
+            "sqlite3 /tmp/x.db \"delete from t\"",
+            // ipconfig changes
+            "ipconfig set en0 DHCP",
+            "ipconfig",
+        ];
+        #[cfg(unix)]
+        for cmd in allowed {
+            assert!(is_read_only_bash_command(cmd, &ws), "expected read-only: {cmd}");
+        }
+        #[cfg(not(unix))]
+        let _ = allowed;
+        for cmd in denied {
+            assert!(!is_read_only_bash_command(cmd, &ws), "expected denied: {cmd}");
+        }
+    }
+
+    #[test]
+    fn split_leading_read_only_cd_only_accepts_one_anchored_literal_cd() {
+        let ws = std::env::temp_dir().join("horsie-cd-225");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let abs = ws.join("sub");
+        let abs_word = abs.to_string_lossy().replace('\\', "/");
+        let (dir, rest) =
+            split_leading_read_only_cd(&format!("cd '{abs_word}' && gh pr view 1"), &ws)
+                .expect("absolute cd");
+        assert_eq!(dir, resolve_path(&ws, &abs_word));
+        assert_eq!(rest, "gh pr view 1");
+        let (dir, _) = split_leading_read_only_cd("cd ./sub && ls", &ws).expect("./ cd");
+        assert_eq!(dir, resolve_path(&ws, "./sub"));
+        for cmd in [
+            "cd sub && ls",               // CDPATH-searched
+            "cd ./sub; ls",               // `;` runs `ls` even if cd failed
+            "cd ./nope && true; ls",      // ... also after `&& …`
+            "cd '~/x' && ls",             // quoted/escaped `~` is not expanded
+            "cd \"~\" && ls",
+            "cd \\~/x && ls",
+            "cd ./sub",                   // nothing after
+            "cd ./sub && ",
+            "cd $HOME && ls",
+            "cd \"$X\" && ls",
+            "cd - && ls",
+            "cd ~- && ls",
+            "cd ./s* && ls",
+            "cd ./sub ./x && ls",
+            "cd ./sub || ls",
+            "cd ./sub | ls && ls",
+            "cd $(pwd) && ls",
+            "cdx ./sub && ls",
+            "ls && cd ./sub && ls",
+        ] {
+            assert!(split_leading_read_only_cd(cmd, &ws).is_none(), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
