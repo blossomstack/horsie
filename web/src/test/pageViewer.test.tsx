@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionViewResponse, Space, SseListener } from "../api";
 import type { Page, SubmitPageRequest, SubmitPageResponse } from "../api/pages";
+import { PageMarkdown } from "../features/pages/PageMarkdown";
 import { PageViewer } from "../features/pages/PageViewer";
 
 const getPageMock = vi.fn<(pageId: string) => Promise<Page>>();
@@ -408,5 +409,74 @@ describe("PageViewer component", () => {
     expect(screen.getByRole("button", { name: /Reopen/i })).toBeInTheDocument();
     expect(deletePageMock).not.toHaveBeenCalled();
     expect(navigateMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("PageMarkdown inline formatting regression", () => {
+  it("renders bold, italic, and strikethrough without hanging", () => {
+    const { container } = render(
+      <PageMarkdown
+        content={[
+          "**Step 1:** Activate perks",
+          "",
+          "See *note* and ~~old~~ values.",
+        ].join("\n")}
+      />,
+    );
+
+    const strong = container.querySelector("strong");
+    expect(strong).not.toBeNull();
+    expect(strong).toHaveTextContent("Step 1:");
+    expect(screen.getByText(/Activate perks/)).toBeInTheDocument();
+
+    const em = container.querySelector("em");
+    expect(em).not.toBeNull();
+    expect(em).toHaveTextContent("note");
+
+    const del = container.querySelector("del");
+    expect(del).not.toBeNull();
+    expect(del).toHaveTextContent("old");
+  });
+
+  it("renders multiple bold spans in one line", () => {
+    const { container } = render(
+      <PageMarkdown content="**First** then **Second** and __Third__." />,
+    );
+
+    const strongs = Array.from(container.querySelectorAll("strong")).map(
+      (el) => el.textContent,
+    );
+    expect(strongs).toEqual(["First", "Second", "Third"]);
+  });
+
+  it("renders nested bold with inline code and links", () => {
+    const { container } = render(
+      <PageMarkdown
+        content="**[Google AI Ultra](https://example.com)** and **run `npm test` now**"
+      />,
+    );
+
+    const link = screen.getByRole("link", { name: "Google AI Ultra" });
+    expect(link).toHaveAttribute("href", "https://example.com");
+    expect(link.closest("strong")).not.toBeNull();
+
+    const code = container.querySelector("strong code");
+    expect(code).not.toBeNull();
+    expect(code).toHaveTextContent("npm test");
+  });
+
+  it("handles deeply nested formatting safely", () => {
+    const { container } = render(
+      <PageMarkdown
+        content="__~~**nested bold strike**~~__ and ~~__*italic inside*__~~"
+      />,
+    );
+
+    expect(container.querySelector("strong del strong")).toHaveTextContent(
+      "nested bold strike",
+    );
+    expect(container.querySelector("del strong em")).toHaveTextContent(
+      "italic inside",
+    );
   });
 });
