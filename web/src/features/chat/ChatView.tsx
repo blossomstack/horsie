@@ -34,6 +34,8 @@ import {
 import { BotAvatar } from "../../components";
 import { useAppStore, useRouter } from "../../state";
 import { Composer } from "./Composer";
+import { ApiError } from "../../api";
+import { CONFLICT_MESSAGE } from "../inbox/questionModel";
 import { ApprovalCard, AskUserCard } from "./InteractivePrompts";
 import { LightboxModal } from "./LightboxModal";
 import { TimelineItemView } from "./MessageItem";
@@ -673,9 +675,14 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
   );
 
   // Interactive prompt handlers (throw on error so card preserves input / stays visible!)
+  // `delivered: false` means the prompt was already answered (e.g. from the Inbox):
+  // surface it as a 409 so the card shows "Already answered elsewhere".
   const handleSubmitQuestion = useCallback(
     async (requestId: string, answer: SubmitQuestionAnswerRequest) => {
-      await submitQuestionAnswer(api, requestId, answer);
+      const res = await submitQuestionAnswer(api, requestId, answer);
+      if (res && res.delivered === false) {
+        throw new ApiError(409, "conflict", CONFLICT_MESSAGE);
+      }
       setTranscript((prev) =>
         prev.pendingQuestion?.id === requestId ? { ...prev, pendingQuestion: null } : prev,
       );
@@ -685,13 +692,24 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
 
   const handleApprovalDecision = useCallback(
     async (requestId: string, decision: ApprovalDecision) => {
-      await submitApprovalDecision(api, requestId, decision);
+      const res = await submitApprovalDecision(api, requestId, decision);
+      if (res && res.delivered === false) {
+        throw new ApiError(409, "conflict", CONFLICT_MESSAGE);
+      }
       setTranscript((prev) =>
         prev.pendingApproval?.id === requestId ? { ...prev, pendingApproval: null } : prev,
       );
     },
     [api],
   );
+
+  const handleClosePrompt = useCallback((requestId: string) => {
+    setTranscript((prev) => ({
+      ...prev,
+      pendingApproval: prev.pendingApproval?.id === requestId ? null : prev.pendingApproval,
+      pendingQuestion: prev.pendingQuestion?.id === requestId ? null : prev.pendingQuestion,
+    }));
+  }, []);
 
   // Header controls handlers
   const handleRenameTitle = useCallback(
@@ -1001,12 +1019,14 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
               <ApprovalCard
                 request={transcript.pendingApproval}
                 onDecide={handleApprovalDecision}
+                onClose={handleClosePrompt}
               />
             )}
             {transcript.pendingQuestion && (
               <AskUserCard
                 request={transcript.pendingQuestion}
                 onSubmit={handleSubmitQuestion}
+                onClose={handleClosePrompt}
               />
             )}
           </div>

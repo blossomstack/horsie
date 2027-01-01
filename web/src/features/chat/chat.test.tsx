@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ApiError,
   HorsieApiClient,
   HorsieEventStream,
   type ApprovalRequest,
@@ -282,23 +283,21 @@ describe("Interactive prompts error recovery", () => {
     const onSubmit = vi.fn().mockRejectedValueOnce(new Error("Server unreachable"));
     render(<AskUserCard request={request} onSubmit={onSubmit} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /staging/i }));
-    const textarea = screen.getByLabelText(/freeform answer/i) as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "Deploy after 5pm" } });
+    fireEvent.click(screen.getByRole("radio", { name: /staging/i }));
+    fireEvent.click(screen.getByRole("button", { name: /other/i }));
+    const input = screen.getByLabelText(/other answer/i) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Deploy after 5pm" } });
 
-    fireEvent.click(screen.getByRole("button", { name: /^submit$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
 
     // Error banner appears AND typed input + selection remain intact!
     expect(await screen.findByRole("alert")).toHaveTextContent("Server unreachable");
-    expect(textarea.value).toBe("Deploy after 5pm");
-    expect(screen.getByRole("button", { name: /staging/i })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(input.value).toBe("Deploy after 5pm");
+    expect(screen.getByRole("radio", { name: /staging/i })).toHaveAttribute("aria-checked", "true");
 
     // Retry succeeds
     onSubmit.mockResolvedValueOnce(undefined);
-    fireEvent.click(screen.getByRole("button", { name: /^submit$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
     await waitFor(() => {
       expect(onSubmit).toHaveBeenCalledTimes(2);
       expect(onSubmit).toHaveBeenLastCalledWith("q-1", {
@@ -323,19 +322,68 @@ describe("Interactive prompts error recovery", () => {
     const onDecide = vi.fn().mockRejectedValueOnce(new Error("Network timeout"));
     render(<ApprovalCard request={request} onDecide={onDecide} />);
 
-    expect(screen.getByText("rm -rf /tmp/build-cache")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /^allow$/i }));
+    expect(screen.getByText("$ rm -rf /tmp/build-cache")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: /allow once/i }));
+    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
 
     // Card remains visible with inline error
     expect(await screen.findByRole("alert")).toHaveTextContent("Network timeout");
-    expect(screen.getByRole("button", { name: /^allow$/i })).toBeEnabled();
+    expect(screen.getByRole("radio", { name: /allow once/i })).toBeEnabled();
 
     // Retry with Allow for Session
     onDecide.mockResolvedValueOnce(undefined);
-    fireEvent.click(screen.getByRole("button", { name: /allow for session/i }));
+    fireEvent.click(screen.getByRole("radio", { name: /allow for session/i }));
+    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
     await waitFor(() => {
       expect(onDecide).toHaveBeenLastCalledWith("apr-1", { type: "AllowForSession" });
     });
+  });
+
+  it("ApprovalCard: keyboard 3 picks Deny, the reason is sent, Enter submits", async () => {
+    const request: ApprovalRequest = {
+      id: "apr-2",
+      sessionId: "sess-1",
+      toolCallId: "tc-3",
+      toolName: "bash",
+      arguments: { command: "git push --force" },
+      reason: "Force push",
+      source: "Rule",
+    };
+    const onDecide = vi.fn().mockResolvedValue(undefined);
+    render(<ApprovalCard request={request} onDecide={onDecide} />);
+
+    const form = screen.getByTestId("question-form-approval-apr-2");
+    fireEvent.keyDown(form, { key: "3" });
+    expect(screen.getByRole("radio", { name: /deny/i })).toHaveAttribute("aria-checked", "true");
+    fireEvent.change(screen.getByLabelText(/reason for denying/i), {
+      target: { value: "use a PR" },
+    });
+    fireEvent.keyDown(form, { key: "Enter" });
+    await waitFor(() => {
+      expect(onDecide).toHaveBeenCalledWith("apr-2", { type: "Deny", value: "use a PR" });
+    });
+  });
+
+  it("ApprovalCard shows 'Already answered elsewhere' on a 409 and can be closed", async () => {
+    const request: ApprovalRequest = {
+      id: "apr-3",
+      sessionId: "sess-1",
+      toolCallId: "tc-4",
+      toolName: "read_file",
+      arguments: { path: "/etc/hosts" },
+      reason: "",
+      source: "User",
+    };
+    const onDecide = vi.fn().mockRejectedValue(new ApiError(409, "conflict", "gone"));
+    const onClose = vi.fn();
+    render(<ApprovalCard request={request} onDecide={onDecide} onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole("radio", { name: /allow once/i }));
+    fireEvent.click(screen.getByRole("button", { name: /submit/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Already answered elsewhere");
+    expect(screen.getByRole("radio", { name: /allow once/i })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /close/i }));
+    expect(onClose).toHaveBeenCalledWith("apr-3");
   });
 });
 
