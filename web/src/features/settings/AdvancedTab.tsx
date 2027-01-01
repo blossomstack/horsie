@@ -143,87 +143,37 @@ export function AdvancedTab({
   return (
     <div className="flex flex-col gap-5">
       <SettingsPageHeader
-        title="Advanced"
-        description="Classifier and utility models, retention, concurrency limits, and fleet-wide instructions."
+        title="Classifier & Utility"
+        description="Auto-mode safety classifier and background title generation models."
       />
       {error && <InlineBanner tone="error" message={error} onDismiss={() => setError(null)} />}
       {notice && <InlineBanner tone="success" message={notice} onDismiss={() => setNotice(null)} />}
 
       <SettingsCard
-        title="Approval Classifier"
-        description="Model used by Auto permission mode to decide whether a tool call is safe."
+        title="Auto Mode Safety Classifier"
+        description="Native Auto-mode safety model (unset disables Auto mode)."
       >
-        <div className="flex flex-col gap-3">
-          <ProviderModelFields
-            idPrefix="classifier"
-            providers={providers}
-            providerId={draft.classifierProviderId}
-            modelId={draft.classifierModelId}
-            emptyLabel="Use session model"
-            onChange={(p, m) => setDraft({ ...draft, classifierProviderId: p, classifierModelId: m })}
-          />
-          <FieldLabel label="Timeout (seconds)" htmlFor="classifier-timeout">
-            <input
-              id="classifier-timeout"
-              inputMode="numeric"
-              className={`${INPUT_CLASS} max-w-[10rem]`}
-              value={draft.classifierTimeoutSecs}
-              onChange={(e) => setDraft({ ...draft, classifierTimeoutSecs: e.target.value })}
-            />
-          </FieldLabel>
-        </div>
+        <ProviderModelFields
+          idPrefix="classifier"
+          providers={providers}
+          providerId={draft.classifierProviderId}
+          modelId={draft.classifierModelId}
+          emptyLabel="None (disables Auto mode)"
+          onChange={(p, m) => setDraft({ ...draft, classifierProviderId: p, classifierModelId: m })}
+        />
       </SettingsCard>
 
       <SettingsCard
-        title="Utility Model"
-        description="Cheap model for session titles, issue titles, and other background utilities."
+        title="Title Generation Model"
+        description="Falls back to Safety Classifier when unset."
       >
         <ProviderModelFields
           idPrefix="title-model"
           providers={providers}
           providerId={draft.titleProviderId}
           modelId={draft.titleModelId}
-          emptyLabel="Automatic"
+          emptyLabel="Fallback to Safety Classifier"
           onChange={(p, m) => setDraft({ ...draft, titleProviderId: p, titleModelId: m })}
-        />
-      </SettingsCard>
-
-      <SettingsCard title="Limits & Retention">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <FieldLabel
-            label="Archive Retention (days)"
-            hint="Archived sessions older than this are deleted"
-            htmlFor="archive-retention"
-          >
-            <input
-              id="archive-retention"
-              inputMode="numeric"
-              className={INPUT_CLASS}
-              value={draft.archiveRetentionDays}
-              onChange={(e) => setDraft({ ...draft, archiveRetentionDays: e.target.value })}
-            />
-          </FieldLabel>
-          <FieldLabel label="Max Subagents per Session" htmlFor="max-subagents">
-            <input
-              id="max-subagents"
-              inputMode="numeric"
-              className={INPUT_CLASS}
-              value={draft.maxSubagentsPerSession}
-              onChange={(e) => setDraft({ ...draft, maxSubagentsPerSession: e.target.value })}
-            />
-          </FieldLabel>
-        </div>
-      </SettingsCard>
-
-      <SettingsCard
-        title="Fleet Maintainer Instructions"
-        description="Markdown appended to every space maintainer's instructions."
-      >
-        <textarea
-          aria-label="Fleet maintainer instructions"
-          className={`${INPUT_CLASS} min-h-[10rem] font-mono text-[0.78125rem]`}
-          value={draft.fleetMaintainerInstructionsMd}
-          onChange={(e) => setDraft({ ...draft, fleetMaintainerInstructionsMd: e.target.value })}
         />
       </SettingsCard>
 
