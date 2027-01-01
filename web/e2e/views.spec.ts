@@ -211,11 +211,11 @@ test("one title bar per view, phone and desktop, and the UI text size", async ({
 
   await test.step("collapsed sidebar: expand button lives in the title bar", async () => {
     await page.goto(BASE() + "/hq");
-    await page.getByRole("button", { name: "Collapse sidebar" }).click();
+    await page.getByRole("button", { name: "Collapse global sidebar" }).click();
     const header = page.getByTestId("view-header");
-    await expect(header.getByRole("button", { name: "Expand sidebar" })).toBeVisible();
+    await expect(header.getByRole("button", { name: "Expand global sidebar" })).toBeVisible();
     await snap("desktop-collapsed");
-    await header.getByRole("button", { name: "Expand sidebar" }).click();
+    await header.getByRole("button", { name: "Expand global sidebar" }).click();
     await expect(page.getByRole("complementary", { name: "Global navigation" })).toBeVisible();
   });
 

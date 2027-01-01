@@ -2,7 +2,16 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HorsieApiClient, HorsieEventStream } from "../api";
 import { AppShell, AuthGate } from "../components";
-import { AppStoreProvider, RouterProvider, ThemeProvider, useAppStore } from "../state";
+import {
+  AppStoreProvider,
+  GLOBAL_RAIL_STORAGE_KEY,
+  LEGACY_SIDEBAR_STORAGE_KEY,
+  nextRailCollapse,
+  RouterProvider,
+  SPACE_RAIL_STORAGE_KEY,
+  ThemeProvider,
+  useAppStore,
+} from "../state";
 
 function makeMockFetch(authenticated: boolean) {
   return vi.fn<typeof fetch>(async (input) => {
@@ -218,14 +227,11 @@ describe("AppShell & AuthGate", () => {
     expect(await within(spaceRail).findByText("Build Web UX")).toBeInTheDocument();
     expect(within(spaceRail).getByText("7")).toBeInTheDocument();
 
-    // Collapse sidebar with Cmd+B -> re-expand button appears in detail header
+    // Cmd+B on a space route collapses the global rail first; the space rail stays open.
     fireEvent.keyDown(window, { key: "b", metaKey: true });
-    expect(screen.getByRole("button", { name: /expand sidebar/i })).toBeInTheDocument();
-    expect(window.localStorage.getItem("horsie_sidebar_collapsed")).toBe("true");
-
-    // Re-expand via header button
-    fireEvent.click(screen.getByRole("button", { name: /expand sidebar/i }));
-    expect(screen.queryByRole("button", { name: /expand sidebar/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "Global navigation" })).not.toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: /HorsieDev navigation/i })).toBeInTheDocument();
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("true");
   });
 
   it("has no Sign Out in the sidebar and one title bar holding the view's title", async () => {
@@ -269,7 +275,7 @@ describe("AppShell & AuthGate", () => {
         field.dispatchEvent(ev);
         expect(ev.defaultPrevented).toBe(false);
       }
-      expect(screen.queryByRole("button", { name: /expand sidebar/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /expand global sidebar/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("dialog", { name: /quick switcher/i })).not.toBeInTheDocument();
 
       // Cmd+K is not an editing key, so it still opens the switcher from a field.
@@ -279,5 +285,184 @@ describe("AppShell & AuthGate", () => {
       field.remove();
       platform.mockRestore();
     }
+  });
+});
+
+describe("independent Global / Space sidebars", () => {
+  const GLOBAL = { name: "Global navigation" };
+  const SPACE = { name: "HorsieDev navigation" };
+  const cmdB = () => fireEvent.keyDown(window, { key: "b", metaKey: true });
+  const header = () => screen.getByTestId("view-header");
+  const spaceHeaderBtn = (name: string) =>
+    within(screen.getByRole("complementary", SPACE)).queryByRole("button", { name });
+  const headerBtn = (name: string) => within(header()).queryByRole("button", { name });
+
+  /** Asserts which rails are rendered and where every restore button sits. */
+  function expectRails(globalOpen: boolean, spaceOpen: boolean | null) {
+    const g = screen.queryByRole("complementary", GLOBAL);
+    const s = screen.queryByRole("complementary", SPACE);
+    if (globalOpen) expect(g).toBeInTheDocument();
+    else expect(g).not.toBeInTheDocument();
+    if (spaceOpen) expect(s).toBeInTheDocument();
+    else expect(s).not.toBeInTheDocument();
+
+    const onSpaceRoute = spaceOpen !== null;
+    // Global restore: in the space rail header when it's open, otherwise in the view header.
+    if (spaceOpen) {
+      expect(Boolean(spaceHeaderBtn("Expand global sidebar"))).toBe(!globalOpen);
+      expect(headerBtn("Expand global sidebar")).toBeNull();
+    } else {
+      expect(Boolean(headerBtn("Expand global sidebar"))).toBe(!globalOpen);
+    }
+    expect(Boolean(headerBtn("Expand space sidebar"))).toBe(onSpaceRoute && !spaceOpen);
+  }
+
+  async function openSpace() {
+    fireEvent.click(await screen.findByRole("button", { name: /HorsieDev/i }));
+    await screen.findByRole("complementary", SPACE);
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/hq");
+  });
+
+  it("collapses only the global rail and restores it from the space rail header", async () => {
+    render(<Harness authenticated={true} />);
+    await openSpace();
+    expectRails(true, true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse global sidebar" }));
+    expectRails(false, true);
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("true");
+    expect(window.localStorage.getItem(SPACE_RAIL_STORAGE_KEY)).toBe("false");
+
+    fireEvent.click(spaceHeaderBtn("Expand global sidebar")!);
+    expectRails(true, true);
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("false");
+  });
+
+  it("collapses only the space rail and restores it from the view header", async () => {
+    render(<Harness authenticated={true} />);
+    await openSpace();
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse space sidebar" }));
+    expectRails(true, false);
+    expect(window.localStorage.getItem(SPACE_RAIL_STORAGE_KEY)).toBe("true");
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("false");
+
+    fireEvent.click(headerBtn("Expand space sidebar")!);
+    expectRails(true, true);
+  });
+
+  it("collapses both in either order and restores each independently", async () => {
+    render(<Harness authenticated={true} />);
+    await openSpace();
+
+    // Space first, then global.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse space sidebar" }));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse global sidebar" }));
+    expectRails(false, false);
+
+    // Restore global alone: space stays collapsed.
+    fireEvent.click(headerBtn("Expand global sidebar")!);
+    expectRails(true, false);
+
+    fireEvent.click(headerBtn("Expand space sidebar")!);
+    expectRails(true, true);
+
+    // Global first, then space.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse global sidebar" }));
+    expectRails(false, true);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse space sidebar" }));
+    expectRails(false, false);
+
+    // Restore space alone: global stays collapsed, its restore moves to the space rail.
+    fireEvent.click(headerBtn("Expand space sidebar")!);
+    expectRails(false, true);
+    fireEvent.click(spaceHeaderBtn("Expand global sidebar")!);
+    expectRails(true, true);
+  });
+
+  it("on HQ routes only the global rail collapses; the view header restores it", async () => {
+    window.localStorage.setItem(SPACE_RAIL_STORAGE_KEY, "true");
+    render(<Harness authenticated={true} />);
+    await screen.findByText("HorsieDev");
+    expectRails(true, null);
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse global sidebar" }));
+    expectRails(false, null);
+    fireEvent.click(headerBtn("Expand global sidebar")!);
+    expectRails(true, null);
+  });
+
+  it("⌘B toggles the global rail on HQ routes", async () => {
+    render(<Harness authenticated={true} />);
+    await screen.findByText("HorsieDev");
+
+    cmdB();
+    expectRails(false, null);
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("true");
+    cmdB();
+    expectRails(true, null);
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("false");
+  });
+
+  it("⌘B steps the rails one by one on space routes", async () => {
+    render(<Harness authenticated={true} />);
+    await openSpace();
+
+    cmdB();
+    expectRails(false, true);
+    cmdB();
+    expectRails(false, false);
+    cmdB();
+    expectRails(true, true);
+
+    // From a click-made state (space only collapsed), ⌘B collapses the rest.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse space sidebar" }));
+    cmdB();
+    expectRails(false, false);
+  });
+
+  it("restores persisted state on load", async () => {
+    window.localStorage.setItem(GLOBAL_RAIL_STORAGE_KEY, "false");
+    window.localStorage.setItem(SPACE_RAIL_STORAGE_KEY, "true");
+    render(<Harness authenticated={true} />);
+    await screen.findByText("HorsieDev");
+    fireEvent.click(screen.getByRole("button", { name: /HorsieDev/i }));
+    await screen.findByRole("button", { name: "Expand space sidebar" });
+    expectRails(true, false);
+  });
+
+  it("migrates the legacy collapsed flag to both rails collapsed", async () => {
+    window.localStorage.setItem(LEGACY_SIDEBAR_STORAGE_KEY, "true");
+    render(<Harness authenticated={true} />);
+    await screen.findByRole("button", { name: "Expand global sidebar" });
+    expectRails(false, null);
+    expect(window.localStorage.getItem(LEGACY_SIDEBAR_STORAGE_KEY)).toBeNull();
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("true");
+    expect(window.localStorage.getItem(SPACE_RAIL_STORAGE_KEY)).toBe("true");
+  });
+
+  it("migrates the legacy expanded flag to both rails open", async () => {
+    window.localStorage.setItem(LEGACY_SIDEBAR_STORAGE_KEY, "false");
+    render(<Harness authenticated={true} />);
+    await screen.findByRole("complementary", GLOBAL);
+    expect(window.localStorage.getItem(LEGACY_SIDEBAR_STORAGE_KEY)).toBeNull();
+    expect(window.localStorage.getItem(GLOBAL_RAIL_STORAGE_KEY)).toBe("false");
+    expect(window.localStorage.getItem(SPACE_RAIL_STORAGE_KEY)).toBe("false");
+  });
+
+  it("nextRailCollapse covers every state", () => {
+    const s = (global: boolean, space: boolean) => ({ global, space });
+    // HQ: toggle global only, leave space untouched.
+    expect(nextRailCollapse(s(false, true), false)).toEqual(s(true, true));
+    expect(nextRailCollapse(s(true, false), false)).toEqual(s(false, false));
+    // Space route cycle.
+    expect(nextRailCollapse(s(false, false), true)).toEqual(s(true, false));
+    expect(nextRailCollapse(s(true, false), true)).toEqual(s(true, true));
+    expect(nextRailCollapse(s(true, true), true)).toEqual(s(false, false));
+    expect(nextRailCollapse(s(false, true), true)).toEqual(s(true, true));
   });
 });
