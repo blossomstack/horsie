@@ -1208,6 +1208,38 @@ impl SessionRunState {
             && self.suppressed_interrupts == 0
             && self.optimistic_turn_owner.is_none()
     }
+
+    /// Applies `AgentEvent::TurnStart` to this session's run state: marks the turn running,
+    /// clears optimistic turn ownership, and clears stale notices from previous turns.
+    fn on_turn_start(&mut self) {
+        self.is_running = true;
+        self.optimistic_turn_owner = None;
+        self.notices.clear();
+    }
+
+    /// Appends a notice, deduplicating identical error notices so a single failure
+    /// (e.g. `AgentEvent::Error` followed by `AgentEvent::TurnEnd` error) never stacks
+    /// duplicate red banners.
+    fn push_notice(&mut self, message: String, is_error: bool) {
+        if is_error && self.notices.iter().any(|(m, err)| *err && m == &message) {
+            return;
+        }
+        self.notices.push((message, is_error));
+    }
+
+    /// Dismisses the first notice matching `(text, is_error)`. Returns `true` if removed.
+    fn dismiss_notice(&mut self, text: &str, is_error: bool) -> bool {
+        if let Some(pos) = self
+            .notices
+            .iter()
+            .position(|(m, err)| *err == is_error && m == text)
+        {
+            self.notices.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Removes the queued messages a user Stop dropped (`dropped` ids, from the interrupt response)
@@ -1396,8 +1428,7 @@ fn reconcile_optimistic_send_outcome(
             if run.optimistic_turn_owner.as_deref() == Some(msg_id.as_str()) {
                 run.optimistic_turn_owner = None;
             }
-            run.notices
-                .push((format!("Failed to send message: {error}"), true));
+            run.push_notice(format!("Failed to send message: {error}"), true);
         }
     }
 }
@@ -1468,6 +1499,24 @@ impl CachedTimelineItem {
             Self::Notice { id, text, is_error } => (id.as_str(), text.len(), *is_error),
         }
     }
+
+    fn is_unchanged_from(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Notice {
+                    id: id_a,
+                    text: text_a,
+                    is_error: err_a,
+                },
+                Self::Notice {
+                    id: id_b,
+                    text: text_b,
+                    is_error: err_b,
+                },
+            ) => id_a == id_b && text_a == text_b && err_a == err_b,
+            _ => self.unchanged_key() == other.unchanged_key(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1480,7 +1529,7 @@ struct TimelineFingerprint {
     live_text_len: usize,
     live_tool_id: Option<String>,
     pending_question_id: Option<String>,
-    notices_len: usize,
+    notices: Vec<(String, bool)>,
     pending_messages_len: usize,
     last_pending_id: Option<String>,
 }
@@ -6153,8 +6202,7 @@ impl TiApp {
                     .session_runs
                     .entry(source_session_id)
                     .or_default();
-                run.notices
-                    .push((format!("Failed to fork session: {err}"), true));
+                run.push_notice(format!("Failed to fork session: {err}"), true);
                 cx.notify();
             }
         }
@@ -9365,7 +9413,7 @@ impl TiApp {
             Ok(resp) if resp.compacted_count == 0 => {
                 let msg = "History is already compact (nothing to compact yet).".to_string();
                 let run = self.session_runs.entry(bot.session_id.clone()).or_default();
-                run.notices.push((msg.clone(), false));
+                run.push_notice(msg.clone(), false);
                 if is_active_bot_settings {
                     self.bot_settings_feedback = Some(msg);
                 }
@@ -9386,7 +9434,7 @@ impl TiApp {
                 }
                 let msg = format!("Compacted {} older messages.", resp.compacted_count);
                 let run = self.session_runs.entry(bot.session_id.clone()).or_default();
-                run.notices.push((msg.clone(), false));
+                run.push_notice(msg.clone(), false);
                 if is_active_bot_settings {
                     self.bot_settings_feedback = Some(msg);
                 }
@@ -9394,7 +9442,7 @@ impl TiApp {
             Err(err) => {
                 let msg = format!("Compaction failed: {err}");
                 let run = self.session_runs.entry(bot.session_id.clone()).or_default();
-                run.notices.push((msg.clone(), true));
+                run.push_notice(msg.clone(), true);
                 if is_active_bot_settings {
                     self.bot_settings_feedback = Some(msg);
                 }
@@ -15347,6 +15395,18 @@ impl TiApp {
         });
     }
 
+    fn dismiss_active_notice(&mut self, text: &str, is_error: bool, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id().map(str::to_string) else {
+            return;
+        };
+        if let Some(run) = self.session_runs.get_mut(&session_id) {
+            if run.dismiss_notice(text, is_error) {
+                self.prune_idle_session_runs();
+                cx.notify();
+            }
+        }
+    }
+
     fn compute_timeline_fingerprint(&self) -> TimelineFingerprint {
         let active_run = self.active_run();
         TimelineFingerprint {
@@ -15362,7 +15422,9 @@ impl TiApp {
             pending_question_id: active_run
                 .and_then(|r| r.pending_question.as_ref())
                 .map(|q| q.id.clone()),
-            notices_len: active_run.map(|r| r.notices.len()).unwrap_or(0),
+            notices: active_run
+                .map(|r| r.notices.clone())
+                .unwrap_or_default(),
             pending_messages_len: active_run.map(|r| r.pending_messages.len()).unwrap_or(0),
             last_pending_id: active_run
                 .and_then(|r| r.pending_messages.last())
@@ -15480,7 +15542,7 @@ impl TiApp {
                     .cached_timeline
                     .iter()
                     .zip(new_items.iter())
-                    .take_while(|(a, b)| a.unchanged_key() == b.unchanged_key())
+                    .take_while(|(a, b)| a.is_unchanged_from(b))
                     .count();
                 if common_prefix < old_len || common_prefix < new_len {
                     self.chat_list_state
@@ -15591,10 +15653,10 @@ impl TiApp {
 
         let Some(client) = self.server_client.clone() else {
             let run_state = self.session_runs.entry(session.id.clone()).or_default();
-            run_state.notices.push((
+            run_state.push_notice(
                 "Not connected to Horsie server. Configure Settings -> Server Connection.".into(),
                 true,
-            ));
+            );
             cx.notify();
             return;
         };
@@ -16022,8 +16084,7 @@ impl TiApp {
             }
         }
         let run = self.session_runs.entry(session_id.to_string()).or_default();
-        run.notices
-            .push((format!("Failed to submit answer: {err}"), true));
+        run.push_notice(format!("Failed to submit answer: {err}"), true);
         cx.notify();
     }
 
@@ -16079,8 +16140,7 @@ impl TiApp {
     fn restore_failed_approval(&mut self, session_id: &str, req: ApprovalRequest, err: String) {
         let run = self.session_runs.entry(session_id.to_string()).or_default();
         restore_prompt_if_vacant(&mut run.pending_approval, req);
-        run.notices
-            .push((format!("Failed to submit approval decision: {err}"), true));
+        run.push_notice(format!("Failed to submit approval decision: {err}"), true);
     }
 
     fn submit_question_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -17416,8 +17476,7 @@ impl TiApp {
         match event {
             AgentEvent::TurnStart { session_id } => {
                 let run = self.session_runs.entry(session_id).or_default();
-                run.is_running = true;
-                run.optimistic_turn_owner = None;
+                run.on_turn_start();
             }
             AgentEvent::MessageAdded {
                 session_id,
@@ -17564,8 +17623,7 @@ impl TiApp {
                         PolicyDecisionSource::CircuitBreaker => "Circuit breaker",
                     };
                     let run = self.session_runs.entry(session_id).or_default();
-                    run.notices
-                        .push((format!("{src_label} blocked `{tool_name}`: {reason}"), true));
+                    run.push_notice(format!("{src_label} blocked `{tool_name}`: {reason}"), true);
                 }
             }
             AgentEvent::Interrupted { session_id } => {
@@ -17578,8 +17636,7 @@ impl TiApp {
                     should_auto_scroll = true;
                 }
                 let run = self.session_runs.entry(session_id).or_default();
-                run.notices
-                    .push(("Session interrupted by user.".to_string(), false));
+                run.push_notice("Session interrupted by user.".to_string(), false);
                 run.is_running = false;
                 run.optimistic_turn_owner = None;
                 run.cancel_token = None;
@@ -17607,7 +17664,7 @@ impl TiApp {
                         should_auto_scroll = true;
                     }
                     let run = self.session_runs.entry(session_id.clone()).or_default();
-                    run.notices.push((notice, true));
+                    run.push_notice(notice, true);
                     run.is_running = false;
                     run.optimistic_turn_owner = None;
                     run.cancel_token = None;
@@ -17650,7 +17707,7 @@ impl TiApp {
                     should_auto_scroll = true;
                 }
                 let run = self.session_runs.entry(session_id.clone()).or_default();
-                run.notices.push((message, true));
+                run.push_notice(message, true);
                 run.is_running = false;
                 run.optimistic_turn_owner = None;
                 run.cancel_token = None;
@@ -29612,36 +29669,57 @@ impl TiApp {
                     .into_any_element()
             }
 
-            CachedTimelineItem::Notice { id, text, is_error } => div()
-                .w_full()
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(theme.secondary)
-                .border_1()
-                .border_color(if *is_error {
-                    gpui::Hsla::from(rgb(0xf85149))
-                } else {
-                    theme.border
-                })
-                .text_xs()
-                .text_color(if *is_error {
-                    gpui::Hsla::from(rgb(0xf85149))
-                } else {
-                    theme.muted_foreground
-                })
-                .child(
-                    self.markdown_view(
-                        SharedString::from(format!("tv-{id}")),
-                        text.clone(),
-                        cx,
-                    )
-                    .h_auto()
+            CachedTimelineItem::Notice { id, text, is_error } => {
+                let notice_text = text.clone();
+                let notice_is_error = *is_error;
+                div()
                     .w_full()
-                    .selectable(true),
-                )
-                .into_any_element(),
+                    .flex_shrink_0()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(if *is_error {
+                        gpui::Hsla::from(rgb(0xf85149))
+                    } else {
+                        theme.border
+                    })
+                    .text_xs()
+                    .text_color(if *is_error {
+                        gpui::Hsla::from(rgb(0xf85149))
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                self.markdown_view(
+                                    SharedString::from(format!("tv-{id}")),
+                                    text.clone(),
+                                    cx,
+                                )
+                                .h_auto()
+                                .w_full()
+                                .selectable(true),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("notice-dismiss-{id}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismiss_active_notice(&notice_text, notice_is_error, cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
         };
 
         let item_pb = if is_last {
@@ -35768,5 +35846,95 @@ mod state_machine_tests {
         assert_eq!(server_identity(&remote_a), server_identity(&remote_a2));
         assert_ne!(server_identity(&remote_a), server_identity(&remote_b));
         assert_ne!(server_identity(&local), server_identity(&remote_a));
+    }
+
+    #[test]
+    fn turn_start_clears_stale_notices_and_preserves_in_turn_notices() {
+        let mut run = SessionRunState::default();
+        run.push_notice("You've hit your 5-hour limit".into(), true);
+        run.push_notice("Session interrupted by user.".into(), false);
+        assert_eq!(run.notices.len(), 2);
+        assert!(!run.is_idle());
+
+        // New turn starts (e.g. bot wake-up, schedule, or Web/iOS send): stale notices cleared.
+        run.on_turn_start();
+        assert!(run.is_running);
+        assert!(run.optimistic_turn_owner.is_none());
+        assert!(
+            run.notices.is_empty(),
+            "TurnStart must clear stale notices from prior turns"
+        );
+
+        // Notices emitted during the new turn remain visible after it finishes until the next turn.
+        run.push_notice("Policy blocked `bash`: denied".into(), true);
+        run.is_running = false;
+        assert_eq!(run.notices.len(), 1);
+        assert_eq!(run.notices[0], ("Policy blocked `bash`: denied".into(), true));
+
+        // Subsequent turn clears them again.
+        run.on_turn_start();
+        assert!(run.notices.is_empty());
+    }
+
+    #[test]
+    fn push_notice_deduplicates_identical_error_notices() {
+        let mut run = SessionRunState::default();
+        // Both AgentEvent::Error and AgentEvent::TurnEnd { stop_reason: Error(...) } fire
+        // with the same message for a single failed turn.
+        run.push_notice("rate limit exceeded".into(), true);
+        run.push_notice("rate limit exceeded".into(), true);
+        assert_eq!(run.notices.len(), 1);
+
+        // A distinct error message is still added.
+        run.push_notice("connection reset".into(), true);
+        assert_eq!(run.notices.len(), 2);
+
+        // Repeating an earlier identical error is also deduplicated.
+        run.push_notice("rate limit exceeded".into(), true);
+        assert_eq!(run.notices.len(), 2);
+
+        // Non-error info notice with the same text is distinct from an error notice.
+        run.push_notice("rate limit exceeded".into(), false);
+        assert_eq!(run.notices.len(), 3);
+    }
+
+    #[test]
+    fn dismiss_notice_removes_entry_and_allows_idle_cleanup() {
+        let mut run = SessionRunState::default();
+        run.push_notice("Error A".into(), true);
+        run.push_notice("Error B".into(), true);
+        assert!(!run.is_idle());
+
+        // Dismissing a non-existent notice is a no-op.
+        assert!(!run.dismiss_notice("Error C", true));
+        assert!(!run.dismiss_notice("Error A", false));
+        assert_eq!(run.notices.len(), 2);
+
+        // Dismissing the first notice leaves the second.
+        assert!(run.dismiss_notice("Error A", true));
+        assert_eq!(run.notices, vec![("Error B".into(), true)]);
+        assert!(!run.is_idle());
+
+        // Dismissing the last notice makes the idle run clean and prunable.
+        assert!(run.dismiss_notice("Error B", true));
+        assert!(run.notices.is_empty());
+        assert!(run.is_idle());
+    }
+
+    #[test]
+    fn notice_unchanged_check_detects_same_length_text_change() {
+        use super::CachedTimelineItem;
+        let a = CachedTimelineItem::Notice {
+            id: "notice-0".into(),
+            text: "Error A".into(),
+            is_error: true,
+        };
+        let b = CachedTimelineItem::Notice {
+            id: "notice-0".into(),
+            text: "Error B".into(),
+            is_error: true,
+        };
+        assert!(a.is_unchanged_from(&a));
+        assert!(!a.is_unchanged_from(&b));
     }
 }
