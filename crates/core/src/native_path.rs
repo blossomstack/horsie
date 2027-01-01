@@ -421,9 +421,10 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
     // only outside quotes: inside `"..."` or `'...'`, `$'` is literal text (N3).
     let mut cleaned = String::with_capacity(raw.len());
     let mut quote: Option<char> = None;
-    // Quote state outside each open `$(`: a command substitution starts a fresh quoting
-    // context (even inside `"..."`), and its `)` restores the outer one.
-    let mut subst_stack: Vec<Option<char>> = Vec::new();
+    // One entry per open `(`: `Some(outer quote)` for a `$(` command substitution (it starts a
+    // fresh quoting context, even inside `"..."`, and its `)` restores the outer one), `None` for
+    // a plain `(` subshell/group, whose `)` must not end the substitution (L2).
+    let mut subst_stack: Vec<Option<Option<char>>> = Vec::new();
     while idx < all.len() {
         let c = all[idx];
         match quote {
@@ -444,7 +445,7 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
                     continue;
                 }
                 if c == '$' && all.get(idx + 1) == Some(&'(') {
-                    subst_stack.push(quote);
+                    subst_stack.push(Some(quote));
                     quote = None;
                     cleaned.push_str("$(");
                     idx += 2;
@@ -460,13 +461,19 @@ pub fn shell_words(raw: &str, keep_unquoted_backslashes: bool) -> Vec<String> {
             None => {}
         }
         if c == '$' && all.get(idx + 1) == Some(&'(') {
-            subst_stack.push(None);
+            subst_stack.push(Some(None));
             cleaned.push_str("$(");
             idx += 2;
             continue;
         }
+        if c == '(' {
+            subst_stack.push(None);
+            cleaned.push(c);
+            idx += 1;
+            continue;
+        }
         if c == ')' {
-            if let Some(outer) = subst_stack.pop() {
+            if let Some(Some(outer)) = subst_stack.pop() {
                 quote = outer;
             }
             cleaned.push(c);
@@ -654,6 +661,56 @@ pub fn normalized_for_search(text: &str) -> String {
     out
 }
 
+/// Windows env vars holding paths that commands commonly build on (the data dir defaults to
+/// `%USERPROFILE%\.horsie`; a per-user Git lives under `%LOCALAPPDATA%`).
+pub const WINDOWS_PATH_ENV_VARS: &[&str] = &[
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PROGRAMDATA", "ProgramData",
+    "COMSPEC", "ComSpec", "PUBLIC", "ALLUSERSPROFILE", "OneDrive", "HOMEDRIVE", "HOMEPATH",
+    "SYSTEMDRIVE", "SystemDrive", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir",
+    "ProgramFiles", "PROGRAMFILES", "ProgramW6432", "HOME",
+];
+
+/// Windows: replaces `$NAME` / `${NAME}` for [`WINDOWS_PATH_ENV_VARS`] with their values from
+/// this process's environment (which Git Bash inherits), respecting name boundaries
+/// (`$HOMEDRIVE` is not `$HOME` + `DRIVE`). Other variables are left as written.
+pub fn expand_windows_env_vars(s: &str) -> String {
+    let lookup = |name: &str| -> Option<String> {
+        WINDOWS_PATH_ENV_VARS
+            .contains(&name)
+            .then(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
+            .flatten()
+            .or_else(|| {
+                // `$HOME` falls back to `%USERPROFILE%`, as in Git Bash.
+                (name == "HOME").then(|| std::env::var("USERPROFILE").ok()).flatten()
+            })
+    };
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            let braced = chars.get(i + 1) == Some(&'{');
+            let start = if braced { i + 2 } else { i + 1 };
+            let mut end = start;
+            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let name: String = chars[start..end].iter().collect();
+            let closes = !braced || chars.get(end) == Some(&'}');
+            if !name.is_empty() && closes {
+                if let Some(val) = lookup(&name) {
+                    out.push_str(&val);
+                    i = if braced { end + 1 } else { end };
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Windows: the parts of a `:`-separated path list (`.:/c/x:/d/y`, as in Git Bash's `PATH`),
 /// keeping drive colons (`C:\x`, `C:/x`) inside their part. A word without a list separator
 /// yields nothing.
@@ -832,7 +889,11 @@ pub fn windows_shell_escape_hatch<S: AsRef<str>>(words: &[S]) -> Option<String> 
     }
     let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
     for (idx, word) in words.iter().enumerate() {
-        for token in word.split_whitespace() {
+        // Tokens inside a quoted `"$( … )"` keep their quotes and parens: strip them.
+        for token in word
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ';' | '`' | '$')))
+        {
             if is_windows_unparsed_shell(token) {
                 return Some(format!("'{token}' runs commands Horsie's policy can't check"));
             }
@@ -1022,6 +1083,21 @@ mod tests {
         assert!(words.iter().any(|w| w.contains("cmd")), "{words:?}");
         let words = shell_words(r#"echo "$(echo ')')"; cmd /c dir"#, false);
         assert!(words.iter().any(|w| w == "cmd"), "{words:?}");
+        // L2: a plain `(` inside `$(` doesn't end the substitution early, so `$'…'` after it is
+        // still ANSI-C quoting (decoded to `cmd`).
+        let tokens = |cmd: &str| -> Vec<String> {
+            shell_words(cmd, false)
+                .iter()
+                .flat_map(|w| w.split_whitespace().map(|t| t.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ';' | '$')).to_string()).collect::<Vec<_>>())
+                .collect()
+        };
+        for cmd in [r#"echo "$( (true); cmd //c dir)""#, r#"echo "$( (true); $'\x63md' //c dir)""#] {
+            let t = tokens(cmd);
+            assert!(t.iter().any(|w| w == "cmd"), "{cmd}: {t:?}");
+            if cfg!(windows) {
+                assert!(windows_shell_escape_hatch(&shell_words(cmd, false)).is_some(), "{cmd}");
+            }
+        }
     }
 
     #[test]
@@ -1031,6 +1107,18 @@ mod tests {
             assert!(matches!(sh(s), WinPath::Unresolvable(_)), "{s}");
         }
         assert!(!has_best_fit_lookalike(r"C:\Users\me\.horsie\ti.db"));
+    }
+
+    #[test]
+    fn windows_env_vars_expand_with_boundaries() {
+        let Ok(temp) = std::env::var("TMP").or_else(|_| std::env::var("TEMP")) else {
+            return;
+        };
+        let var = if std::env::var("TMP").is_ok() { "TMP" } else { "TEMP" };
+        assert_eq!(expand_windows_env_vars(&format!("${var}/x")), format!("{temp}/x"));
+        assert_eq!(expand_windows_env_vars(&format!("${{{var}}}/x")), format!("{temp}/x"));
+        assert_eq!(expand_windows_env_vars("$UNKNOWN_HORSIE_VAR/x"), "$UNKNOWN_HORSIE_VAR/x");
+        assert_eq!(expand_windows_env_vars(&format!("${var}X/y")), format!("${var}X/y"));
     }
 
     #[test]

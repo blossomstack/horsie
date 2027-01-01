@@ -475,6 +475,23 @@ fn git_root_block(path: &Path, use_: GitRootUse) -> Option<GateDecision> {
     })
 }
 
+/// Windows: hard-blocks writing `<data_dir>\git-bash-path`, which decides which Git Bash Horsie
+/// trusts (L1). Checked for this store's data dir and the process's.
+fn git_bash_config_block(store: &SessionStore, path: &Path) -> Option<GateDecision> {
+    if !cfg!(windows) || is_unresolvable(path) {
+        return None;
+    }
+    let file = horsie_core::git_bash::GIT_BASH_CONFIG_FILE;
+    [store.data_dir().join(file), horsie_core::git_bash::git_bash_config_path()]
+        .iter()
+        .any(|cfg| could_reach_dir(path, cfg))
+        .then(|| {
+            GateDecision::Block(format!(
+                "Writing '{file}' (which decides which Git Bash Horsie trusts) is not permitted; edit it yourself outside Horsie."
+            ))
+        })
+}
+
 /// How a path reaches [`git_root_block`].
 #[derive(Clone, Copy)]
 enum GitRootUse {
@@ -946,7 +963,9 @@ fn evaluate_regular_session_tool_call(
                     "Modifying Horsie security gate files is not permitted.".to_string(),
                 );
             }
-            if let Some(block) = git_root_block(&resolved, GitRootUse::WriteTarget) {
+            if let Some(block) = git_root_block(&resolved, GitRootUse::WriteTarget)
+                .or_else(|| git_bash_config_block(store, &resolved))
+            {
                 return block;
             }
             if let Some(reason) =
@@ -1907,6 +1926,17 @@ fn evaluate_regular_session_bash_inner(
             if let Some(block) = git_root_block(cwd, GitRootUse::ShellCwd) {
                 return block;
             }
+            // `cd <data dir> && echo x > git-bash-path`: the bare name isn't a path candidate.
+            if cfg!(windows)
+                && stmt.raw.to_ascii_lowercase().contains(horsie_core::git_bash::GIT_BASH_CONFIG_FILE)
+            {
+                if let Some(block) = git_bash_config_block(
+                    store,
+                    &cwd.join(horsie_core::git_bash::GIT_BASH_CONFIG_FILE),
+                ) {
+                    return block;
+                }
+            }
             if let Some(reason) = check_protected_ti_data_path(store, session_id, cwd) {
                 return GateDecision::RequireApproval(reason);
             }
@@ -1987,7 +2017,9 @@ fn evaluate_regular_session_bash_inner(
                             "Modifying Horsie security gate files is not permitted.".to_string(),
                         );
                     }
-                    if let Some(block) = git_root_block(&candidate, GitRootUse::ShellMention) {
+                    if let Some(block) = git_root_block(&candidate, GitRootUse::ShellMention)
+                        .or_else(|| git_bash_config_block(store, &candidate))
+                    {
                         return block;
                     }
                     if let Some(reason) =
@@ -5867,26 +5899,12 @@ fn expand_known_env_vars(tok: &str, home: &str, data_dir: &str) -> String {
             .replace("$TI_DATA_DIR", data_dir);
     }
     if cfg!(windows) && s.contains('$') {
-        // Windows profile and temp dirs that Git Bash inherits (the data dir defaults to
-        // `%USERPROFILE%\.horsie`).
-        for name in WINDOWS_PATH_ENV_VARS {
-            if let Some(val) = std::env::var_os(name).filter(|v| !v.is_empty()) {
-                if let Some(replaced) = replace_shell_var(&s, name, &val.to_string_lossy()) {
-                    s = replaced;
-                }
-            }
-        }
+        // Windows profile, temp and Program Files dirs that Git Bash inherits (shared with the
+        // native policy).
+        s = horsie_core::native_path::expand_windows_env_vars(&s);
     }
     s
 }
-
-/// Windows env vars holding paths that commands commonly build on.
-const WINDOWS_PATH_ENV_VARS: &[&str] = &[
-    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PROGRAMDATA", "ProgramData",
-    "COMSPEC", "ComSpec",
-    "PUBLIC", "ALLUSERSPROFILE", "OneDrive", "HOMEDRIVE", "HOMEPATH", "SYSTEMDRIVE",
-    "SystemDrive", "SYSTEMROOT", "SystemRoot", "WINDIR", "windir",
-];
 
 /// [`looks_like_path_token`] plus Windows separators and drives, for the Windows-only passes
 /// whose words keep their backslashes. (The Unix pass strips backslashes as escapes, so its

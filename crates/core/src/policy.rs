@@ -497,7 +497,11 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
             let path = call.arguments.get("path").and_then(|v| v.as_str())?;
             let target = resolve_literal_path(working_dir, path);
             if crate::native_path::is_unresolvable(&target) {
-                return None; // The other rules ask for unresolvable paths.
+                // UNC, device namespace (`\\?\GLOBALROOT`, `\\?\Volume{…}`), lookalikes: it
+                // could be the Git install or `git-bash-path`, so deny in every mode (N2).
+                return deny(format!(
+                    "'{path}', a path Horsie can't pin down on Windows (UNC or device path, drive-relative, or lookalike characters)"
+                ));
             }
             let target = resolved_ref(&target);
             if target.could_reach(&config) {
@@ -525,6 +529,27 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
             let mut words = crate::native_path::shell_words(cmd, false);
             words.extend(crate::native_path::shell_words(cmd, true));
             words.extend(crate::native_path::scan_native_paths(cmd));
+            // `$LOCALAPPDATA/Programs/Git` and friends (N3).
+            let words: Vec<String> = words
+                .iter()
+                .map(|w| crate::native_path::expand_windows_env_vars(w))
+                .collect();
+            let user_named = root.is_some() && !admin_only;
+            if user_named {
+                // No cwd tracking here: a `cd`/`pushd`, or a variable we can't expand, could
+                // reach the install, so ask (N3).
+                let opaque = words.iter().any(|w| {
+                    matches!(crate::native_path::program_basename(w).as_ref(), "cd" | "pushd")
+                        || w.contains('$')
+                });
+                if opaque {
+                    return Some(RuleOutcome::AskUser(format!(
+                        "With a user-named Git Bash at '{}', a modifying command that changes directory or uses variables Horsie can't expand needs your approval.",
+                        root.as_deref().map(|r| r.display().to_string()).unwrap_or_default()
+                    )));
+                }
+            }
+            let mut unresolvable = false;
             for w in &words {
                 let w = w.split_once('=').map_or(w.as_str(), |(_, v)| v);
                 if !(crate::native_path::word_has_separator(w) || w == "." || w == "..") {
@@ -532,6 +557,7 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
                 }
                 let p = resolve_path(working_dir, w);
                 if crate::native_path::is_unresolvable(&p) {
+                    unresolvable = true;
                     continue;
                 }
                 let p = resolved_ref(&p);
@@ -547,7 +573,14 @@ fn git_root_violation(call: &ToolCall, working_dir: &Path) -> Option<RuleOutcome
                     }
                 }
             }
-            None
+            // A modifying command naming a path Horsie can't pin down (UNC, device namespace,
+            // lookalikes) asks in every mode, Full Auto included (N2).
+            unresolvable.then(|| {
+                RuleOutcome::AskUser(
+                    "This command names a path Horsie can't pin down on Windows (UNC or device path, drive-relative, or lookalike characters); it needs your approval."
+                        .to_string(),
+                )
+            })
         }
         _ => None,
     }
