@@ -29,9 +29,11 @@ use crate::pages::{
     parse_ti_page_uri, safe_page_asset_cache_filename, section_choice_progress,
 };
 use crate::user_inbox::{
-    FormTarget, MAX_KEYBOARD_OPTIONS, NotePolicy, PromptKind, QuestionForm, SubmitError,
+    APPROVAL_OPTION_DENY, APPROVAL_QUESTION_ID, FormTarget, InstantMode, KeyAction,
+    MAX_KEYBOARD_OPTIONS, NotePolicy, PromptKind, QuestionDraft, QuestionForm, SubmitError,
     UrgencyTone, UserInboxState, UserInboxStatusFilter, answer_summary, approval_decision_from_answers,
-    approval_question, format_approval_args_preview, format_remaining_countdown,
+    approval_not_delivered_notice, approval_question, format_approval_args_preview,
+    format_remaining_countdown, instant_mode, key_action,
     is_timed_out_note, link_button_label, prompt_kind, saved_answer, selection_hint,
     should_show_urgency_pill, status_label, truncate_preview, urgency_label, urgency_tone,
 };
@@ -10551,7 +10553,9 @@ impl TiApp {
                 .forms
                 .insert(target.clone(), QuestionForm::new(&questions, &answers));
         }
-        self.user_inbox.forms.get_mut(target).expect("form inserted above")
+        let form = self.user_inbox.forms.get_mut(target).expect("form inserted above");
+        form.ensure_drafts(&questions, &answers);
+        form
     }
 
     /// A render-time view of a form (without creating it).
@@ -10561,12 +10565,15 @@ impl TiApp {
         questions: &[UserInboxQuestion],
         answers: &[UserInboxAnswer],
     ) -> QuestionForm {
-        self.user_inbox
+        let mut form = self
+            .user_inbox
             .forms
             .get(target)
             .filter(|f| f.matches(questions))
             .cloned()
-            .unwrap_or_else(|| QuestionForm::new(questions, answers))
+            .unwrap_or_else(|| QuestionForm::new(questions, answers));
+        form.ensure_drafts(questions, answers);
+        form
     }
 
     fn focus_form(&mut self, target: &FormTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -10763,20 +10770,67 @@ impl TiApp {
         cx.notify();
     }
 
-    /// Legacy items: Done / Not now answer immediately (with the note, if any).
-    fn submit_legacy_choice(&mut self, item_id: String, option_id: String, cx: &mut Context<Self>) {
-        self.flush_form_inputs(cx);
-        let Some(item) = self.user_inbox.item(&item_id) else {
+    /// One-step prompts (legacy, approvals, a lone single-select `ask_user`): send this option
+    /// now. Deny on an approval opens the optional reason field instead.
+    fn choose_instant(
+        &mut self,
+        target: FormTarget,
+        option_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((questions, _, kind)) = self.form_context(&target) else {
             return;
         };
-        let Some(q) = item.questions.as_ref().and_then(|qs| qs.first()).cloned() else {
+        let Some(mode) = instant_mode(kind, &questions) else {
             return;
         };
-        let note = self
-            .form_entry(&FormTarget::Inbox(item_id.clone()))
-            .note_for_submit(NotePolicy::Optional);
-        let inputs = vec![UserInboxAnswerInput::new(q.id, vec![option_id], None)];
-        self.submit_user_inbox_answers(item_id, inputs, note, true, cx);
+        let Some(q) = questions.first() else {
+            return;
+        };
+        let deny = mode == InstantMode::Approval && option_id == APPROVAL_OPTION_DENY;
+        {
+            let form = self.form_entry(&target);
+            form.drafts.insert(
+                q.id.clone(),
+                QuestionDraft {
+                    option_ids: vec![option_id],
+                    ..QuestionDraft::default()
+                },
+            );
+            form.deny_open = deny;
+        }
+        if deny {
+            self.form_open_note(target, window, cx);
+        } else {
+            self.submit_form(target, true, window, cx);
+        }
+    }
+
+    /// Approval: send Deny with the (optional) reason.
+    fn confirm_deny(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_entry(&target).drafts.insert(
+            APPROVAL_QUESTION_ID.to_string(),
+            QuestionDraft {
+                option_ids: vec![APPROVAL_OPTION_DENY.to_string()],
+                ..QuestionDraft::default()
+            },
+        );
+        self.submit_form(target, true, window, cx);
+    }
+
+    fn cancel_deny(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        {
+            let form = self.form_entry(&target);
+            form.deny_open = false;
+            form.drafts.clear();
+        }
+        if self.user_inbox.active_note.as_ref() == Some(&target) {
+            self.user_inbox.active_note = None;
+            self.user_inbox_note_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
     }
 
     fn submit_user_inbox_answers(
@@ -10941,10 +10995,7 @@ impl TiApp {
         if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
             return false;
         }
-        // Text fields keep their keys (Enter there is handled by the input subscriptions).
-        if self.inbox_text_input_focused(window, cx) {
-            return false;
-        }
+        let text_input_focused = self.inbox_text_input_focused(window, cx);
         let Some(target) = target.or_else(|| {
             self.user_inbox
                 .keyboard_item_id()
@@ -10952,60 +11003,50 @@ impl TiApp {
         }) else {
             return false;
         };
-        let Some((questions, _, kind)) = self.form_context(&target) else {
+        let Some((questions, answers, kind)) = self.form_context(&target) else {
             return false;
         };
         // Keys follow the controls: nothing while offline, submitting or timed out.
-        if self.server_client.is_none() {
-            return false;
-        }
+        let mut locked = self.server_client.is_none();
         if let FormTarget::Inbox(id) = &target {
-            if self.user_inbox_offline()
+            locked |= self.user_inbox_offline()
                 || self.user_inbox.is_item_locked(id, chrono::Utc::now())
                 || self
                     .user_inbox
                     .item(id)
-                    .is_none_or(|i| !matches!(i.status, UserInboxStatus::Open))
-            {
-                return false;
-            }
+                    .is_none_or(|i| !matches!(i.status, UserInboxStatus::Open));
         }
-        match ks.key.as_str() {
-            "enter" => {
-                if matches!(kind, PromptKind::Fyi) {
-                    if let FormTarget::Inbox(id) = target {
-                        self.acknowledge_user_inbox_item(id, cx);
-                        return true;
-                    }
+        let form = self.form_snapshot(&target, &questions, &answers);
+        match key_action(kind, &questions, &form, ks.key.as_str(), text_input_focused, locked) {
+            KeyAction::None => false,
+            KeyAction::Acknowledge => {
+                if let FormTarget::Inbox(id) = target {
+                    self.acknowledge_user_inbox_item(id, cx);
                 }
-                if matches!(kind, PromptKind::Legacy | PromptKind::PreV2) {
-                    return false;
-                }
+                true
+            }
+            KeyAction::Submit => {
                 self.submit_form(target, true, window, cx);
                 true
             }
-            key => {
-                let Some(n) = key.parse::<usize>().ok().filter(|n| (1..=MAX_KEYBOARD_OPTIONS).contains(n))
-                else {
-                    return false;
-                };
-                match (kind, &target) {
-                    (PromptKind::Legacy, FormTarget::Inbox(id)) => {
-                        let Some(opt) = questions.first().and_then(|q| q.options.get(n - 1)) else {
-                            return false;
-                        };
-                        self.submit_legacy_choice(id.clone(), opt.id.clone(), cx);
-                        true
-                    }
-                    (PromptKind::Fyi | PromptKind::PreV2, _) => false,
-                    _ => {
-                        let applied = self.form_entry(&target).pick_by_number(&questions, n);
-                        if applied {
-                            cx.notify();
-                        }
-                        applied
-                    }
+            KeyAction::ConfirmDeny => {
+                self.confirm_deny(target, window, cx);
+                true
+            }
+            KeyAction::OpenDeny => {
+                self.choose_instant(target, APPROVAL_OPTION_DENY.to_string(), window, cx);
+                true
+            }
+            KeyAction::Choose(option_id) => {
+                self.choose_instant(target, option_id, window, cx);
+                true
+            }
+            KeyAction::Pick(n) => {
+                let applied = self.form_entry(&target).pick_by_number(&questions, n);
+                if applied {
+                    cx.notify();
                 }
+                applied
             }
         }
     }
@@ -11291,15 +11332,48 @@ impl TiApp {
         };
         let locked = disabled || submitting;
         let policy = kind.note_policy();
+        let instant = instant_mode(kind, questions);
         let complete = form.is_complete(questions, answers);
-        let partial = form.can_save_partial(questions, answers);
+        let partial = instant.is_none() && form.can_save_partial(questions, answers);
         let active_qid = form.active_question(questions).map(|q| q.id.clone());
         let multi_question = questions.len() > 1;
         let danger: gpui::Hsla = rgb(0xf85149).into();
 
         let mut body = div().w_full().flex().flex_col().gap_2();
 
-        if kind != PromptKind::Legacy {
+        // A lone single-select ask_user: each option answers right away.
+        if let (Some(InstantMode::Single), Some(q)) = (instant, questions.first()) {
+            let mut row = div().flex().flex_wrap().gap_1p5();
+            for (oi, opt) in q.options.iter().enumerate() {
+                let t = target.clone();
+                let oid = opt.id.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!("qf-choose-{key}-{}", opt.id)))
+                        .outline()
+                        .small()
+                        .label(if oi < MAX_KEYBOARD_OPTIONS {
+                            format!("{}  {}", opt.label, oi + 1)
+                        } else {
+                            opt.label.clone()
+                        })
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_instant(t.clone(), oid.clone(), window, cx);
+                        })),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(q.prompt.clone()),
+                )
+                .child(row);
+        }
+
+        if instant.is_none() {
             for (qi, q) in questions.iter().enumerate() {
                 let saved = saved_answer(answers, &q.id).cloned();
                 let draft = form.drafts.get(&q.id).cloned();
@@ -11561,7 +11635,7 @@ impl TiApp {
         // Note (optional) or deny reason.
         let show_note = match policy {
             NotePolicy::Optional => form.note_open,
-            NotePolicy::DenyReason => form.is_deny_selected(),
+            NotePolicy::DenyReason => form.deny_open,
             NotePolicy::None => false,
         };
         if show_note {
@@ -11617,22 +11691,76 @@ impl TiApp {
 
         // Action row.
         let mut actions = div().pt_1().flex().items_center().gap_1p5().flex_wrap();
-        if kind == PromptKind::Legacy {
-            if let (Some(q), FormTarget::Inbox(item_id)) = (questions.first(), &target) {
+        match (instant, questions.first()) {
+            (Some(InstantMode::Legacy), Some(q)) => {
                 for (oi, opt) in q.options.iter().enumerate() {
-                    let id = item_id.clone();
+                    let t = target.clone();
                     let oid = opt.id.clone();
                     let btn = Button::new(SharedString::from(format!("qf-legacy-{key}-{}", opt.id)))
                         .small()
                         .label(opt.label.clone())
                         .disabled(locked)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.submit_legacy_choice(id.clone(), oid.clone(), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_instant(t.clone(), oid.clone(), window, cx);
                         }));
                     actions = actions.child(if oi == 0 { btn.primary() } else { btn.outline() });
                 }
             }
-        } else {
+            // Approvals: Allow once / Allow for session send on click; Deny asks for an
+            // optional reason, then Confirm deny.
+            (Some(InstantMode::Approval), Some(_)) if form.deny_open => {
+                let t = target.clone();
+                let t_cancel = target.clone();
+                actions = actions
+                    .child(
+                        Button::new(SharedString::from(format!("qf-confirm-deny-{key}")))
+                            .danger()
+                            .small()
+                            .label(if submitting { "Denying…" } else { "Confirm deny" })
+                            .disabled(locked)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_deny(t.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("qf-cancel-deny-{key}")))
+                            .outline()
+                            .small()
+                            .label("Cancel")
+                            .disabled(locked)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cancel_deny(t_cancel.clone(), window, cx);
+                            })),
+                    );
+            }
+            (Some(InstantMode::Approval), Some(q)) => {
+                for (oi, opt) in q.options.iter().enumerate() {
+                    let t = target.clone();
+                    let oid = opt.id.clone();
+                    let is_deny = opt.id == APPROVAL_OPTION_DENY;
+                    let label = if is_deny { "Deny…".to_string() } else { opt.label.clone() };
+                    let btn = Button::new(SharedString::from(format!("qf-approve-{key}-{}", opt.id)))
+                        .small()
+                        .label(if oi < MAX_KEYBOARD_OPTIONS {
+                            format!("{label}  {}", oi + 1)
+                        } else {
+                            label
+                        })
+                        .disabled(locked)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_instant(t.clone(), oid.clone(), window, cx);
+                        }));
+                    actions = actions.child(if is_deny {
+                        btn.danger()
+                    } else if oi == 0 {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    });
+                }
+            }
+            (Some(_), _) => {}
+            (None, _) => {
             let t = target.clone();
             actions = actions.child(
                 Button::new(SharedString::from(format!("qf-submit-{key}")))
@@ -11657,6 +11785,7 @@ impl TiApp {
                         })),
                 );
             }
+            }
         }
         if policy == NotePolicy::Optional && !form.note_open {
             let t = target.clone();
@@ -11675,10 +11804,17 @@ impl TiApp {
         actions = actions.children(extra_actions);
         if kind != PromptKind::Legacy {
             let (answered, open) = form.answered_draft_count(questions);
-            let hint = if open > 0 {
-                format!("{answered}/{open} answered · 1–6 to pick · Enter to submit")
-            } else {
-                "Enter to submit".to_string()
+            let n_options = questions
+                .first()
+                .map(|q| q.options.len().min(MAX_KEYBOARD_OPTIONS))
+                .unwrap_or(0);
+            let hint = match instant {
+                Some(InstantMode::Approval) if form.deny_open => "Enter to confirm".to_string(),
+                Some(_) => format!("1–{n_options} to choose"),
+                None if open > 0 => {
+                    format!("{answered}/{open} answered · 1–6 to pick · Enter to submit")
+                }
+                None => "Enter to submit".to_string(),
             };
             actions = actions.child(div().flex_1()).child(
                 div().text_xs().text_color(theme.muted_foreground).child(hint),
@@ -16600,26 +16736,44 @@ impl TiApp {
         let generation = self.server_generation.current();
         let req_id = req.id.clone();
         let payload = SubmitApprovalDecisionRequest::new(to_api_approval_decision(&decision));
-        let (tx, mut rx) = futures_mpsc::unbounded::<Result<(), String>>();
+        let (tx, mut rx) = futures_mpsc::unbounded::<Result<bool, String>>();
         self.runtime.spawn(async move {
             let res = client
                 .submit_approval_decision(&req_id, &payload)
                 .await
-                .map(|_| ())
+                .map(|resp| resp.delivered)
                 .map_err(|e| e.to_string());
             let _ = tx.unbounded_send(res);
         });
         let sid = session_id.to_string();
         cx.spawn(async move |this, cx| {
-            if let Some(Err(err)) = rx.next().await {
-                let _ = this.update(cx, |app, cx| {
-                    if !app.server_generation.is_current(generation) {
-                        return;
-                    }
-                    tracing::warn!(request_id = %req.id, error = %err, "submit_approval_decision failed");
-                    app.restore_failed_approval(&sid, req, err);
-                    cx.notify();
-                });
+            match rx.next().await {
+                Some(Err(err)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.server_generation.is_current(generation) {
+                            return;
+                        }
+                        tracing::warn!(request_id = %req.id, error = %err, "submit_approval_decision failed");
+                        app.restore_failed_approval(&sid, req, err);
+                        cx.notify();
+                    });
+                }
+                // Not delivered: the prompt was already answered (e.g. from the inbox or
+                // another device). Same message as web's 409; the card stays closed.
+                Some(Ok(false)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.server_generation.is_current(generation) {
+                            return;
+                        }
+                        app.session_runs
+                            .entry(sid.clone())
+                            .or_default()
+                            .notices
+                            .push((approval_not_delivered_notice(), true));
+                        cx.notify();
+                    });
+                }
+                _ => {}
             }
         })
         .detach();

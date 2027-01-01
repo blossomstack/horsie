@@ -165,8 +165,12 @@ test("inbox v2: FYI, multi-question and approval answered from the inbox", async
       await composer.press("Enter");
       await expect(card).toBeVisible({ timeout: 30_000 });
       // Digits typed in the composer never answer the approval.
-      await composer.fill("1");
+      await composer.focus();
+      await page.keyboard.press("1");
+      await page.keyboard.press("2");
+      await expect(composer).toHaveValue("12");
       await expect(card).toBeVisible();
+      await expect(card.getByLabel("Reason for denying")).toHaveCount(0);
       await composer.fill("");
       await snap("chat-approval");
       await card.getByRole("button", { name: /^Allow once/ }).click();

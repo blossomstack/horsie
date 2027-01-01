@@ -74,6 +74,96 @@ impl PromptKind {
     }
 }
 
+/// One-step prompts, where choosing an option sends it right away (as on main):
+/// - `Legacy`: Done / Not now;
+/// - `Approval`: Allow once / Allow for session (Deny first asks for an optional reason);
+/// - `Single`: `ask_user` with one single-select question, options and no "Other".
+///
+/// Everything else picks options, then Submit. Mirrors web `instantMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstantMode {
+    Legacy,
+    Approval,
+    Single,
+}
+
+pub fn instant_mode(kind: PromptKind, questions: &[UserInboxQuestion]) -> Option<InstantMode> {
+    match kind {
+        PromptKind::Legacy => Some(InstantMode::Legacy),
+        PromptKind::Approval => Some(InstantMode::Approval),
+        PromptKind::AskUser
+            if questions.len() == 1
+                && !questions[0].multi
+                && !questions[0].allow_other
+                && !questions[0].options.is_empty() =>
+        {
+            Some(InstantMode::Single)
+        }
+        _ => None,
+    }
+}
+
+/// What a key press does on a focused form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAction {
+    None,
+    /// Toggle option `n` (1-based) of the active question.
+    Pick(usize),
+    /// One-step prompt: send this option now.
+    Choose(String),
+    /// Approval: show the deny reason field.
+    OpenDeny,
+    ConfirmDeny,
+    Submit,
+    Acknowledge,
+}
+
+/// Key handling for a form, shared by the For Me cards and the chat approval card. Keys
+/// typed into a text field (note, Other…, deny reason, or the chat composer, which never
+/// has the form's focus) never choose options.
+pub fn key_action(
+    kind: PromptKind,
+    questions: &[UserInboxQuestion],
+    form: &QuestionForm,
+    key: &str,
+    text_input_focused: bool,
+    locked: bool,
+) -> KeyAction {
+    if locked || text_input_focused {
+        // Enter in the note / deny reason / Other… inputs is handled by their own
+        // subscriptions; digits there are text.
+        return KeyAction::None;
+    }
+    let instant = instant_mode(kind, questions);
+    if key == "enter" {
+        return match (kind, instant) {
+            (PromptKind::Fyi, _) => KeyAction::Acknowledge,
+            (_, Some(InstantMode::Approval)) if form.deny_open => KeyAction::ConfirmDeny,
+            // One-step prompts have no Submit: Enter alone must not send a choice.
+            (_, Some(_)) | (PromptKind::PreV2, _) => KeyAction::None,
+            _ => KeyAction::Submit,
+        };
+    }
+    let Some(n) = key
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_KEYBOARD_OPTIONS).contains(n))
+    else {
+        return KeyAction::None;
+    };
+    match instant {
+        Some(mode) => match questions.first().and_then(|q| q.options.get(n - 1)) {
+            Some(opt) if mode == InstantMode::Approval && opt.id == APPROVAL_OPTION_DENY => {
+                KeyAction::OpenDeny
+            }
+            Some(opt) => KeyAction::Choose(opt.id.clone()),
+            None => KeyAction::None,
+        },
+        None if matches!(kind, PromptKind::Fyi | PromptKind::PreV2) => KeyAction::None,
+        None => KeyAction::Pick(n),
+    }
+}
+
 /// Approvals take a note only with Deny (the deny reason); `ask_user` takes none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotePolicy {
@@ -93,6 +183,12 @@ pub enum FormTarget {
 }
 
 pub const MAX_KEYBOARD_OPTIONS: usize = 6;
+
+/// Chat notice when the server reports an approval decision as not delivered (the prompt
+/// was already answered elsewhere); same wording as the web 409.
+pub fn approval_not_delivered_notice() -> String {
+    format!("Approval: {CONFLICT_MESSAGE}")
+}
 pub const CONFLICT_MESSAGE: &str = "Already answered elsewhere.";
 pub const OFFLINE_MESSAGE: &str = "Not connected to the server. Your answers are kept; try again when you reconnect.";
 
@@ -209,6 +305,8 @@ pub struct QuestionForm {
     /// The questions this form was built for; a re-posted item with other questions gets a
     /// fresh form (see [`QuestionForm::matches`]).
     pub signature: String,
+    /// Approvals: Deny was chosen and the optional reason field is showing.
+    pub deny_open: bool,
 }
 
 impl QuestionForm {
@@ -225,19 +323,24 @@ impl QuestionForm {
         }
     }
 
+    /// Everything the server compares when deciding whether a re-post keeps saved answers
+    /// (ids, prompts, labels, descriptions, defaults, flags): the serialized questions.
     pub fn signature(questions: &[UserInboxQuestion]) -> String {
-        questions
-            .iter()
-            .map(|q| {
-                let opts: Vec<&str> = q.options.iter().map(|o| o.id.as_str()).collect();
-                format!("{}|{}|{}|{}", q.id, q.multi, q.allow_other, opts.join(","))
-            })
-            .collect::<Vec<_>>()
-            .join(";")
+        serde_json::to_string(questions).unwrap_or_default()
     }
 
     pub fn matches(&self, questions: &[UserInboxQuestion]) -> bool {
         self.signature == Self::signature(questions)
+    }
+
+    /// A question with neither a draft nor a saved answer (e.g. one that appeared after the
+    /// form was built) gets a fresh draft, so the form can always be completed.
+    pub fn ensure_drafts(&mut self, questions: &[UserInboxQuestion], answers: &[UserInboxAnswer]) {
+        for q in questions {
+            if !self.drafts.contains_key(&q.id) && saved_answer(answers, &q.id).is_none() {
+                self.drafts.insert(q.id.clone(), QuestionDraft::fresh(q));
+            }
+        }
     }
 
     /// Opens or closes "Other…". Closing discards the typed text so it isn't sent.
@@ -611,6 +714,7 @@ impl UserInboxState {
         if !form.matches(&questions) {
             *form = QuestionForm::new(&questions, &answers);
         }
+        form.ensure_drafts(&questions, &answers);
         Some(form)
     }
 
@@ -1398,6 +1502,97 @@ mod tests {
         assert_eq!(form.toggle_other("db"), Some(false));
         assert!(form.drafts["db"].other_text.is_empty());
         assert!(form.answer_inputs(&[db]).is_empty());
+    }
+
+    #[test]
+    fn instant_modes_match_web() {
+        let single = question("answer", false, false, &["yes", "no"], None);
+        let multi = question("answer", true, false, &["a", "b"], None);
+        let other = question("answer", false, true, &["a", "b"], None);
+        assert_eq!(instant_mode(PromptKind::Approval, &[approval_question()]), Some(InstantMode::Approval));
+        assert_eq!(instant_mode(PromptKind::Legacy, &[single.clone()]), Some(InstantMode::Legacy));
+        assert_eq!(instant_mode(PromptKind::AskUser, &[single.clone()]), Some(InstantMode::Single));
+        assert_eq!(instant_mode(PromptKind::AskUser, &[multi]), None);
+        assert_eq!(instant_mode(PromptKind::AskUser, &[other]), None);
+        assert_eq!(instant_mode(PromptKind::AskUser, &[single.clone(), single.clone()]), None);
+        assert_eq!(instant_mode(PromptKind::Question, &[single]), None);
+    }
+
+    #[test]
+    fn approval_keys_allow_at_once_and_deny_asks_first() {
+        let qs = vec![approval_question()];
+        let mut form = QuestionForm::new(&qs, &[]);
+        let act = |form: &QuestionForm, key: &str| {
+            key_action(PromptKind::Approval, &qs, form, key, false, false)
+        };
+        assert_eq!(act(&form, "1"), KeyAction::Choose(APPROVAL_OPTION_ALLOW_ONCE.to_string()));
+        assert_eq!(act(&form, "2"), KeyAction::Choose(APPROVAL_OPTION_ALLOW_SESSION.to_string()));
+        assert_eq!(act(&form, "3"), KeyAction::OpenDeny);
+        assert_eq!(act(&form, "4"), KeyAction::None);
+        // Enter alone never sends a choice on a one-step prompt...
+        assert_eq!(act(&form, "enter"), KeyAction::None);
+        // ...but confirms a deny once the reason field is open.
+        form.deny_open = true;
+        assert_eq!(act(&form, "enter"), KeyAction::ConfirmDeny);
+    }
+
+    #[test]
+    fn keys_typed_in_a_text_field_never_choose_options() {
+        // Covers the chat composer too: the approval card only gets keys while it has focus,
+        // and any focused text field (composer, note, Other…, deny reason) keeps its keys.
+        let qs = vec![approval_question()];
+        let form = QuestionForm::new(&qs, &[]);
+        for key in ["1", "2", "3", "enter"] {
+            assert_eq!(
+                key_action(PromptKind::Approval, &qs, &form, key, true, false),
+                KeyAction::None,
+                "key {key}"
+            );
+        }
+        let db = question("db", false, false, &["pg", "sqlite"], None);
+        let form = QuestionForm::new(&[db.clone()], &[]);
+        assert_eq!(key_action(PromptKind::Question, &[db.clone()], &form, "1", true, false), KeyAction::None);
+        assert_eq!(key_action(PromptKind::Question, &[db.clone()], &form, "1", false, true), KeyAction::None);
+        assert_eq!(key_action(PromptKind::Question, &[db.clone()], &form, "1", false, false), KeyAction::Pick(1));
+        assert_eq!(key_action(PromptKind::Question, &[db.clone()], &form, "enter", false, false), KeyAction::Submit);
+        assert_eq!(key_action(PromptKind::Fyi, &[], &form, "enter", false, false), KeyAction::Acknowledge);
+        assert_eq!(key_action(PromptKind::Fyi, &[], &form, "1", false, false), KeyAction::None);
+        // A lone single-select ask_user answers on the digit.
+        let yn = question("answer", false, false, &["yes", "no"], None);
+        let form = QuestionForm::new(&[yn.clone()], &[]);
+        assert_eq!(
+            key_action(PromptKind::AskUser, &[yn], &form, "2", false, false),
+            KeyAction::Choose("no".to_string())
+        );
+    }
+
+    #[test]
+    fn repost_with_reworded_prompt_or_labels_resets_and_new_questions_get_drafts() {
+        let db = question("db", false, false, &["pg", "sqlite"], None);
+        let mut form = QuestionForm::new(&[db.clone()], &[]);
+        form.toggle(&db, "sqlite");
+        assert!(form.matches(&[db.clone()]));
+
+        let mut reworded = db.clone();
+        reworded.prompt = "Which database?".to_string();
+        assert!(!form.matches(&[reworded]));
+        let mut relabeled = db.clone();
+        relabeled.options[0].label = "PostgreSQL".to_string();
+        assert!(!form.matches(&[relabeled]));
+
+        // A question with neither a draft nor a saved answer becomes answerable.
+        let region = question("region", false, false, &["eu", "us"], None);
+        let qs = vec![db.clone(), region.clone()];
+        form.ensure_drafts(&qs, &[]);
+        assert!(form.drafts.contains_key("region"));
+        form.toggle(&region, "us");
+        assert!(form.is_complete(&qs, &[]));
+        // Saved answers don't get a draft.
+        let mut fresh = QuestionForm::new(&[db.clone()], &[]);
+        fresh.ensure_drafts(&qs, &[answer("region", &["eu"], None)]);
+        assert!(!fresh.drafts.contains_key("region"));
+
+        assert!(approval_not_delivered_notice().contains("Already answered elsewhere"));
     }
 
     #[test]
