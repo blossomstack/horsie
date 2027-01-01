@@ -42,7 +42,7 @@ use horsie_core::policy::{
     is_read_only_bash_command_for_bot, is_read_only_curl_command, is_read_only_git_command,
     is_read_only_sort_command, is_read_only_uniq_command,
     is_within_own_custom_plugins_safe_subdir, resolve_literal_path, resolve_path,
-    split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
+    split_leading_read_only_cd, split_read_only_pipeline, split_shell_tokens, split_tilde_prefix,
 };
 use horsie_core::native_path::{
     fs_guided_backslash_reading, is_unresolvable, is_windows_unparsed_shell, normalized_for_search,
@@ -886,11 +886,20 @@ fn evaluate_maintainer_tool_call(
                         .to_string(),
                 );
             }
-            let Some(raw_cmd) = tool_input.get("command").and_then(Value::as_str) else {
+            let Some(full_cmd) = tool_input.get("command").and_then(Value::as_str) else {
                 return GateDecision::Block(
                     "Missing required argument 'command' for Bash; blocking tool call.".to_string(),
                 );
             };
+            // `cd <dir> && <rest>`: judge `<rest>` (and its relative paths) from `<dir>`; the
+            // cwd check below covers `<dir>` itself.
+            let original_cwd = effective_cwd;
+            let (cd_dir, rest) = match split_leading_read_only_cd(full_cmd, original_cwd) {
+                Some((dir, rest)) => (Some(dir), Some(rest)),
+                None => (None, None),
+            };
+            let raw_cmd = rest.as_deref().unwrap_or(full_cmd);
+            let effective_cwd = cd_dir.as_deref().unwrap_or(original_cwd);
             if !is_read_only_bash_command_for_bot(raw_cmd, effective_cwd, &bot.bot_dir) {
                 return GateDecision::Block(
                     "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff, read-only pipelines, or explicitly allowlisted scripts in its own bin/). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
@@ -915,12 +924,23 @@ fn evaluate_maintainer_tool_call(
                         .to_string(),
                 );
             }
-            for token in path_args
+            let from_cd_dir = path_args
                 .into_iter()
                 .chain(extract_path_candidates(raw_cmd, store.data_dir()))
                 .chain(windows_backslash_readings(raw_cmd))
-            {
-                let candidate = resolve_path(effective_cwd, &token);
+                .map(|t| (t, effective_cwd));
+            // With a leading `cd`, also read the whole command from the original cwd.
+            let from_original: Vec<(String, &Path)> = if cd_dir.is_some() {
+                extract_path_candidates(full_cmd, store.data_dir())
+                    .into_iter()
+                    .chain(windows_backslash_readings(full_cmd))
+                    .map(|t| (t, original_cwd))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (token, base) in from_cd_dir.chain(from_original) {
+                let candidate = resolve_path(base, &token);
                 if is_other_space_or_bot_path_with_mode(store, bot, &candidate, access_mode) {
                     return GateDecision::Block(unresolvable_block_reason(&token, &candidate).unwrap_or_else(|| {
                         "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
@@ -7986,6 +8006,289 @@ mod tests {
             assert!(res.is_err(), "expected blocked command '{cmd}'");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `~/…` spelling of `path` when it lives under `$HOME` (run the test with `HOME` pointing
+    /// above the temp dir to cover the tilde form; otherwise only the absolute form is used).
+    fn tilde_form(path: &Path) -> Option<String> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let canon_home = dunce::canonicalize(&home).ok()?;
+        let canon = dunce::canonicalize(path).ok()?;
+        let rel = canon.strip_prefix(&canon_home).ok()?;
+        Some(format!("~/{}", rel.to_string_lossy()))
+    }
+
+    /// #HorsieDev/225: the maintainer matrix under the claude_code runtime (the tool names
+    /// Claude Code sends), covering the reported denials and the writes that must stay denied.
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`).
+    #[tokio::test]
+    async fn maintainer_gate_claude_code_read_only_matrix_issue_225() {
+        let dir = make_temp_dir("ti-cc-gate-225");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("space B");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("bot A");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("bot B");
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_b = store.workspace_dir(&space_b.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let repo_x = dir.join("x");
+        let repo_y = dir.join("y");
+        std::fs::create_dir_all(repo_x.join("crates")).unwrap();
+        std::fs::create_dir_all(&repo_y).unwrap();
+
+        let bin_a = bot_a.bot_dir.join("bin");
+        let bin_b = bot_b.bot_dir.join("bin");
+        std::fs::create_dir_all(bin_a.join("asc")).unwrap();
+        std::fs::create_dir_all(&bin_b).unwrap();
+        let cycle = bin_a.join("cycle-check.sh");
+        let asc_run = bin_a.join("asc").join("run.sh");
+        let unlisted = bin_a.join("deploy.sh");
+        let cycle_b = bin_b.join("cycle-check.sh");
+        for p in [&cycle, &asc_run, &unlisted, &cycle_b] {
+            write_file_with_mode(p, b"#!/bin/sh\necho ok\n", 0o755).unwrap();
+        }
+        for (bot_dir, entries) in [
+            (
+                &bot_a.bot_dir,
+                vec![
+                    horsie_core::policy::ReadonlyBinEntry::script("cycle-check.sh"),
+                    horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                        "asc/run.sh",
+                        vec!["state.mjs".to_string()],
+                        false,
+                    ),
+                    horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                        "asc/run.sh",
+                        vec!["crashes.mjs".to_string()],
+                        false,
+                    ),
+                ],
+            ),
+            (
+                &bot_b.bot_dir,
+                vec![horsie_core::policy::ReadonlyBinEntry::script("cycle-check.sh")],
+            ),
+        ] {
+            horsie_core::policy::write_bot_readonly_bin_manifest(bot_dir, &entries).unwrap();
+        }
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            bot_a.session_id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&bot_a.session_id, &ws_a, PermissionMode::FullAuto, true);
+        let run = |tool: &'static str, cmd: String| {
+            let gate = &gate;
+            let cfg = &cfg;
+            let ws_a = &ws_a;
+            async move {
+                gate.evaluate(
+                    &json!({
+                        "tool_name": tool,
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    cfg,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        };
+
+        let (x, y, c, a) = (
+            repo_x.display().to_string(),
+            repo_y.display().to_string(),
+            cycle.display().to_string(),
+            asc_run.display().to_string(),
+        );
+        let mut allowed = vec![
+            // Own manifest-listed bin scripts, incl. arg-pinned subdir entries.
+            c.clone(),
+            format!("{c} 2>&1 | tail -20"),
+            format!("{a} state.mjs"),
+            format!("{a} crashes.mjs 2>/dev/null | head -5"),
+            // Reported by the HorsieDev maintainer.
+            "gh pr view 187 --repo blossomstack/horsie --json title,state,mergeable,statusCheckRollup,additions,deletions,files --jq '{t: .title}'".to_string(),
+            "gh pr list --repo blossomstack/horsie --state open".to_string(),
+            format!("cd {x} && gh pr list --repo blossomstack/horsie --state open"),
+            format!("cd {x} && gh pr view 1"),
+            "gh pr view 195 --json title,state".to_string(),
+            "gh run view 123 --log-failed".to_string(),
+            format!("date -u; df -h /; git -C {x} status -sb; git -C {y} status -sb"),
+            format!("git -C {x} log --oneline origin/main..HEAD; git -C {x} diff --stat origin/main...HEAD | tail -25"),
+            format!("rg -n \"delete_page|archive_page\" {x}/crates {x}/src 2>/dev/null | head -20"),
+            format!("git -C {x} for-each-ref --sort=-committerdate --count=5 --format='%(refname:short)'"),
+            format!("git -C {x} grep -n -i \"pattern\" origin/main -- iac | head -20"),
+            "lsof -nP -iTCP:7421 -sTCP:LISTEN".to_string(),
+            "ipconfig getifaddr en0".to_string(),
+            "dig +short horsie.tthh.ca".to_string(),
+            "dig +short horsie.tthh.ca @1.1.1.1".to_string(),
+            "curl -s https://horsie.tthh.ca/".to_string(),
+            "curl -s -o /dev/null -m 10 -D - https://horsie.tthh.ca/ | grep -i -E '^(cf-|server|set-cookie)'".to_string(),
+            format!("rg -n foo {} --glob '!**/build/**' --glob '!**/DerivedData/**' -m 3", ws_a.display()),
+        ];
+        if let Some(t) = tilde_form(&cycle) {
+            allowed.push(t.clone());
+            allowed.push(format!("{t} 2>&1 | tail -5"));
+        }
+        if let Some(t) = tilde_form(&asc_run) {
+            allowed.push(format!("{t} state.mjs"));
+        }
+        for cmd in allowed {
+            for tool in ["Bash", "bash"] {
+                let res = run(tool, cmd.clone()).await;
+                assert!(res.is_ok(), "{tool}: expected allowed '{cmd}', got {res:?}");
+            }
+        }
+
+        let denied = vec![
+            // Writes, renames and deletes in the own bin/ stay protected.
+            format!("rm {c}"),
+            format!("mv {c} {}/x.sh", bin_a.display()),
+            format!("cp /etc/hosts {}/new.sh", bin_a.display()),
+            format!("chmod +x {}", unlisted.display()),
+            format!("echo x > {c}"),
+            format!("echo x | tee {c}"),
+            format!("touch {}/new.sh", bin_a.display()),
+            format!("{c} > {}/out", bin_a.display()),
+            // Unlisted own script, arg-pinned script with other args, other bot's bin.
+            unlisted.display().to_string(),
+            format!("{a} publish.mjs"),
+            format!("{a} state.mjs --write"),
+            cycle_b.display().to_string(),
+            format!("cat {}", cycle_b.display()),
+            format!("cd {} && ls", bin_b.display()),
+            format!("cd {} && cat secret.txt", ws_b.display()),
+            format!("cd {} && cat ../{}/secret.txt", ws_a.display(), space_b.id),
+            format!("cd {x}; gh pr view 1"),
+            // gh mutations.
+            "gh pr merge 1".to_string(),
+            "gh pr create --title x --body y".to_string(),
+            "gh pr comment 1 --body x".to_string(),
+            "gh api -X POST repos/o/r/issues".to_string(),
+            "gh api repos/o/r/issues -f title=x".to_string(),
+            format!("cd {x} && gh pr merge 1"),
+            // curl writes/uploads/non-GET.
+            "curl -o out.txt https://example.com/".to_string(),
+            "curl -d a=b https://example.com/".to_string(),
+            "curl -T f https://example.com/".to_string(),
+            "curl -X POST https://example.com/".to_string(),
+            "curl --upload-file f https://example.com/".to_string(),
+            "curl -D headers.txt https://example.com/".to_string(),
+            // sqlite3 stays denied.
+            format!("sqlite3 -readonly {}/horsie.db \"select 1\"", dir.display()),
+            // Chains hiding a mutation.
+            "ls; rm -rf /tmp/x".to_string(),
+            "ls 2>/dev/null & rm -rf /tmp/x".to_string(),
+        ];
+        for cmd in denied {
+            for tool in ["Bash", "bash"] {
+                let res = run(tool, cmd.clone()).await;
+                assert!(res.is_err(), "{tool}: expected blocked '{cmd}'");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #HorsieDev/225: a coding session EXECUTING its own space bot's manifest-listed script is
+    /// not "modifying a protected Horsie data path"; writes there still need approval and
+    /// another space's bot bin stays blocked.
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`).
+    #[tokio::test]
+    async fn regular_session_executes_own_bot_bin_script_issue_225() {
+        let dir = make_temp_dir("ti-cc-gate-225-coding");
+        let store = SessionStore::open(&dir).expect("open store");
+        let space_a = store.list_user_spaces().unwrap()[0].clone();
+        let space_b = store.create_space("Space B").expect("space B");
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, ThinkingLevel::Off)
+            .expect("bot A");
+        let bot_b = store
+            .ensure_space_bot(&space_b.id, ThinkingLevel::Off)
+            .expect("bot B");
+        let session_a = store
+            .create_session_in_space(&space_a.id, Some("Dev A".into()), "claude_code", "sonnet")
+            .expect("session a");
+        let ws_a = store.workspace_dir(&space_a.id);
+        std::fs::create_dir_all(&ws_a).unwrap();
+        let asc_dir = bot_a.bot_dir.join("bin").join("asc");
+        std::fs::create_dir_all(&asc_dir).unwrap();
+        std::fs::create_dir_all(bot_b.bot_dir.join("bin")).unwrap();
+        let asc_run = asc_dir.join("run.sh");
+        let other = bot_b.bot_dir.join("bin").join("run.sh");
+        for p in [&asc_run, &other] {
+            write_file_with_mode(p, b"#!/bin/sh\necho ok\n", 0o755).unwrap();
+        }
+        horsie_core::policy::write_bot_readonly_bin_manifest(
+            &bot_a.bot_dir,
+            &[horsie_core::policy::ReadonlyBinEntry::arg_pinned(
+                "asc/run.sh",
+                vec!["state.mjs".to_string()],
+                false,
+            )],
+        )
+        .unwrap();
+
+        let gate = ClaudeCodePreToolUseGate::new(
+            store.clone(),
+            ApprovalBroker::new(),
+            broadcast::channel(16).0,
+            session_a.id.clone(),
+            dir.join("gate-dir"),
+        );
+        let cfg = make_config(&session_a.id, &ws_a, PermissionMode::FullAuto, true);
+        let eval = |cmd: String| {
+            let gate = &gate;
+            let cfg = &cfg;
+            let ws_a = &ws_a;
+            async move {
+                gate.evaluate(
+                    &json!({
+                        "tool_name": "Bash",
+                        "tool_input": { "command": cmd },
+                        "cwd": ws_a.to_string_lossy()
+                    }),
+                    cfg,
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        };
+        let a = asc_run.display().to_string();
+        let mut allowed = vec![
+            format!("{a} state.mjs"),
+            format!("{a} crashes.mjs"),
+            format!("{a} state.mjs 2>&1 | tail -20"),
+        ];
+        if let Some(t) = tilde_form(&asc_run) {
+            allowed.push(format!("{t} state.mjs"));
+            allowed.push(format!("{t} crashes.mjs 2>&1 | head"));
+        }
+        for cmd in allowed {
+            let res = eval(cmd.clone()).await;
+            assert!(res.is_ok(), "expected allowed '{cmd}', got {res:?}");
+        }
+        // Unattended: anything needing approval is an error.
+        for cmd in [
+            format!("rm {a}"),
+            format!("mv {a} {}/x.sh", asc_dir.display()),
+            format!("echo x > {a}"),
+            format!("{} state.mjs", other.display()),
+        ] {
+            let res = eval(cmd.clone()).await;
+            assert!(res.is_err(), "expected blocked '{cmd}'");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

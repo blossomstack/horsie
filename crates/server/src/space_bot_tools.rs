@@ -2,7 +2,7 @@ use crate::ti_tools::{TiAdminContext, TiStateChange, classify_message_delivery};
 use async_trait::async_trait;
 use horsie_core::policy::{
     extract_read_only_bash_path_args, is_bot_readonly_bin_protected_path,
-    is_read_only_bash_command_for_bot, resolve_path,
+    is_read_only_bash_command_for_bot, resolve_path, split_leading_read_only_cd,
 };
 use horsie_core::{
     BotMeta, ContentBlock, Extension, ExtensionContext, Hook, HookAction, IssueComment,
@@ -578,7 +578,8 @@ impl Hook for SpaceBotGateHook {
             return Ok(HookAction::Continue);
         };
 
-        match call.name.as_str() {
+        // Tool names are matched case-insensitively (`Bash` and `bash` are the same tool).
+        match call.name.to_ascii_lowercase().as_str() {
             SUBAGENT_TOOL_NAME => {
                 return Ok(HookAction::Block(
                     "Space Maintainer Bot cannot spawn subagents. Delegate tasks to coding sessions using `space_sessions`."
@@ -650,16 +651,27 @@ impl Hook for SpaceBotGateHook {
                             .to_string(),
                     ));
                 }
-                let raw_cmd = call
+                let full_cmd = call
                     .arguments
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if !is_read_only_bash_command_for_bot(
-                    raw_cmd,
-                    &self.store.workspace_dir(&bot.space_id),
-                    &bot.bot_dir,
-                ) {
+                let workspace = self.store.workspace_dir(&bot.space_id);
+                // `cd <dir> && <rest>`: `<rest>` and its relative paths are judged from `<dir>`.
+                let (cwd, raw_cmd) = match split_leading_read_only_cd(full_cmd, &workspace) {
+                    Some((dir, rest)) => {
+                        if is_other_space_or_bot_path(&self.store, &bot, &dir) {
+                            return Ok(HookAction::Block(
+                                "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
+                                    .to_string(),
+                            ));
+                        }
+                        (dir, rest)
+                    }
+                    None => (workspace, full_cmd.to_string()),
+                };
+                let raw_cmd = raw_cmd.as_str();
+                if !is_read_only_bash_command_for_bot(raw_cmd, &cwd, &bot.bot_dir) {
                     return Ok(HookAction::Block(
                         "Space Maintainer Bot has read-only access to the workspace and may only run strictly read-only shell commands (e.g., ls, find, rg, grep, git status/log/diff, read-only pipelines, or explicitly allowlisted scripts in its own bin/). Delegate code changes, builds, or tests to a coding session via `space_sessions`."
                             .to_string(),
@@ -677,7 +689,7 @@ impl Hook for SpaceBotGateHook {
                     .into_iter()
                     .chain(horsie_core::native_path::windows_backslash_readings(raw_cmd))
                 {
-                    let candidate = resolve_path(&self.store.workspace_dir(&bot.space_id), &token);
+                    let candidate = resolve_path(&cwd, &token);
                     if is_other_space_or_bot_path(&self.store, &bot, &candidate) {
                         return Ok(HookAction::Block(
                             "Access denied: Space Maintainer Bot cannot access files belonging to other spaces or bots."
