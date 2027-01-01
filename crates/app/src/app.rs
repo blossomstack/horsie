@@ -67,7 +67,9 @@ use crate::server_bridge::{
     to_api_working_hours,
 };
 use crate::onboarding::OnboardingState;
-use crate::settings::{AppSettings, ServerConnectionConfig, ServerMode};
+use crate::settings::{
+    resolve_kanban_lane_sort, AppSettings, KanbanLaneSort, ServerConnectionConfig, ServerMode,
+};
 use crate::settings_ui::{
     SETTINGS_SIDEBAR_WIDTH, StatusBadgeTone, settings_content_scroll, settings_divider,
     settings_feedback_banner, settings_header_card, settings_page_header, settings_row,
@@ -1644,6 +1646,90 @@ struct DraggedIssue {
     source_index: usize,
 }
 
+/// Pure display-only comparator for a single Kanban lane.
+///
+/// Sorting is strictly a projection over the lane's issues and never mutates `issue.position`.
+fn compare_issues_for_lane(
+    a: &IssueMeta,
+    b: &IssueMeta,
+    sort: KanbanLaneSort,
+) -> std::cmp::Ordering {
+    match sort {
+        KanbanLaneSort::Priority => a
+            .position
+            .cmp(&b.position)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.number.cmp(&b.number)),
+        KanbanLaneSort::UpdatedDesc => b
+            .updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.number.cmp(&a.number)),
+        KanbanLaneSort::CreatedDesc => b
+            .created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.number.cmp(&a.number)),
+        KanbanLaneSort::CreatedAsc => a
+            .created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.number.cmp(&b.number)),
+        KanbanLaneSort::NumberDesc => b.number.cmp(&a.number),
+        KanbanLaneSort::NumberAsc => a.number.cmp(&b.number),
+    }
+}
+
+/// Projects and sorts issues belonging to `status` for display without mutating input issues.
+fn project_lane_issues(
+    issues: &[IssueMeta],
+    status: IssueStatus,
+    sort: KanbanLaneSort,
+) -> Vec<IssueMeta> {
+    let mut lane: Vec<IssueMeta> = issues
+        .iter()
+        .filter(|i| i.status == status)
+        .cloned()
+        .collect();
+    lane.sort_by(|a, b| compare_issues_for_lane(a, b, sort));
+    lane
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KanbanDropAction {
+    /// Reject the drop (e.g., within-lane reorder while viewing a non-Priority sorted lane).
+    Ignore,
+    /// Move the issue to `status` at an optional manual `position` (`None` appends without
+    /// overwriting manual priority order based on a date/number-sorted screen index).
+    Move {
+        status: IssueStatus,
+        position: Option<usize>,
+    },
+}
+
+fn resolve_kanban_drop(
+    source_status: IssueStatus,
+    target_status: IssueStatus,
+    target_sort: KanbanLaneSort,
+    target_index: usize,
+) -> KanbanDropAction {
+    if source_status == target_status {
+        if !target_sort.allows_manual_reorder() {
+            return KanbanDropAction::Ignore;
+        }
+        return KanbanDropAction::Move {
+            status: target_status,
+            position: Some(target_index),
+        };
+    }
+    let position = if target_sort.allows_manual_reorder() {
+        Some(target_index)
+    } else {
+        None
+    };
+    KanbanDropAction::Move {
+        status: target_status,
+        position,
+    }
+}
+
 struct DraggedIssuePreview {
     number: i64,
     title: String,
@@ -1844,6 +1930,10 @@ pub struct TiApp {
     issue_filter_labels: HashSet<String>,
     issue_filter_match_all: bool,
     issue_labels_expanded: bool,
+    /// Persisted display-only sort mode per Kanban lane (`"todo"`, `"in_progress"`, `"review"`, `"done"`).
+    kanban_lane_sorts: HashMap<String, KanbanLaneSort>,
+    /// Currently open Kanban column sort popover, if any.
+    kanban_sort_menu_lane: Option<IssueStatus>,
     /// Cached `(space_name, issue_numbers)` across all spaces (longest name first)
     /// for cross-space `<SpaceName>#N` Markdown auto-linking without per-frame DB queries.
     all_space_issue_numbers: Vec<(String, HashSet<i64>)>,
@@ -2166,7 +2256,9 @@ impl TiApp {
             });
         }
 
-        let initial_sidebar_collapsed = AppSettings::load(&data_dir).sidebar_collapsed;
+        let initial_app_settings = AppSettings::load(&data_dir);
+        let initial_sidebar_collapsed = initial_app_settings.sidebar_collapsed;
+        let initial_kanban_lane_sorts = initial_app_settings.kanban_lane_sorts;
         // 3 lines tall by default, grows up to 8 lines
         let composer_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -3945,6 +4037,8 @@ impl TiApp {
             issue_filter_labels: HashSet::new(),
             issue_filter_match_all: false,
             issue_labels_expanded: false,
+            kanban_lane_sorts: initial_kanban_lane_sorts,
+            kanban_sort_menu_lane: None,
             all_space_issue_numbers,
             selected_issue_id: None,
             selected_issue_comments: Vec::new(),
@@ -5873,6 +5967,7 @@ impl TiApp {
         self.bot_schedules.clear();
         self.clear_active_bot_inbox();
         self.selected_issue_id = None;
+        self.kanban_sort_menu_lane = None;
         self.selected_issue_comments.clear();
         self.selected_issue_links.clear();
         self.reset_issue_overlay_ui_state();
@@ -9583,6 +9678,7 @@ impl TiApp {
     fn open_issues_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_issues();
         self.usage_dropdown_open = false;
+        self.kanban_sort_menu_lane = None;
         self.active_view = ActiveView::Issues;
         cx.notify();
     }
@@ -14260,6 +14356,25 @@ impl TiApp {
         }
     }
 
+    fn kanban_lane_sort(&self, status: IssueStatus) -> KanbanLaneSort {
+        resolve_kanban_lane_sort(&self.kanban_lane_sorts, status.as_str())
+    }
+
+    fn set_kanban_lane_sort(
+        &mut self,
+        status: IssueStatus,
+        sort: KanbanLaneSort,
+        cx: &mut Context<Self>,
+    ) {
+        self.kanban_lane_sorts
+            .insert(status.as_str().to_string(), sort);
+        self.kanban_sort_menu_lane = None;
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.set_kanban_lane_sort(status.as_str(), sort);
+        let _ = persisted.save(&self.data_dir);
+        cx.notify();
+    }
+
     fn move_issue(&mut self, issue_id: String, status: IssueStatus, cx: &mut Context<Self>) {
         if let Some(ref client) = self.server_client {
             let req = MoveIssueRequest::new(to_api_issue_status(status), None);
@@ -14276,6 +14391,13 @@ impl TiApp {
         position: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        // Defense-in-depth guard: never allow within-lane manual reordering while the lane
+        // is sorted by anything other than `Priority`, so persisted priority order stays intact.
+        if let Some(existing) = self.issues.iter().find(|i| i.id == issue_id) {
+            if existing.status == status && !self.kanban_lane_sort(status).allows_manual_reorder() {
+                return;
+            }
+        }
         if let Some(ref client) = self.server_client {
             let req = MoveIssueRequest::new(
                 to_api_issue_status(status),
@@ -15534,6 +15656,7 @@ impl TiApp {
             onboarding_completed: existing_local.onboarding_completed,
             sidebar_collapsed: self.sidebar_collapsed,
             server: self.server_config.clone(),
+            kanban_lane_sorts: self.kanban_lane_sorts.clone(),
         };
         match settings.save(&self.data_dir) {
             Ok(()) if providers_saved => {
@@ -28291,23 +28414,27 @@ impl TiApp {
                             .flex()
                             .gap_3()
                             .children(IssueStatus::all().into_iter().map(|col_status| {
-                                let col_issues: Vec<IssueMeta> = filtered_issues
-                                    .iter()
-                                    .filter(|i| i.status == col_status)
-                                    .cloned()
-                                    .collect();
+                                let col_sort = self.kanban_lane_sort(col_status);
+                                let can_reorder_lane = col_sort.allows_manual_reorder();
+                                let sort_menu_open = self.kanban_sort_menu_lane == Some(col_status);
+                                let col_issues =
+                                    project_lane_issues(&filtered_issues, col_status, col_sort);
                                 let col_count = col_issues.len();
+                                let is_custom_sort = !col_sort.is_default();
 
                                 div()
                                     .flex_1()
-                                    .min_w(px(168.0))
+                                    .min_w(px(184.0))
                                     .h_full()
                                     .min_h_0()
                                     .rounded_lg()
                                     .bg(theme.sidebar)
                                     .border_1()
                                     .border_color(theme.border)
-                                    .drag_over::<DraggedIssue>(move |style, _dragged, _window, cx| {
+                                    .drag_over::<DraggedIssue>(move |style, dragged, _window, cx| {
+                                        if !can_reorder_lane && dragged.source_status == col_status {
+                                            return style;
+                                        }
                                         style.border_color(cx.theme().primary)
                                     })
                                     .flex()
@@ -28321,21 +28448,232 @@ impl TiApp {
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap_2()
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(theme.foreground)
-                                                    .child(col_status.label()),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(col_status.label()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .rounded_sm()
+                                                            .bg(theme.secondary)
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .flex_shrink_0()
+                                                            .child(format!("{col_count}")),
+                                                    ),
                                             )
                                             .child(
                                                 div()
-                                                    .px_1p5()
-                                                    .rounded_sm()
-                                                    .bg(theme.secondary)
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!("{col_count}")),
+                                                    .relative()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "kanban-sort-btn-{}",
+                                                                col_status.as_str()
+                                                            )))
+                                                            .px_1p5()
+                                                            .py(px(2.0))
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(if is_custom_sort {
+                                                                theme.primary.opacity(0.45)
+                                                            } else {
+                                                                theme.border
+                                                            })
+                                                            .bg(if is_custom_sort {
+                                                                theme.primary.opacity(0.14)
+                                                            } else {
+                                                                theme.secondary
+                                                            })
+                                                            .hover(|s| {
+                                                                if is_custom_sort {
+                                                                    s.bg(theme.primary.opacity(0.22))
+                                                                } else {
+                                                                    s.bg(theme.secondary_hover)
+                                                                }
+                                                            })
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .text_xs()
+                                                            .text_color(if is_custom_sort {
+                                                                theme.primary
+                                                            } else {
+                                                                theme.muted_foreground
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.kanban_sort_menu_lane =
+                                                                            if sort_menu_open {
+                                                                                None
+                                                                            } else {
+                                                                                Some(col_status)
+                                                                            };
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(if is_custom_sort {
+                                                                col_sort.short_label()
+                                                            } else {
+                                                                "Sort"
+                                                            })
+                                                            .child(
+                                                                Icon::new(if sort_menu_open {
+                                                                    IconName::ChevronUp
+                                                                } else {
+                                                                    IconName::ChevronDown
+                                                                })
+                                                                .xsmall(),
+                                                            ),
+                                                    )
+                                                    .when(sort_menu_open, |el| {
+                                                        el.child(gpui::deferred(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "kanban-sort-menu-{}",
+                                                                    col_status.as_str()
+                                                                )))
+                                                                .absolute()
+                                                                .top(px(26.0))
+                                                                .right_0()
+                                                                .w(px(208.0))
+                                                                .p_1()
+                                                                .rounded_md()
+                                                                .bg(theme.background)
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .shadow_lg()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_0p5()
+                                                                .on_mouse_down_out(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this.kanban_sort_menu_lane
+                                                                            == Some(col_status)
+                                                                        {
+                                                                            this.kanban_sort_menu_lane =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation()
+                                                                    },
+                                                                )
+                                                                .children(
+                                                                    KanbanLaneSort::ALL
+                                                                        .into_iter()
+                                                                        .enumerate()
+                                                                        .map(|(opt_idx, opt)| {
+                                                                            let is_selected =
+                                                                                opt == col_sort;
+                                                                            div()
+                                                                                .id(SharedString::from(format!(
+                                                                                    "kanban-sort-opt-{}-{}",
+                                                                                    col_status.as_str(),
+                                                                                    opt_idx
+                                                                                )))
+                                                                                .px_2()
+                                                                                .py_1()
+                                                                                .rounded_sm()
+                                                                                .cursor_pointer()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .gap_2()
+                                                                                .text_xs()
+                                                                                .when(
+                                                                                    is_selected,
+                                                                                    |row| {
+                                                                                        row.bg(theme.secondary)
+                                                                                            .font_weight(
+                                                                                                gpui::FontWeight::MEDIUM,
+                                                                                            )
+                                                                                            .text_color(
+                                                                                                theme.foreground,
+                                                                                            )
+                                                                                    },
+                                                                                )
+                                                                                .when(
+                                                                                    !is_selected,
+                                                                                    |row| {
+                                                                                        row.text_color(
+                                                                                            theme.muted_foreground,
+                                                                                        )
+                                                                                        .hover(|s| {
+                                                                                            s.bg(theme.secondary_hover)
+                                                                                                .text_color(theme.foreground)
+                                                                                        })
+                                                                                    },
+                                                                                )
+                                                                                .on_click(cx.listener(
+                                                                                    move |this, _, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.set_kanban_lane_sort(
+                                                                                            col_status,
+                                                                                            opt,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                ))
+                                                                                .child(opt.label())
+                                                                                .when(
+                                                                                    is_selected,
+                                                                                    |row| {
+                                                                                        row.child(
+                                                                                            Icon::new(
+                                                                                                IconName::Check,
+                                                                                            )
+                                                                                            .xsmall()
+                                                                                            .text_color(
+                                                                                                theme.primary,
+                                                                                            ),
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                        }),
+                                                                )
+                                                                .when(!can_reorder_lane, |menu| {
+                                                                    menu.child(
+                                                                        div()
+                                                                            .mt_1()
+                                                                            .pt_1()
+                                                                            .px_2()
+                                                                            .pb_0p5()
+                                                                            .border_t_1()
+                                                                            .border_color(
+                                                                                theme.border,
+                                                                            )
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(
+                                                                                theme.muted_foreground,
+                                                                            )
+                                                                            .child("Display sort only — manual priority order is preserved."),
+                                                                    )
+                                                                }),
+                                                        ))
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -28353,6 +28691,18 @@ impl TiApp {
                                             .gap_2()
                                             .on_drop(cx.listener(
                                                 move |this, dragged: &DraggedIssue, _window, cx| {
+                                                    let target_sort =
+                                                        this.kanban_lane_sort(col_status);
+                                                    let KanbanDropAction::Move { status, position } =
+                                                        resolve_kanban_drop(
+                                                            dragged.source_status,
+                                                            col_status,
+                                                            target_sort,
+                                                            col_count,
+                                                        )
+                                                    else {
+                                                        return;
+                                                    };
                                                     if dragged.source_status == col_status
                                                         && dragged.source_index + 1 == col_count
                                                     {
@@ -28360,8 +28710,8 @@ impl TiApp {
                                                     }
                                                     this.move_issue_to_position(
                                                         dragged.issue_id.clone(),
-                                                        col_status,
-                                                        Some(col_count),
+                                                        status,
+                                                        position,
                                                         cx,
                                                     );
                                                 },
@@ -28414,7 +28764,9 @@ impl TiApp {
                                                         },
                                                     )
                                                     .drag_over::<DraggedIssue>(move |style, dragged, _window, cx| {
-                                                        if dragged.issue_id == iid_drag_over {
+                                                        if dragged.issue_id == iid_drag_over
+                                                            || !can_reorder_lane
+                                                        {
                                                             return style;
                                                         }
                                                         let accent = cx.theme().primary;
@@ -28431,16 +28783,31 @@ impl TiApp {
                                                             if dragged.issue_id == iid_drop {
                                                                 return;
                                                             }
+                                                            let target_sort =
+                                                                this.kanban_lane_sort(col_status);
+                                                            let KanbanDropAction::Move {
+                                                                status,
+                                                                position,
+                                                            } = resolve_kanban_drop(
+                                                                dragged.source_status,
+                                                                col_status,
+                                                                target_sort,
+                                                                idx,
+                                                            )
+                                                            else {
+                                                                return;
+                                                            };
                                                             this.move_issue_to_position(
                                                                 dragged.issue_id.clone(),
-                                                                col_status,
-                                                                Some(idx),
+                                                                status,
+                                                                position,
                                                                 cx,
                                                             );
                                                         },
                                                     ))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
+                                                            this.kanban_sort_menu_lane = None;
                                                             this.select_issue(
                                                                 iid.clone(),
                                                                 window,
@@ -28559,6 +28926,11 @@ impl TiApp {
                                                     .min_h(px(36.0))
                                                     .rounded_md()
                                                     .drag_over::<DraggedIssue>(move |style, dragged, _window, cx| {
+                                                        if !can_reorder_lane
+                                                            && dragged.source_status == col_status
+                                                        {
+                                                            return style;
+                                                        }
                                                         if dragged.source_status == col_status
                                                             && dragged.source_index + 1 == col_count
                                                         {
@@ -28570,14 +28942,30 @@ impl TiApp {
                                                                 .border_1()
                                                                 .border_color(accent)
                                                                 .bg(accent.opacity(0.08))
-                                                        } else {
+                                                        } else if can_reorder_lane {
                                                             style
                                                                 .border_t_2()
                                                                 .border_color(accent)
+                                                        } else {
+                                                            style
                                                         }
                                                     })
                                                     .on_drop(cx.listener(
                                                         move |this, dragged: &DraggedIssue, _window, cx| {
+                                                            let target_sort =
+                                                                this.kanban_lane_sort(col_status);
+                                                            let KanbanDropAction::Move {
+                                                                status,
+                                                                position,
+                                                            } = resolve_kanban_drop(
+                                                                dragged.source_status,
+                                                                col_status,
+                                                                target_sort,
+                                                                col_count,
+                                                            )
+                                                            else {
+                                                                return;
+                                                            };
                                                             if dragged.source_status == col_status
                                                                 && dragged.source_index + 1 == col_count
                                                             {
@@ -28585,8 +28973,8 @@ impl TiApp {
                                                             }
                                                             this.move_issue_to_position(
                                                                 dragged.issue_id.clone(),
-                                                                col_status,
-                                                                Some(col_count),
+                                                                status,
+                                                                position,
                                                                 cx,
                                                             );
                                                         },
@@ -33674,6 +34062,14 @@ impl Render for TiApp {
                         return;
                     }
                     if matches!(this.active_view, ActiveView::Issues)
+                        && this.kanban_sort_menu_lane.is_some()
+                    {
+                        this.kanban_sort_menu_lane = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if matches!(this.active_view, ActiveView::Issues)
                         && this.selected_issue_id.is_some()
                     {
                         this.handle_issue_overlay_escape(window, cx);
@@ -36566,5 +36962,136 @@ mod state_machine_tests {
         };
         assert!(a.is_unchanged_from(&a));
         assert!(!a.is_unchanged_from(&b));
+    }
+
+    fn make_test_issue(
+        number: i64,
+        status: horsie_core::IssueStatus,
+        position: i64,
+        created_secs: i64,
+        updated_secs: i64,
+    ) -> horsie_core::IssueMeta {
+        use chrono::TimeZone;
+        horsie_core::IssueMeta {
+            id: format!("issue-{number}"),
+            space_id: "space-1".into(),
+            number,
+            title: format!("Issue #{number}"),
+            description: String::new(),
+            status,
+            position,
+            assigned_bot_id: None,
+            image_paths: Vec::new(),
+            labels: Vec::new(),
+            created_at: chrono::Utc.timestamp_opt(1_700_000_000 + created_secs, 0).unwrap(),
+            updated_at: chrono::Utc.timestamp_opt(1_700_000_000 + updated_secs, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn kanban_lane_sort_comparators_and_tie_breakers() {
+        use super::{project_lane_issues, KanbanLaneSort};
+        use horsie_core::IssueStatus;
+
+        // Deliberately craft issues with ties on position, created_at, and updated_at
+        // so every comparator and its deterministic tie-breaker is exercised.
+        let issues = vec![
+            make_test_issue(10, IssueStatus::Todo, 2, 200, 500),
+            make_test_issue(30, IssueStatus::Todo, 0, 300, 400),
+            make_test_issue(20, IssueStatus::Todo, 1, 100, 500), // ties updated_at=500 with #10
+            make_test_issue(15, IssueStatus::Todo, 1, 100, 600), // ties position=1, created_at=100 with #20
+            make_test_issue(99, IssueStatus::Done, 0, 999, 999), // different lane — must be excluded
+        ];
+        let original_positions: Vec<(i64, i64)> =
+            issues.iter().map(|i| (i.number, i.position)).collect();
+
+        let numbers = |sort: KanbanLaneSort| -> Vec<i64> {
+            project_lane_issues(&issues, IssueStatus::Todo, sort)
+                .into_iter()
+                .map(|i| i.number)
+                .collect()
+        };
+
+        // Priority: position ASC, created_at ASC, number ASC
+        assert_eq!(numbers(KanbanLaneSort::Priority), vec![30, 15, 20, 10]);
+
+        // UpdatedDesc: updated_at DESC, number DESC
+        // 600 (#15), 500 (#20 before #10 by number DESC), 400 (#30)
+        assert_eq!(numbers(KanbanLaneSort::UpdatedDesc), vec![15, 20, 10, 30]);
+
+        // CreatedDesc: created_at DESC, number DESC
+        // 300 (#30), 200 (#10), 100 (#20 before #15 by number DESC)
+        assert_eq!(numbers(KanbanLaneSort::CreatedDesc), vec![30, 10, 20, 15]);
+
+        // CreatedAsc: created_at ASC, number ASC
+        // 100 (#15 before #20 by number ASC), 200 (#10), 300 (#30)
+        assert_eq!(numbers(KanbanLaneSort::CreatedAsc), vec![15, 20, 10, 30]);
+
+        // NumberDesc: number DESC
+        assert_eq!(numbers(KanbanLaneSort::NumberDesc), vec![30, 20, 15, 10]);
+
+        // NumberAsc: number ASC
+        assert_eq!(numbers(KanbanLaneSort::NumberAsc), vec![10, 15, 20, 30]);
+
+        // Core invariant: projecting under every sort mode never mutates persisted positions.
+        for sort in KanbanLaneSort::ALL {
+            let projected = project_lane_issues(&issues, IssueStatus::Todo, sort);
+            for item in projected {
+                let expected_pos = original_positions
+                    .iter()
+                    .find(|(num, _)| *num == item.number)
+                    .map(|(_, pos)| *pos)
+                    .unwrap();
+                assert_eq!(item.position, expected_pos);
+            }
+        }
+        let after_positions: Vec<(i64, i64)> =
+            issues.iter().map(|i| (i.number, i.position)).collect();
+        assert_eq!(after_positions, original_positions);
+    }
+
+    #[test]
+    fn kanban_reorder_guard_blocks_same_lane_when_not_priority_and_allows_cross_lane() {
+        use super::{resolve_kanban_drop, KanbanDropAction, KanbanLaneSort};
+        use horsie_core::IssueStatus;
+
+        // Priority sort allows both within-lane reorder and positioned cross-lane drop.
+        assert_eq!(
+            resolve_kanban_drop(IssueStatus::Todo, IssueStatus::Todo, KanbanLaneSort::Priority, 2),
+            KanbanDropAction::Move {
+                status: IssueStatus::Todo,
+                position: Some(2),
+            }
+        );
+        assert_eq!(
+            resolve_kanban_drop(
+                IssueStatus::InProgress,
+                IssueStatus::Todo,
+                KanbanLaneSort::Priority,
+                1,
+            ),
+            KanbanDropAction::Move {
+                status: IssueStatus::Todo,
+                position: Some(1),
+            }
+        );
+
+        // Every non-Priority sort MUST block within-lane reorder, while allowing cross-lane
+        // status moves without overwriting manual priority position (position = None).
+        for sort in KanbanLaneSort::ALL.into_iter().filter(|s| !s.is_default()) {
+            assert_eq!(
+                resolve_kanban_drop(IssueStatus::Todo, IssueStatus::Todo, sort, 0),
+                KanbanDropAction::Ignore,
+                "same-lane reorder must be blocked for {sort:?}"
+            );
+            assert_eq!(
+                resolve_kanban_drop(IssueStatus::InProgress, IssueStatus::Todo, sort, 0),
+                KanbanDropAction::Move {
+                    status: IssueStatus::Todo,
+                    position: None,
+                },
+                "cross-lane status move must still succeed (appending) for {sort:?}"
+            );
+        }
     }
 }
