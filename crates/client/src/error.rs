@@ -56,6 +56,24 @@ impl ClientError {
         Self::from_status_and_body(status, &body)
     }
 
+    /// `true` for a 409 (e.g. an inbox prompt that is no longer pending).
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Api { status: 409, .. })
+    }
+
+    /// `true` when the server could not be reached (as opposed to an API error).
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::Transport(_))
+    }
+
+    /// The server's message for API errors (user-presentable for inbox 400s).
+    pub fn api_message(&self) -> Option<&str> {
+        match self {
+            Self::Api { message, .. } => Some(message.as_str()),
+            _ => None,
+        }
+    }
+
     /// `true` only for an explicit 404; transport errors and 5xx are not "deleted".
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Api { status: 404, .. })
