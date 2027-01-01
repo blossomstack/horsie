@@ -140,6 +140,7 @@ actions!(
     [
         QuitApp,
         OpenSettings,
+        CheckForUpdates,
         NewSession,
         CloseWindow,
         MinimizeWindow,
@@ -1792,6 +1793,28 @@ struct IssueAutocompleteState {
     dismissed_at: Option<(IssueAutocompleteTarget, usize)>,
 }
 
+#[derive(Debug, Clone, Default)]
+enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::updater::ReleaseInfo),
+    Downloading {
+        release: crate::updater::ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        release: crate::updater::ReleaseInfo,
+    },
+    ReadyToInstall(crate::updater::StagedUpdate),
+    Error {
+        message: String,
+        release_url: String,
+    },
+}
+
 pub struct TiApp {
     pub(crate) data_dir: PathBuf,
     window_title: String,
@@ -2059,6 +2082,13 @@ pub struct TiApp {
     global_hotkey_select: Entity<SelectState<Vec<HotkeyOption>>>,
     desktop_notifications_enabled: Arc<std::sync::atomic::AtomicBool>,
     desktop_notification_status: Option<String>,
+    auto_check_updates: bool,
+    skipped_update_version: Option<String>,
+    update_state: UpdateUiState,
+    update_last_checked: Option<chrono::DateTime<chrono::Utc>>,
+    update_etag: Option<String>,
+    update_pill_dismissed: bool,
+    update_install_target: Option<crate::updater::SelfInstallTarget>,
     vertex_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     openai_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
     anthropic_model_select: Entity<SelectState<SearchableVec<ModelOption>>>,
@@ -2189,6 +2219,8 @@ impl TiApp {
         });
         #[cfg(target_os = "macos")]
         let app_menu = Menu::new("Horsie").items([
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Quit Horsie", QuitApp),
@@ -2198,6 +2230,7 @@ impl TiApp {
         #[cfg(not(target_os = "macos"))]
         let app_menu = Menu::new("Horsie").items([
             MenuItem::action("About Horsie", ShowAbout),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
@@ -2266,6 +2299,41 @@ impl TiApp {
         let initial_app_settings = AppSettings::load(&data_dir);
         let initial_sidebar_collapsed = initial_app_settings.sidebar_collapsed;
         let initial_kanban_lane_sorts = initial_app_settings.kanban_lane_sorts;
+        let initial_auto_check_updates = initial_app_settings.auto_check_updates;
+        let initial_skipped_update_version = initial_app_settings.skipped_update_version;
+        let update_install_target = crate::updater::current_self_install_target();
+        if crate::updater::should_run_background_checks() {
+            let (tick_tx, mut tick_rx) = futures_mpsc::unbounded::<()>();
+            runtime.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    crate::updater::INITIAL_CHECK_DELAY_SECS,
+                ))
+                .await;
+                if tick_tx.unbounded_send(()).is_err() {
+                    return;
+                }
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                    crate::updater::CHECK_INTERVAL_SECS,
+                ));
+                interval.tick().await; // consume immediate initial tick
+                loop {
+                    interval.tick().await;
+                    if tick_tx.unbounded_send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                while tick_rx.next().await.is_some() {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.auto_check_updates {
+                            app.trigger_update_check(false, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         // 3 lines tall by default, grows up to 8 lines
         let composer_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8));
         composer_input.update(cx, |s, cx| s.focus(window, cx));
@@ -4172,6 +4240,13 @@ impl TiApp {
             global_hotkey_select,
             desktop_notifications_enabled,
             desktop_notification_status: None,
+            auto_check_updates: initial_auto_check_updates,
+            skipped_update_version: initial_skipped_update_version,
+            update_state: UpdateUiState::Idle,
+            update_last_checked: None,
+            update_etag: None,
+            update_pill_dismissed: false,
+            update_install_target,
             vertex_model_select,
             openai_model_select,
             anthropic_model_select,
@@ -15801,6 +15876,8 @@ impl TiApp {
             sidebar_collapsed: self.sidebar_collapsed,
             server: self.server_config.clone(),
             kanban_lane_sorts: self.kanban_lane_sorts.clone(),
+            auto_check_updates: self.auto_check_updates,
+            skipped_update_version: self.skipped_update_version.clone(),
         };
         match settings.save(&self.data_dir) {
             Ok(()) if providers_saved => {
@@ -19357,13 +19434,71 @@ impl TiApp {
                             })),
                     ),
             )
-            // Bottom footer: clean Settings (⌘,) button
+            // Bottom footer: subtle update pill (when available & non-skipped) + Settings (⌘,)
             .child(
                 div()
                     .px_2()
                     .py_1p5()
                     .border_t_1()
                     .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when_some(self.global_rail_update_pill_label(), |el, label| {
+                        el.child(
+                            div()
+                                .id("rail-update-available-pill")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.primary.opacity(0.14))
+                                .border_1()
+                                .border_color(theme.primary.opacity(0.35))
+                                .hover(|s| s.bg(theme.primary.opacity(0.22)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings_view(
+                                        Some(SettingsTab::General),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            Icon::new(IconName::ArrowUp)
+                                                .small()
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(div().min_w_0().truncate().child(label)),
+                                )
+                                .child(
+                                    div()
+                                        .id("rail-update-pill-dismiss-btn")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(theme.secondary))
+                                        .text_color(theme.muted_foreground)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.update_pill_dismissed = true;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("open-settings-page-btn")
@@ -23894,6 +24029,610 @@ impl TiApp {
         )
     }
 
+    fn global_rail_update_pill_label(&self) -> Option<String> {
+        if self.update_pill_dismissed {
+            return None;
+        }
+        match &self.update_state {
+            UpdateUiState::Available(release) => {
+                if self.skipped_update_version.as_deref() == Some(release.version.as_str()) {
+                    return None;
+                }
+                Some(format!("Update v{}", release.version))
+            }
+            UpdateUiState::ReadyToInstall(staged) => {
+                Some(format!("Restart for v{}", staged.release.version))
+            }
+            _ => None,
+        }
+    }
+
+    fn toggle_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.auto_check_updates = enabled;
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.auto_check_updates = enabled;
+        if let Err(err) = persisted.save(&self.data_dir) {
+            tracing::warn!(error = %err, "failed to persist auto_check_updates");
+        }
+        cx.notify();
+    }
+
+    fn skip_update_version(&mut self, version: String, cx: &mut Context<Self>) {
+        self.skipped_update_version = Some(version);
+        let mut persisted = AppSettings::load(&self.data_dir);
+        persisted.skipped_update_version = self.skipped_update_version.clone();
+        if let Err(err) = persisted.save(&self.data_dir) {
+            tracing::warn!(error = %err, "failed to persist skipped_update_version");
+        }
+        cx.notify();
+    }
+
+    fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+        ) {
+            return;
+        }
+        // Keep ReadyToInstall state on quiet background checks.
+        if !manual && matches!(self.update_state, UpdateUiState::ReadyToInstall(_)) {
+            return;
+        }
+        if manual {
+            self.update_pill_dismissed = false;
+            self.update_state = UpdateUiState::Checking;
+            cx.notify();
+        }
+        let etag = if manual {
+            None
+        } else {
+            self.update_etag.clone()
+        };
+        let runtime = self.runtime.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        runtime.spawn(async move {
+            let res = crate::updater::check_for_update(etag.as_deref()).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                app.update_last_checked = Some(chrono::Utc::now());
+                match res {
+                    Ok(crate::updater::CheckOutcome::NotModified) => {
+                        if matches!(app.update_state, UpdateUiState::Checking | UpdateUiState::Idle)
+                        {
+                            app.update_state = UpdateUiState::UpToDate;
+                        }
+                    }
+                    Ok(crate::updater::CheckOutcome::UpToDate { etag }) => {
+                        if etag.is_some() {
+                            app.update_etag = etag;
+                        }
+                        app.update_state = UpdateUiState::UpToDate;
+                    }
+                    Ok(crate::updater::CheckOutcome::UpdateAvailable { release, etag }) => {
+                        if etag.is_some() {
+                            app.update_etag = etag;
+                        }
+                        if manual
+                            && app.skipped_update_version.as_deref()
+                                == Some(release.version.as_str())
+                        {
+                            // Keep skipped version visible in Settings, but allow un-skipping.
+                        }
+                        app.update_state = UpdateUiState::Available(release);
+                    }
+                    Err(err) => {
+                        if manual {
+                            app.update_state = UpdateUiState::Error {
+                                message: format!("{err}"),
+                                release_url: crate::updater::RELEASES_PAGE_URL.to_string(),
+                            };
+                        } else {
+                            tracing::debug!(error = %err, "background update check failed");
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(
+        &mut self,
+        release: crate::updater::ReleaseInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. } | UpdateUiState::Verifying { .. }
+        ) {
+            return;
+        }
+        // Clear any previous skip if the user explicitly chose to install this version.
+        if self.skipped_update_version.as_deref() == Some(release.version.as_str()) {
+            self.skipped_update_version = None;
+            let mut persisted = AppSettings::load(&self.data_dir);
+            persisted.skipped_update_version = None;
+            let _ = persisted.save(&self.data_dir);
+        }
+
+        let release_url = release.html_url.clone();
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        cx.notify();
+
+        let data_dir = self.data_dir.clone();
+        let runtime = self.runtime.clone();
+        let (phase_tx, mut phase_rx) =
+            futures_mpsc::unbounded::<crate::updater::DownloadPhase>();
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        let release_for_task = release.clone();
+        runtime.spawn(async move {
+            let res = crate::updater::download_and_stage_update(
+                &data_dir,
+                &release_for_task,
+                move |phase| {
+                    let _ = phase_tx.unbounded_send(phase);
+                },
+            )
+            .await;
+            let _ = done_tx.send(res);
+        });
+
+        let release_for_progress = release.clone();
+        cx.spawn(async move |this, cx| {
+            while let Some(phase) = phase_rx.next().await {
+                let release_clone = release_for_progress.clone();
+                let _ = this.update(cx, |app, cx| {
+                    match phase {
+                        crate::updater::DownloadPhase::Downloading { downloaded, total } => {
+                            app.update_state = UpdateUiState::Downloading {
+                                release: release_clone,
+                                downloaded,
+                                total,
+                            };
+                        }
+                        crate::updater::DownloadPhase::Verifying => {
+                            app.update_state = UpdateUiState::Verifying {
+                                release: release_clone,
+                            };
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = done_rx.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(staged) => {
+                        app.update_pill_dismissed = false;
+                        app.update_state = UpdateUiState::ReadyToInstall(staged);
+                    }
+                    Err(err) => {
+                        app.update_state = UpdateUiState::Error {
+                            message: format!("{err}"),
+                            release_url,
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restart_and_apply_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateUiState::ReadyToInstall(staged) = &self.update_state else {
+            return;
+        };
+        let Some(target_app) = self.update_install_target.clone() else {
+            self.update_state = UpdateUiState::Error {
+                message: "Cannot install in-place from this launch location.".to_string(),
+                release_url: staged.release.html_url.clone(),
+            };
+            cx.notify();
+            return;
+        };
+        match crate::updater::spawn_swap_and_relaunch(staged, &target_app, &self.data_dir) {
+            Ok(()) => {
+                horsie_core::remove_pid_file(&horsie_core::data_dir(), std::process::id());
+                mark_allow_quit();
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_state = UpdateUiState::Error {
+                    message: format!("Failed to launch update installer: {err}"),
+                    release_url: staged.release.html_url.clone(),
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    fn format_update_last_checked(&self) -> String {
+        let Some(ts) = self.update_last_checked else {
+            return "Never checked".to_string();
+        };
+        let secs = chrono::Utc::now()
+            .signed_duration_since(ts)
+            .num_seconds()
+            .max(0);
+        if secs < 60 {
+            "Last checked: just now".to_string()
+        } else if secs < 3600 {
+            format!("Last checked: {}m ago", secs / 60)
+        } else {
+            format!("Last checked: {}h ago", secs / 3600)
+        }
+    }
+
+    fn render_software_updates_card(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let current_ver = crate::updater::current_version();
+        let last_checked = self.format_update_last_checked();
+        let auto_check = self.auto_check_updates;
+        let is_busy = matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+        );
+        let can_self_install = self.update_install_target.is_some();
+
+        let status_body: AnyElement = match &self.update_state {
+            UpdateUiState::Idle => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("Current version: v{current_ver} · {last_checked}"))
+                .into_any_element(),
+            UpdateUiState::Checking => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(IconName::LoaderCircle).small())
+                .child("Checking for updates…")
+                .into_any_element(),
+            UpdateUiState::UpToDate => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    Icon::new(IconName::CircleCheck)
+                        .small()
+                        .text_color(rgb(0x3fb950)),
+                )
+                .child(format!(
+                    "Horsie v{current_ver} is up to date · {last_checked}"
+                ))
+                .into_any_element(),
+            UpdateUiState::Available(release) => {
+                let release_clone = release.clone();
+                let notes_url = release.html_url.clone();
+                let download_url = release.html_url.clone();
+                let version_for_skip = release.version.clone();
+                let is_skipped =
+                    self.skipped_update_version.as_deref() == Some(release.version.as_str());
+                let supports_in_place = can_self_install && release.has_signed_asset();
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary.opacity(0.6))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(if is_skipped {
+                                        format!("Update available: v{} (skipped)", release.version)
+                                    } else {
+                                        format!("Update available: v{}", release.version)
+                                    }),
+                            )
+                            .child(
+                                Button::new("update-release-notes-btn")
+                                    .small()
+                                    .ghost()
+                                    .label("Release Notes")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&notes_url);
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(if supports_in_place {
+                                Button::new("update-download-install-btn")
+                                    .small()
+                                    .primary()
+                                    .label("Download & Install")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_update_download(release_clone.clone(), cx);
+                                    }))
+                            } else {
+                                Button::new("update-download-github-btn")
+                                    .small()
+                                    .primary()
+                                    .label("Download on GitHub")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&download_url);
+                                    })
+                            })
+                            .when(!is_skipped, |el| {
+                                el.child(
+                                    Button::new("update-skip-version-btn")
+                                        .small()
+                                        .outline()
+                                        .label("Skip this version")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.skip_update_version(version_for_skip.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Downloading {
+                release,
+                downloaded,
+                total,
+            } => {
+                let pct = total
+                    .filter(|&t| t > 0)
+                    .map(|t| ((*downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0));
+                let label = match pct {
+                    Some(p) => format!("Downloading v{}… ({:.0}%)", release.version, p),
+                    None => format!(
+                        "Downloading v{}… ({:.1} MB)",
+                        release.version,
+                        *downloaded as f64 / (1024.0 * 1024.0)
+                    ),
+                };
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(Icon::new(IconName::LoaderCircle).small())
+                            .child(label),
+                    )
+                    .when_some(pct, |el, p| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(theme.secondary)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative((p / 100.0) as f32))
+                                        .bg(theme.primary),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            UpdateUiState::Verifying { release } => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(Icon::new(IconName::LoaderCircle).small())
+                .child(format!(
+                    "Verifying checksum and code signature for v{}…",
+                    release.version
+                ))
+                .into_any_element(),
+            UpdateUiState::ReadyToInstall(staged) => {
+                let active_sessions = self
+                    .session_runs
+                    .values()
+                    .filter(|r| r.is_running)
+                    .count();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.secondary.opacity(0.6))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.45))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(
+                                Icon::new(IconName::CircleCheck)
+                                    .small()
+                                    .text_color(rgb(0x3fb950)),
+                            )
+                            .child(format!("Ready to install v{}", staged.release.version)),
+                    )
+                    .when(active_sessions > 0, |el| {
+                        el.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0xd97706).opacity(0.15))
+                                .border_1()
+                                .border_color(rgb(0xd97706).opacity(0.4))
+                                .text_xs()
+                                .text_color(rgb(0xf59e0b))
+                                .child(format!(
+                                    "{active_sessions} active session{} will be interrupted when Horsie restarts.",
+                                    if active_sessions == 1 { "" } else { "s" }
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("update-restart-install-btn")
+                                    .small()
+                                    .primary()
+                                    .label("Restart & Update")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_and_apply_update(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Error {
+                message,
+                release_url,
+            } => {
+                let manual_url = release_url.clone();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0xf85149).opacity(0.1))
+                    .border_1()
+                    .border_color(rgb(0xf85149).opacity(0.35))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xf85149))
+                            .child(format!("Update failed: {message}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("update-retry-btn")
+                                    .small()
+                                    .outline()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_update_check(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("update-manual-download-btn")
+                                    .small()
+                                    .ghost()
+                                    .label("Download manually")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&manual_url);
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        settings_section_card(
+            "Software Updates",
+            None,
+            None,
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(settings_row(
+                    "Automatically check for updates",
+                    Some(format!("Installed version: v{current_ver} · {last_checked}").into()),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let btn = Button::new("toggle-auto-check-updates-btn")
+                                .small()
+                                .label(if auto_check { "Enabled" } else { "Disabled" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_auto_check_updates(!auto_check, cx);
+                                }));
+                            if auto_check {
+                                btn.primary()
+                            } else {
+                                btn.outline()
+                            }
+                        })
+                        .child(
+                            Button::new("check-for-updates-btn")
+                                .small()
+                                .outline()
+                                .label(if is_busy {
+                                    "Checking…"
+                                } else {
+                                    "Check for Updates"
+                                })
+                                .disabled(is_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_update_check(true, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                    theme,
+                ))
+                .child(status_body)
+                .into_any_element(),
+            theme,
+        )
+    }
+
     fn handle_desktop_notification(
         &self,
         ev: DesktopNotificationEvent,
@@ -24461,6 +25200,7 @@ impl TiApp {
                 &theme,
             ))
             .child(self.render_desktop_notifications_card(&theme, cx))
+            .child(self.render_software_updates_card(&theme, cx))
             .child(settings_section_card(
                 "Setup Wizard",
                 None,
@@ -34413,6 +35153,10 @@ impl Render for TiApp {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_view(None, Some(window), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                this.open_settings_view(Some(SettingsTab::General), Some(window), cx);
+                this.trigger_update_check(true, cx);
             }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
                 this.open_new_session_view(window, cx);

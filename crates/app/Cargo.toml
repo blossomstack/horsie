@@ -14,9 +14,11 @@ anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+flate2 = "1"
 futures.workspace = true
 getrandom = "0.3"
 gpui-kit.workspace = true
+hex = "0.4"
 horsie-api = { path = "../api" }
 horsie-client = { path = "../client" }
 horsie-core = { path = "../core" }
@@ -25,12 +27,16 @@ horsie-providers = { path = "../providers" }
 horsie-server = { path = "../server" }
 # Decodes the tray icon off macOS (already in the tree through gpui's `image`).
 png = "0.18"
+reqwest.workspace = true
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url = "2"
 uuid.workspace = true
 
 # Tray and global hotkey off macOS (#HorsieDev/213). Linux: `ksni` speaks StatusNotifierItem
