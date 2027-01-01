@@ -3,7 +3,6 @@ import {
   ArrowDown,
   Loader2,
   MessageSquarePlus,
-  Sparkles,
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -14,7 +13,6 @@ import type {
   Message,
   PermissionMode,
   ThinkingLevel,
-  ToolResult,
 } from "../../api";
 import {
   compactSession,
@@ -38,8 +36,7 @@ import { useAppStore, useRouter } from "../../state";
 import { Composer } from "./Composer";
 import { ApprovalCard, AskUserCard } from "./InteractivePrompts";
 import { LightboxModal } from "./LightboxModal";
-import { MarkdownContent } from "./MarkdownContent";
-import { MessageItem } from "./MessageItem";
+import { TimelineItemView } from "./MessageItem";
 import { SessionHeader } from "./SessionHeader";
 import {
   addOptimisticUserMessage,
@@ -55,8 +52,7 @@ import {
   writeDraft,
 } from "./state";
 import { SubagentInspector } from "./SubagentInspector";
-import { ThinkingBlock } from "./ThinkingBlock";
-import { ToolCallBlock } from "./ToolCallBlock";
+import { buildTimeline } from "./timeline";
 import type {
   ChatMode,
   LightboxImage,
@@ -791,22 +787,20 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     setInspectorOpen(true);
   }, []);
 
-  // Build ToolResult lookup map across transcript messages
-  const toolResultsByCallId = useMemo(() => {
-    const map = new Map<string, ToolResult>();
-    for (const msg of transcript.messages) {
-      for (const block of msg.content) {
-        if (block.type === "ToolResult") {
-          map.set(block.value.toolCallId, block.value);
-        }
-      }
-    }
-    return map;
-  }, [transcript.messages]);
-
   const optimisticSet = useMemo(
     () => new Set(transcript.optimisticMessageIds),
     [transcript.optimisticMessageIds],
+  );
+
+  const timelineItems = useMemo(
+    () =>
+      buildTimeline({
+        messages: transcript.messages,
+        optimisticIds: optimisticSet,
+        streaming: transcript.streaming,
+        isRunning: transcript.isRunning,
+      }),
+    [transcript.messages, optimisticSet, transcript.streaming, transcript.isRunning],
   );
 
   const headerTitle =
@@ -815,13 +809,6 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
       : mode === "maintainer"
         ? activeBot?.name || `${activeSpace?.name ?? "Space"} Maintainer`
         : transcript.session?.title || "Session";
-
-  const assistantLabel =
-    mode === "horsie"
-      ? activeBot?.name || "Horsie"
-      : mode === "maintainer"
-        ? activeBot?.name || "Maintainer"
-        : "Assistant";
 
   const runningSubagentCount = transcript.subagents.filter((s) => s.status === "running").length;
 
@@ -967,83 +954,18 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
                 </div>
               )}
 
-            {/* Committed messages */}
-            {visibleMessages.map((msg) => (
-              <MessageItem
-                key={msg.id}
-                message={msg}
-                toolResultsByCallId={toolResultsByCallId}
-                isOptimistic={optimisticSet.has(msg.id)}
+            {/* Transcript timeline: committed messages + the live streaming turn */}
+            {timelineItems.map((item) => (
+              <TimelineItemView
+                key={item.id}
+                item={item}
                 spaceId={resolvedSpaceId}
-                bot={activeBot}
-                assistantLabel={assistantLabel}
                 canFork={mode === "session"}
                 onForkFromMessage={handleForkFromMessage}
                 onInspectSubagent={handleInspectSubagent}
                 onOpenLightbox={setLightboxImage}
               />
             ))}
-
-            {/* Live streaming turn */}
-            {transcript.streaming && (
-              <article className="px-4 py-3" aria-live="polite">
-                <div className="flex items-start gap-3">
-                  <div className="mt-0.5 shrink-0">
-                    {activeBot ? (
-                      <BotAvatar bot={activeBot} size={24} />
-                    ) : (
-                      <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)]">
-                        <Sparkles className="h-3.5 w-3.5 animate-pulse" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex items-center gap-2 text-[0.71875rem]">
-                      <span className="font-semibold text-[var(--text-primary)]">
-                        {assistantLabel}
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-[0.6875rem] text-[var(--accent-text)]">
-                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)] animate-pulse-dot" />
-                        <span>Responding…</span>
-                      </span>
-                    </div>
-
-                    {transcript.streaming.thinking && (
-                      <ThinkingBlock text={transcript.streaming.thinking} isStreaming />
-                    )}
-
-                    {transcript.streaming.toolCalls.map((tc) => (
-                      <ToolCallBlock
-                        key={tc.call.id}
-                        call={tc.call}
-                        result={tc.result}
-                        isRunning={!tc.result}
-                        durationMs={tc.finishedAt ? tc.finishedAt - tc.startedAt : undefined}
-                        spaceId={resolvedSpaceId}
-                        onInspectSubagent={handleInspectSubagent}
-                        onOpenLightbox={setLightboxImage}
-                      />
-                    ))}
-
-                    {transcript.streaming.text && (
-                      <MarkdownContent
-                        text={transcript.streaming.text}
-                        spaceId={resolvedSpaceId}
-                      />
-                    )}
-
-                    {!transcript.streaming.text &&
-                      !transcript.streaming.thinking &&
-                      transcript.streaming.toolCalls.length === 0 && (
-                        <div className="flex items-center gap-1.5 py-1 text-[0.78125rem] text-[var(--text-muted)]">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          <span>Working…</span>
-                        </div>
-                      )}
-                  </div>
-                </div>
-              </article>
-            )}
 
             {/* Runtime error banner */}
             {transcript.lastError && (

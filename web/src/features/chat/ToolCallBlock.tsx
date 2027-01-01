@@ -26,6 +26,8 @@ interface ToolCallBlockProps {
   isRunning?: boolean;
   durationMs?: number;
   spaceId?: string;
+  /** Render the page card inline; activity groups show their cards below the group instead. */
+  showPageCard?: boolean;
   onInspectSubagent?: (toolCallId: string) => void;
   onOpenLightbox?: (img: LightboxImage) => void;
 }
@@ -92,6 +94,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   isRunning = false,
   durationMs,
   spaceId,
+  showPageCard = true,
   onInspectSubagent,
   onOpenLightbox,
 }: ToolCallBlockProps) {
@@ -260,7 +263,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         )}
       </div>
 
-      {pageCard && <PageCard card={pageCard} spaceId={spaceId} />}
+      {showPageCard && pageCard && <PageCard card={pageCard} spaceId={spaceId} />}
     </div>
   );
 });
