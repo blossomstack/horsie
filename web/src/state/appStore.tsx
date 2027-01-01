@@ -24,14 +24,56 @@ import { getRouteSpaceId, useRouter } from "./router";
 
 export type AuthPhase = "checking" | "unauthenticated" | "authenticated";
 
-const SIDEBAR_STORAGE_KEY = "horsie_sidebar_collapsed";
+export const GLOBAL_RAIL_STORAGE_KEY = "horsie_global_rail_collapsed";
+export const SPACE_RAIL_STORAGE_KEY = "horsie_space_rail_collapsed";
+/** Pre-#HorsieDev/242 single flag that collapsed both rails together. */
+export const LEGACY_SIDEBAR_STORAGE_KEY = "horsie_sidebar_collapsed";
 
-function readSidebarCollapsed(): boolean {
+export interface RailCollapseState {
+  global: boolean;
+  space: boolean;
+}
+
+function readRailCollapse(): RailCollapseState {
   try {
-    return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true";
+    const storage = window.localStorage;
+    const globalRaw = storage.getItem(GLOBAL_RAIL_STORAGE_KEY);
+    const spaceRaw = storage.getItem(SPACE_RAIL_STORAGE_KEY);
+    if (globalRaw !== null || spaceRaw !== null) {
+      return { global: globalRaw === "true", space: spaceRaw === "true" };
+    }
+    // Migrate the legacy flag: it hid both rails, so keep both hidden.
+    const legacy = storage.getItem(LEGACY_SIDEBAR_STORAGE_KEY) === "true";
+    return { global: legacy, space: legacy };
   } catch {
-    return false;
+    return { global: false, space: false };
   }
+}
+
+function writeRailCollapse(state: RailCollapseState) {
+  try {
+    const storage = window.localStorage;
+    storage.setItem(GLOBAL_RAIL_STORAGE_KEY, String(state.global));
+    storage.setItem(SPACE_RAIL_STORAGE_KEY, String(state.space));
+    storage.removeItem(LEGACY_SIDEBAR_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * `⌘B` on a space route collapses the rails one at a time:
+ * both open → global collapsed → both collapsed → both open.
+ * On HQ routes (no space rail) it just toggles the global rail.
+ */
+export function nextRailCollapse(
+  state: RailCollapseState,
+  hasSpaceRail: boolean,
+): RailCollapseState {
+  if (!hasSpaceRail) return { ...state, global: !state.global };
+  if (state.global && state.space) return { global: false, space: false };
+  if (!state.global) return { ...state, global: true };
+  return { ...state, space: true };
 }
 
 export interface AppStoreValue {
@@ -49,7 +91,8 @@ export interface AppStoreValue {
   userInboxUrgentCount: number;
   sseStatus: SseConnectionState;
   sseAttempt: number;
-  sidebarCollapsed: boolean;
+  globalRailCollapsed: boolean;
+  spaceRailCollapsed: boolean;
   mobileDrawerOpen: boolean;
   quickSwitcherOpen: boolean;
   setupWizardOpen: boolean;
@@ -62,8 +105,10 @@ export interface AppStoreValue {
   createSession: (spaceId: string, title?: string) => Promise<Session>;
   archiveSession: (sessionId: string) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
-  toggleSidebar: () => void;
-  setSidebarCollapsed: (collapsed: boolean) => void;
+  toggleGlobalRail: () => void;
+  toggleSpaceRail: () => void;
+  /** `⌘B`: see {@link nextRailCollapse}. */
+  stepSidebarCollapse: (hasSpaceRail: boolean) => void;
   setMobileDrawerOpen: (open: boolean) => void;
   setQuickSwitcherOpen: (open: boolean) => void;
   setSetupWizardOpen: (open: boolean) => void;
@@ -98,7 +143,9 @@ export function AppStoreProvider({
   const [userInboxUrgentCount, setUserInboxUrgentCount] = useState<number>(0);
   const [sseStatus, setSseStatus] = useState<SseConnectionState>("idle");
   const [sseAttempt, setSseAttempt] = useState<number>(0);
-  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(readSidebarCollapsed);
+  const [railCollapse, setRailCollapse] = useState<RailCollapseState>(readRailCollapse);
+  const globalRailCollapsed = railCollapse.global;
+  const spaceRailCollapsed = railCollapse.space;
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState<boolean>(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState<boolean>(false);
   const [setupWizardOpen, setSetupWizardOpen] = useState<boolean>(false);
@@ -107,25 +154,21 @@ export function AppStoreProvider({
   const routeSpaceIdRef = useRef<string | undefined>(routeSpaceId);
   routeSpaceIdRef.current = routeSpaceId;
 
-  const setSidebarCollapsed = useCallback((collapsed: boolean) => {
-    setSidebarCollapsedState(collapsed);
-    try {
-      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(collapsed));
-    } catch {
-      // Ignore storage errors
-    }
+  // Persist on every change; the first run also migrates away the legacy key.
+  useEffect(() => {
+    writeRailCollapse(railCollapse);
+  }, [railCollapse]);
+
+  const toggleGlobalRail = useCallback(() => {
+    setRailCollapse((prev) => ({ ...prev, global: !prev.global }));
   }, []);
 
-  const toggleSidebar = useCallback(() => {
-    setSidebarCollapsedState((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
-      } catch {
-        // Ignore storage errors
-      }
-      return next;
-    });
+  const toggleSpaceRail = useCallback(() => {
+    setRailCollapse((prev) => ({ ...prev, space: !prev.space }));
+  }, []);
+
+  const stepSidebarCollapse = useCallback((hasSpaceRail: boolean) => {
+    setRailCollapse((prev) => nextRailCollapse(prev, hasSpaceRail));
   }, []);
 
   const refreshGlobalMetadata = useCallback(async () => {
@@ -411,7 +454,8 @@ export function AppStoreProvider({
       userInboxUrgentCount,
       sseStatus,
       sseAttempt,
-      sidebarCollapsed,
+      globalRailCollapsed,
+      spaceRailCollapsed,
       mobileDrawerOpen,
       quickSwitcherOpen,
       setupWizardOpen,
@@ -424,8 +468,9 @@ export function AppStoreProvider({
       createSession,
       archiveSession,
       deleteSession,
-      toggleSidebar,
-      setSidebarCollapsed,
+      toggleGlobalRail,
+      toggleSpaceRail,
+      stepSidebarCollapse,
       setMobileDrawerOpen,
       setQuickSwitcherOpen,
       setSetupWizardOpen,
@@ -447,7 +492,8 @@ export function AppStoreProvider({
       userInboxUrgentCount,
       sseStatus,
       sseAttempt,
-      sidebarCollapsed,
+      globalRailCollapsed,
+      spaceRailCollapsed,
       mobileDrawerOpen,
       quickSwitcherOpen,
       setupWizardOpen,
@@ -460,8 +506,9 @@ export function AppStoreProvider({
       createSession,
       archiveSession,
       deleteSession,
-      toggleSidebar,
-      setSidebarCollapsed,
+      toggleGlobalRail,
+      toggleSpaceRail,
+      stepSidebarCollapse,
       setMobileDrawerOpen,
       setQuickSwitcherOpen,
       setSetupWizardOpen,

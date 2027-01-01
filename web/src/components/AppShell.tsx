@@ -3,6 +3,7 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  Columns2,
   Inbox,
   Kanban,
   Loader2,
@@ -58,13 +59,16 @@ export function AppShell() {
     userInboxUrgentCount,
     sseStatus,
     sseAttempt,
-    sidebarCollapsed,
+    globalRailCollapsed,
+    spaceRailCollapsed,
     mobileDrawerOpen,
     refreshAll,
     createSession,
     archiveSession,
     deleteSession,
-    toggleSidebar,
+    toggleGlobalRail,
+    toggleSpaceRail,
+    stepSidebarCollapse,
     setMobileDrawerOpen,
     setQuickSwitcherOpen,
     setCreateSpaceOpen,
@@ -86,6 +90,9 @@ export function AppShell() {
     [spaces, activeSpaceId],
   );
   const showSpaceRail = Boolean(activeSpace && !activeSpace.isRoot && isSpaceRailRoute(route));
+  // Desktop only: each rail collapses independently. The mobile drawer ignores both flags.
+  const showDesktopGlobalRail = !globalRailCollapsed;
+  const showDesktopSpaceRail = showSpaceRail && !spaceRailCollapsed;
 
   // Global keyboard shortcuts matching Horsie Desktop.
   useEffect(() => {
@@ -97,7 +104,7 @@ export function AppShell() {
         if ((lower === "b" || lower === "k") && yieldsToEditable(e)) return;
         if (lower === "b") {
           e.preventDefault();
-          toggleSidebar();
+          stepSidebarCollapse(showSpaceRail);
           return;
         }
         if (lower === "k") {
@@ -117,7 +124,14 @@ export function AppShell() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggleSidebar, setQuickSwitcherOpen, navigate, mobileDrawerOpen, setMobileDrawerOpen]);
+  }, [
+    stepSidebarCollapse,
+    showSpaceRail,
+    setQuickSwitcherOpen,
+    navigate,
+    mobileDrawerOpen,
+    setMobileDrawerOpen,
+  ]);
 
   // Clear transient session creation errors when switching spaces.
   useEffect(() => {
@@ -247,9 +261,9 @@ export function AppShell() {
 
         <button
           type="button"
-          onClick={toggleSidebar}
-          title="Collapse sidebar (⌘B)"
-          aria-label="Collapse sidebar"
+          onClick={toggleGlobalRail}
+          title="Collapse global sidebar (⌘B)"
+          aria-label="Collapse global sidebar"
           className="hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
         >
           <PanelLeftClose className="h-4 w-4" />
@@ -434,22 +448,45 @@ export function AppShell() {
     >
       {/* Space header */}
       <div className="flex h-11 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
-        <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-1">
+          {/* Restores the global rail while this rail is still open. */}
+          {globalRailCollapsed && (
+            <button
+              type="button"
+              onClick={toggleGlobalRail}
+              title="Expand global sidebar"
+              aria-label="Expand global sidebar"
+              className="-ml-1.5 hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          )}
           <div className="truncate text-[0.84375rem] font-semibold text-[var(--text-primary)]">
             {activeSpace.name}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() =>
-            navigateAndCloseMobile({ kind: "settings", spaceId: activeSpace.id })
-          }
-          title={`${activeSpace.name} settings`}
-          aria-label={`${activeSpace.name} settings`}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-        >
-          <Settings className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center">
+          <button
+            type="button"
+            onClick={() =>
+              navigateAndCloseMobile({ kind: "settings", spaceId: activeSpace.id })
+            }
+            title={`${activeSpace.name} settings`}
+            aria-label={`${activeSpace.name} settings`}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={toggleSpaceRail}
+            title="Collapse space sidebar"
+            aria-label="Collapse space sidebar"
+            className="hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Space elements */}
@@ -661,10 +698,10 @@ export function AppShell() {
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Desktop Columns 1 & 2 */}
-      {!sidebarCollapsed && (
+      {(showDesktopGlobalRail || showDesktopSpaceRail) && (
         <div className="hidden md:flex h-full shrink-0">
-          {globalRail}
-          {spaceRail}
+          {showDesktopGlobalRail && globalRail}
+          {showDesktopSpaceRail && spaceRail}
         </div>
       )}
 
@@ -715,16 +752,28 @@ export function AppShell() {
                 <Menu className="h-4 w-4" />
               </button>
 
-              {/* Desktop re-expand sidebar button (always visible when collapsed!) */}
-              {sidebarCollapsed && (
+              {/* Desktop restore buttons for whichever rail is hidden. When the space rail is
+                  open, the global rail's restore button lives in the space rail header instead. */}
+              {globalRailCollapsed && !showDesktopSpaceRail && (
                 <button
                   type="button"
-                  onClick={toggleSidebar}
-                  title="Expand sidebar (⌘B)"
-                  aria-label="Expand sidebar"
+                  onClick={toggleGlobalRail}
+                  title="Expand global sidebar (⌘B)"
+                  aria-label="Expand global sidebar"
                   className="hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <PanelLeftOpen className="h-4 w-4" />
+                </button>
+              )}
+              {showSpaceRail && spaceRailCollapsed && (
+                <button
+                  type="button"
+                  onClick={toggleSpaceRail}
+                  title={`Expand space sidebar${activeSpace ? ` (${activeSpace.name})` : ""}`}
+                  aria-label="Expand space sidebar"
+                  className="hidden md:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                >
+                  <Columns2 className="h-4 w-4" />
                 </button>
               )}
 
