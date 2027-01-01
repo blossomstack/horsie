@@ -5874,7 +5874,8 @@ mod tests {
         let ws = std::env::temp_dir();
         let allowed = [
             // `;` chains and harmless redirections
-            "date -u; df -h /; git -C /tmp/a status -sb; git -C /tmp/b status -sb",
+            // (`df -h .`: on Windows `/` maps into the protected Git install.)
+            "date -u; df -h .; git -C /tmp/a status -sb; git -C /tmp/b status -sb",
             "git -C /tmp/a log --oneline origin/main..HEAD; git -C /tmp/a diff --stat origin/main...HEAD | tail -25",
             "rg -n \"delete_page|archive_page\" /tmp/x/crates /tmp/x/src 2>/dev/null | head -20",
             "ls 2>&1 | head",
