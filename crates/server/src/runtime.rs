@@ -201,16 +201,31 @@ pub fn format_root_autonomy_audit_brief(call: &horsie_core::ToolCall) -> String 
         format!("{action} ({})", details.join(", "))
     }
 }
-/// First delay before a bot wake-up whose turn failed (e.g. a usage limit) is delivered again;
-/// it doubles per consecutive failure up to [`WAKE_RETRY_MAX`].
-const WAKE_RETRY_BASE: Duration = Duration::from_secs(60);
+// Bot wake-up retry policy (#HorsieDev/233). Any failed wake-up turn, whatever the error,
+// backs the bot's wake-ups off: [`WAKE_RETRY_BASE`], doubling per consecutive failed turn, up
+// to [`WAKE_RETRY_MAX`]. Events are never dropped: they retry on this schedule (and events that
+// arrive meanwhile join them in one wake-up) until a turn finishes, which resets the backoff.
+// The backoff is persisted (`bot_wake_backoff`), so it survives restarts.
+
+/// First delay before a bot wake-up whose turn failed is delivered again.
+const WAKE_RETRY_BASE: Duration = Duration::from_secs(30);
+/// Cap of the doubling.
 const WAKE_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// A bot whose wake-up turns have been failing for this long gets one User Inbox alert
+/// (updated in place while it keeps failing, dismissed once a turn finishes).
+const WAKE_FAILING_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// The delay before the next wake-up of a bot after `failures` consecutive failed wake-up
 /// turns: `base` doubling per failure, capped at [`WAKE_RETRY_MAX`] (or `base`, if larger).
 fn wake_retry_delay(base: Duration, failures: u32) -> Duration {
     base.saturating_mul(1u32 << failures.saturating_sub(1).min(16))
         .min(WAKE_RETRY_MAX.max(base))
+}
+
+/// About how long a bot has been failing when its `failures`-th consecutive wake-up turn fails:
+/// the backoffs it waited out in between.
+fn wake_failing_for(base: Duration, failures: u32) -> Duration {
+    (1..failures).map(|f| wake_retry_delay(base, f)).sum()
 }
 
 /// How the wake-up prompts consumed by a bot turn are settled.
@@ -4012,7 +4027,7 @@ impl ServerState {
         retry_at
     }
 
-    /// Overrides the base delay before a failed bot wake-up is retried (default 60 s).
+    /// Overrides the base delay before a failed bot wake-up is retried ([`WAKE_RETRY_BASE`]).
     pub fn set_wake_retry_base(&self, base: Duration) {
         self.wake_retry_base_ms
             .store(base.as_millis() as u64, Ordering::Relaxed);
@@ -4057,6 +4072,16 @@ impl ServerState {
         session_id: &str,
         settle: WakeSettle,
     ) -> (Vec<horsie_core::InboxMessage>, bool) {
+        self.settle_session_wakes_at(session_id, settle, Utc::now())
+    }
+
+    /// [`Self::settle_session_wakes_with_human_flag`] at `now` (tests pass their own clock).
+    fn settle_session_wakes_at(
+        &self,
+        session_id: &str,
+        settle: WakeSettle,
+        now: DateTime<Utc>,
+    ) -> (Vec<horsie_core::InboxMessage>, bool) {
         let Ok(Some(bot)) = self.store.get_bot_by_session_id(session_id) else {
             return (Vec::new(), false);
         };
@@ -4094,6 +4119,7 @@ impl ServerState {
                 // A finished turn shows the runtime works again; a Stop doesn't touch it.
                 if finished {
                     let _ = self.store.clear_bot_wake_backoff(&bot.id);
+                    self.dismiss_wake_failing_alert(&bot);
                     human_triggered = consumed_events.iter().any(is_human_initiated_wake_event);
                 }
                 reported = self.report_delegations(
@@ -4115,7 +4141,7 @@ impl ServerState {
                     .ok()
                     .flatten()
                     .is_none();
-                let retry_at = self.record_wake_failure(&bot.id, Utc::now());
+                let retry_at = self.record_wake_failure(&bot.id, now);
                 // Once per outage: the task is retried with the rest of the events.
                 if first_failure {
                     reported = self.report_delegations(
@@ -4131,13 +4157,31 @@ impl ServerState {
                     .store
                     .finish_bot_inbox_delivery(&bot.id, &consumed, false)
                     .unwrap_or(0);
-                tracing::info!(
+                // Wake-ups queued behind the failing turn would otherwise run right after it,
+                // skipping the backoff: put them back so they join the one post-backoff wake-up.
+                let held_back = self
+                    .store
+                    .requeue_queued_bot_inbox_deliveries(&bot.id, session_id)
+                    .unwrap_or(0);
+                let failures = self
+                    .store
+                    .get_bot_wake_backoff(&bot.id)
+                    .ok()
+                    .flatten()
+                    .map_or(1, |(f, _)| f);
+                tracing::warn!(
                     bot_id = %bot.id,
                     error = %error,
+                    failures,
                     requeued,
+                    held_back,
                     retry_at = %retry_at.to_rfc3339(),
-                    "bot wake-up turn failed; its events will be delivered again"
+                    "bot wake-up turn failed; its events will be delivered again after the backoff"
                 );
+                let base = Duration::from_millis(self.wake_retry_base_ms.load(Ordering::Relaxed));
+                if wake_failing_for(base, failures) >= WAKE_FAILING_ALERT_AFTER {
+                    self.alert_wake_failing(&bot, failures, retry_at, &error);
+                }
             }
             WakeSettle::Requeue => {
                 if consumed.is_empty() {
@@ -4175,6 +4219,83 @@ impl ServerState {
             );
         }
         msgs
+    }
+
+    fn wake_failing_dedup_key(bot: &BotMeta) -> String {
+        format!("{}{}", horsie_extensions::BOT_WAKE_FAILING_DEDUP_PREFIX, bot.id)
+    }
+
+    fn wake_failing_alert_open(&self, bot: &BotMeta) -> bool {
+        let key = Self::wake_failing_dedup_key(bot);
+        self.store
+            .list_user_inbox_items(
+                Some(horsie_extensions::UserInboxStatus::Open),
+                Some(&bot.space_id),
+                None,
+                Some(10_000),
+            )
+            .is_ok_and(|items| items.iter().any(|i| i.dedup_key.as_deref() == Some(key.as_str())))
+    }
+
+    /// A bot's wake-up turns have been failing for over [`WAKE_FAILING_ALERT_AFTER`]: one User
+    /// Inbox item per bot, updated in place on each further failure. Once the user dismisses or
+    /// resolves it, it stays closed for the rest of this failure streak (flag on the backoff
+    /// row, which a finished turn clears).
+    fn alert_wake_failing(
+        &self,
+        bot: &BotMeta,
+        failures: u32,
+        retry_at: DateTime<Utc>,
+        error: &str,
+    ) {
+        if self.store.bot_wake_alerted(&bot.id).unwrap_or(false) && !self.wake_failing_alert_open(bot) {
+            return;
+        }
+        let pending = self
+            .store
+            .list_unnotified_bot_inbox_messages(&bot.id)
+            .map_or(0, |v| v.len());
+        let last_error: String = error.trim().chars().take(300).collect();
+        let summary = format!(
+            "{name}'s last {failures} wake-up turns failed (over an hour). Its {pending} pending inbox event(s) are kept and go out together once a turn succeeds; next automatic try at {retry}.\nLast error: {last_error}\nNext step: open {name}'s session to see the error, fix it (for example a usage limit, login or network problem), then send {name} a message.",
+            name = bot.name,
+            retry = retry_at.format("%Y-%m-%d %H:%M UTC"),
+        );
+        match self
+            .store
+            .upsert_user_inbox_item(horsie_extensions::UpsertUserInboxItem {
+                space_id: bot.space_id.clone(),
+                bot_id: Some(bot.id.clone()),
+                session_id: Some(bot.session_id.clone()),
+                title: format!("{} keeps failing to run", bot.name),
+                summary,
+                kind: horsie_extensions::UserInboxKind::Action,
+                urgency: horsie_extensions::UserInboxUrgency::High,
+                link: Some(format!("horsie://session/{}", bot.session_id)),
+                dedup_key: Some(Self::wake_failing_dedup_key(bot)),
+            }) {
+            Ok(item) => {
+                let _ = self.store.mark_bot_wake_alerted(&bot.id);
+                self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
+            Err(err) => tracing::warn!(
+                bot_id = %bot.id,
+                error = %err,
+                "failed to add the failing-bot alert to the User Inbox"
+            ),
+        }
+    }
+
+    /// A turn finished: the failing-bot alert, if any, is moot.
+    fn dismiss_wake_failing_alert(&self, bot: &BotMeta) {
+        if let Ok(items) = self
+            .store
+            .dismiss_user_inbox_by_dedup_key(&Self::wake_failing_dedup_key(bot), Some("The bot ran again."))
+        {
+            for item in items {
+                self.emit_user_inbox_updated(Some(item.id), Some(item.space_id));
+            }
+        }
     }
 
     /// A user removed a queued wake-up prompt: like Stop, its events count as handled.
@@ -4855,12 +4976,14 @@ mod wake_tests {
 
     #[test]
     fn retry_delay_doubles_and_caps_at_thirty_minutes() {
-        let base = WAKE_RETRY_BASE;
-        assert_eq!(wake_retry_delay(base, 1), Duration::from_secs(60));
-        assert_eq!(wake_retry_delay(base, 2), Duration::from_secs(120));
-        assert_eq!(wake_retry_delay(base, 5), Duration::from_secs(960));
-        assert_eq!(wake_retry_delay(base, 6), WAKE_RETRY_MAX);
-        assert_eq!(wake_retry_delay(base, 1000), WAKE_RETRY_MAX);
+        let secs: Vec<u64> = (1..=9)
+            .map(|f| wake_retry_delay(WAKE_RETRY_BASE, f).as_secs())
+            .collect();
+        assert_eq!(secs, vec![30, 60, 120, 240, 480, 960, 1800, 1800, 1800]);
+        assert_eq!(wake_retry_delay(WAKE_RETRY_BASE, 1000), WAKE_RETRY_MAX);
+        // The failing-bot alert goes out with the 8th failed turn, ~1 h after the first.
+        assert!(wake_failing_for(WAKE_RETRY_BASE, 7) < WAKE_FAILING_ALERT_AFTER);
+        assert!(wake_failing_for(WAKE_RETRY_BASE, 8) >= WAKE_FAILING_ALERT_AFTER);
     }
 
     /// Under a usage limit that lasts hours, every wake-up turn fails at once: the bot gets a
@@ -4874,8 +4997,8 @@ mod wake_tests {
             failures += 1;
             t += wake_retry_delay(WAKE_RETRY_BASE, failures);
         }
-        // 1+2+4+8+16 min, then every 30 min: 14 attempts in 5 hours.
-        assert_eq!(attempts, 14);
+        // 0.5+1+2+4+8+16 min, then every 30 min: 15 attempts in 5 hours.
+        assert_eq!(attempts, 15);
     }
 
     fn msg(event_type: &str, title: &str, secs: i64) -> InboxMessage {
@@ -5928,6 +6051,345 @@ mod wake_tests {
         assert!(turn_called_horsie_message_user(&[direct]));
         assert!(turn_called_horsie_message_user(&[mcp]));
         assert!(!turn_called_horsie_message_user(&[other]));
+    }
+
+    // Wake-up backoff (#HorsieDev/233). These use a server with no background loops, so only the
+    // test's clock drives wake-ups, and a maintainer whose session counts as running, so
+    // wake-ups queue (and the test "runs" them by taking them) instead of starting real turns.
+
+    fn backoff_state(dir: &std::path::Path) -> Arc<ServerState> {
+        ServerState::initialize(dir.to_path_buf(), |_| Vec::new()).expect("init server")
+    }
+
+    fn backoff_fixture(tag: &str) -> (Arc<ServerState>, BotMeta, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ti-wake-backoff-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = backoff_state(&dir);
+        let space = state.store.create_space(&format!("Backoff {tag}")).unwrap();
+        let bot = state
+            .store
+            .ensure_space_bot(&space.id, horsie_core::ThinkingLevel::Off)
+            .unwrap();
+        mark_running(&state, &bot);
+        (state, bot, dir)
+    }
+
+    fn mark_running(state: &ServerState, bot: &BotMeta) {
+        state
+            .active_runs
+            .lock()
+            .unwrap()
+            .insert(bot.session_id.clone(), CancellationToken::new());
+    }
+
+    fn enqueue_failed_session(state: &ServerState, bot: &BotMeta, title: &str) -> String {
+        state
+            .store
+            .enqueue_bot_inbox_message(
+                &bot.id,
+                "session_event",
+                "session_failed",
+                InboxSeverity::Urgent,
+                title,
+                "It failed.",
+                "{}",
+            )
+            .unwrap()
+            .expect("enqueued")
+            .id
+    }
+
+    /// The bot's "turn" starts: it takes the queued wake-up prompts. Returns their text.
+    fn take_queued(state: &ServerState, bot: &BotMeta) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some((m, _)) = state
+            .store
+            .pop_next_pending_message_with_mode(&bot.session_id)
+            .unwrap()
+        {
+            out.push(
+                m.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        out
+    }
+
+    /// The backoff is stored to the second, so clocks that step through it start on one.
+    fn now_whole_second() -> DateTime<Utc> {
+        use chrono::Timelike;
+        Utc::now().with_nanosecond(0).unwrap()
+    }
+
+    fn backoff_until(state: &ServerState, bot: &BotMeta) -> DateTime<Utc> {
+        state.store.get_bot_wake_backoff(&bot.id).unwrap().unwrap().1
+    }
+
+    fn open_failing_alerts(
+        state: &ServerState,
+        bot: &BotMeta,
+    ) -> Vec<horsie_extensions::UserInboxItemRecord> {
+        state
+            .store
+            .list_user_inbox_items(
+                Some(horsie_extensions::UserInboxStatus::Open),
+                Some(&bot.space_id),
+                None,
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.dedup_key.as_deref() == Some(ServerState::wake_failing_dedup_key(bot).as_str()))
+            .collect()
+    }
+
+    /// A long outage: every failed turn, whatever its error, backs off on one schedule (30 s
+    /// doubling to 30 min); every retry carries all the events; none is ever dropped; one alert
+    /// appears after ~1 h and is updated in place; the first finished turn settles everything.
+    #[tokio::test]
+    async fn long_outage_backs_off_keeps_every_event_and_recovers() {
+        let (state, bot, dir) = backoff_fixture("outage");
+        let events: Vec<String> = (0..15)
+            .map(|i| enqueue_failed_session(&state, &bot, &format!("Event {i}")))
+            .collect();
+        let errors = [
+            "You've hit your 5-hour limit · resets 4:40pm (America/Vancouver)",
+            "API Error: 529 Overloaded",
+            "Connection error.",
+            "Claude Code exited unexpectedly (exit code 1).",
+        ];
+        let mut t = now_whole_second();
+        let mut delays = Vec::new();
+        for attempt in 1..=12u32 {
+            state.process_bot_inbox_wakeups(t);
+            let prompts = take_queued(&state, &bot);
+            assert_eq!(prompts.len(), 1, "attempt {attempt}");
+            for id in &events {
+                assert_eq!(prompts[0].matches(id.as_str()).count(), 1, "{id} in attempt {attempt}");
+            }
+            let error = errors[attempt as usize % errors.len()];
+            state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed(error.into()), t);
+            let retry_at = backoff_until(&state, &bot);
+            delays.push((retry_at - t).num_seconds());
+            // Nothing goes out before the backoff ends.
+            state.process_bot_inbox_wakeups(retry_at - chrono::Duration::seconds(1));
+            assert!(take_queued(&state, &bot).is_empty(), "held after attempt {attempt}");
+            assert_eq!(
+                state.store.list_unnotified_bot_inbox_messages(&bot.id).unwrap().len(),
+                15,
+                "all events kept after attempt {attempt}"
+            );
+            // The alert appears at the 8th failure; once the user dismisses it (after the 9th),
+            // it isn't re-created for the rest of this streak.
+            let alerts = open_failing_alerts(&state, &bot);
+            assert_eq!(
+                alerts.len(),
+                usize::from((8..=9).contains(&attempt)),
+                "alerts after attempt {attempt}"
+            );
+            if let Some(alert) = alerts.first() {
+                assert!(alert.summary.contains(&format!("last {attempt} wake-up turns")));
+                assert!(alert.summary.contains(error), "{}", alert.summary);
+            }
+            if attempt == 9 {
+                state
+                    .store
+                    .dismiss_user_inbox_by_dedup_key(&ServerState::wake_failing_dedup_key(&bot), None)
+                    .unwrap();
+            }
+            t = retry_at;
+        }
+        assert_eq!(
+            delays,
+            vec![30, 60, 120, 240, 480, 960, 1800, 1800, 1800, 1800, 1800, 1800]
+        );
+
+        // Recovery: the next turn finishes. Every event is handled, the backoff and the alert
+        // are cleared.
+        state.process_bot_inbox_wakeups(t);
+        assert_eq!(take_queued(&state, &bot).len(), 1);
+        state.settle_session_wakes_at(&bot.session_id, WakeSettle::Delivered { finished: true }, t);
+        assert!(state.store.get_bot_wake_backoff(&bot.id).unwrap().is_none());
+        assert!(state.store.list_unnotified_bot_inbox_messages(&bot.id).unwrap().is_empty());
+        assert!(state.store.in_flight_bot_inbox_prompts(&bot.id).unwrap().is_empty());
+        assert!(open_failing_alerts(&state, &bot).is_empty());
+        // A later failure starts over at the first step.
+        enqueue_failed_session(&state, &bot, "Later");
+        state.process_bot_inbox_wakeups(t);
+        assert_eq!(take_queued(&state, &bot).len(), 1);
+        state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+        assert_eq!((backoff_until(&state, &bot) - t).num_seconds(), 30);
+        // This new streak may alert again (at its 8th failure).
+        for attempt in 2..=8u32 {
+            t = backoff_until(&state, &bot);
+            state.process_bot_inbox_wakeups(t);
+            assert_eq!(take_queued(&state, &bot).len(), 1);
+            state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+            assert_eq!(
+                open_failing_alerts(&state, &bot).len(),
+                usize::from(attempt == 8),
+                "new streak, attempt {attempt}"
+            );
+        }
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting a maintainer (with its space) removes its open "keeps failing" alert.
+    /// (`delete_bot`, for legacy root-space bots, dismisses it in the same transaction.)
+    #[tokio::test]
+    async fn deleting_a_maintainer_removes_its_failing_alert() {
+        let (state, bot, dir) = backoff_fixture("delete");
+        enqueue_failed_session(&state, &bot, "A");
+        let mut t = now_whole_second();
+        for _ in 0..8 {
+            state.process_bot_inbox_wakeups(t);
+            assert_eq!(take_queued(&state, &bot).len(), 1);
+            state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+            t = backoff_until(&state, &bot);
+        }
+        assert_eq!(open_failing_alerts(&state, &bot).len(), 1);
+        state.active_runs.lock().unwrap().remove(&bot.session_id);
+        state.store.delete_space(&bot.space_id).unwrap();
+        assert!(
+            state
+                .store
+                .list_user_inbox_items(None, None, None, Some(10_000))
+                .unwrap()
+                .iter()
+                .all(|i| i.dedup_key.as_deref()
+                    != Some(ServerState::wake_failing_dedup_key(&bot).as_str()))
+        );
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wake-up queued behind the failing turn doesn't run right after it: it's put back and,
+    /// with events arriving during the backoff, goes out in ONE wake-up, each event listed once.
+    #[tokio::test]
+    async fn queued_and_new_events_coalesce_into_one_wake_after_the_backoff() {
+        let (state, bot, dir) = backoff_fixture("coalesce");
+        let t0 = now_whole_second();
+        let a = enqueue_failed_session(&state, &bot, "A");
+        state.process_bot_inbox_wakeups(t0);
+        assert_eq!(take_queued(&state, &bot).len(), 1); // A's turn is running.
+        let b = enqueue_failed_session(&state, &bot, "B");
+        state.process_bot_inbox_wakeups(t0);
+        assert_eq!(
+            state.store.pending_message_ids(&bot.session_id).unwrap().len(),
+            1,
+            "B's wake-up queued behind the running turn"
+        );
+        state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t0);
+        assert!(
+            state.store.pending_message_ids(&bot.session_id).unwrap().is_empty(),
+            "B's queued wake-up waits for the backoff"
+        );
+        let retry_at = backoff_until(&state, &bot);
+        let c = enqueue_failed_session(&state, &bot, "C");
+        for t in [t0, t0 + chrono::Duration::seconds(10), retry_at - chrono::Duration::seconds(1)] {
+            state.process_bot_inbox_wakeups(t);
+            assert!(take_queued(&state, &bot).is_empty(), "no wake-up at {t}");
+        }
+        state.process_bot_inbox_wakeups(retry_at);
+        state.process_bot_inbox_wakeups(retry_at + chrono::Duration::seconds(5));
+        let prompts = take_queued(&state, &bot);
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        for id in [&a, &b, &c] {
+            assert_eq!(prompts[0].matches(id.as_str()).count(), 1, "{id} once");
+        }
+        assert!(prompts[0].contains("Delivered again"));
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new server on the same data dir in the middle of a backoff keeps holding until it ends.
+    #[tokio::test]
+    async fn restart_mid_backoff_keeps_holding_until_it_ends() {
+        let (state, bot, dir) = backoff_fixture("restart");
+        let t0 = now_whole_second();
+        let a = enqueue_failed_session(&state, &bot, "A");
+        for _ in 0..3 {
+            let t = state
+                .store
+                .get_bot_wake_backoff(&bot.id)
+                .unwrap()
+                .map_or(t0, |(_, at)| at);
+            state.process_bot_inbox_wakeups(t);
+            assert_eq!(take_queued(&state, &bot).len(), 1);
+            state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+        }
+        let retry_at = backoff_until(&state, &bot);
+        let failed_at = retry_at - chrono::Duration::seconds(120);
+        state.graceful_shutdown().await;
+        drop(state);
+
+        let state = backoff_state(&dir);
+        mark_running(&state, &bot);
+        assert_eq!(backoff_until(&state, &bot), retry_at);
+        for t in [failed_at + chrono::Duration::seconds(1), retry_at - chrono::Duration::seconds(1)] {
+            state.process_bot_inbox_wakeups(t);
+            assert!(take_queued(&state, &bot).is_empty(), "no wake-up at {t}");
+        }
+        state.process_bot_inbox_wakeups(retry_at);
+        let prompts = take_queued(&state, &bot);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains(&a));
+        // The step count survived too: the next failure waits 4 min.
+        state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), retry_at);
+        assert_eq!((backoff_until(&state, &bot) - retry_at).num_seconds(), 240);
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wake-up requeued by a user Stop (a queued prompt dropped, or a popped one that never
+    /// ran) is not a failed turn: no backoff, and the next real failure is the first step.
+    #[tokio::test]
+    async fn stop_requeue_is_not_a_failed_turn() {
+        let (state, bot, dir) = backoff_fixture("stop");
+        let event = enqueue_failed_session(&state, &bot, "Stopped");
+        let t = now_whole_second();
+        for round in 0..6 {
+            state.process_bot_inbox_wakeups(t);
+            if round % 2 == 0 {
+                // Stop while the wake-up is still queued behind the running turn.
+                assert_eq!(state.requeue_queued_wakes(&bot.id, &bot.session_id), 1);
+            } else {
+                // Stop after the prompt was popped but before its turn ran.
+                assert_eq!(take_queued(&state, &bot).len(), 1);
+                state.settle_session_wakes_at(&bot.session_id, WakeSettle::Requeue, t);
+            }
+            assert!(take_queued(&state, &bot).is_empty());
+            assert!(
+                state.store.get_bot_wake_backoff(&bot.id).unwrap().is_none(),
+                "no backoff after stop {round}"
+            );
+            assert_eq!(
+                state.store.list_unnotified_bot_inbox_messages(&bot.id).unwrap().len(),
+                1,
+                "requeued after stop {round}"
+            );
+        }
+        state.process_bot_inbox_wakeups(t);
+        let prompts = take_queued(&state, &bot);
+        assert!(prompts.len() == 1 && prompts[0].contains(&event));
+        state.settle_session_wakes_at(&bot.session_id, WakeSettle::Failed("boom".into()), t);
+        assert_eq!((backoff_until(&state, &bot) - t).num_seconds(), 30);
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

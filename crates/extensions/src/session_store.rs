@@ -34,6 +34,8 @@ pub fn space_bot_session_id(space_id: &str) -> String {
 }
 
 pub const FIRST_SPACE_NAME: &str = "Main";
+/// User Inbox `dedup_key` prefix of the "bot keeps failing to run" alert (+ the bot id).
+pub const BOT_WAKE_FAILING_DEDUP_PREFIX: &str = "bot_wake_failing:";
 /// Rewrites the exact default-template lines that the pre-#TiAgent/18 code wrote into a space
 /// bot's `agent.md` for the space label `label`: a first line `# {label} Manager` and the line
 /// `You are the dedicated Space Manager Bot for "{label}".`. Every other line, including user
@@ -1410,6 +1412,12 @@ impl SessionStore {
         );
         let _ = conn.execute(
             "ALTER TABLE comms_feed_items ADD COLUMN recipient_space_ids TEXT",
+            [],
+        );
+        // Whether this failure streak already raised the "bot keeps failing" alert, so one the
+        // user dismissed isn't re-created until the streak ends (#HorsieDev/233).
+        let _ = conn.execute(
+            "ALTER TABLE bot_wake_backoff ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0",
             [],
         );
         // Upgrade existing bots still using the legacy 40-message default to the new 1000-message fallback default.
@@ -7206,6 +7214,18 @@ impl SessionStore {
                 params![bot_profile_id, bot_id],
             )
             .map_err(storage_err)?;
+            // Its "bot keeps failing" alert is moot now.
+            tx.execute(
+                "UPDATE user_inbox_items
+                 SET status = 'dismissed', resolution_note = COALESCE(resolution_note, 'The bot was deleted.'),
+                     resolved_at = ?2, updated_at = ?2
+                 WHERE status = 'open' AND dedup_key = ?1",
+                params![
+                    format!("{BOT_WAKE_FAILING_DEDUP_PREFIX}{bot_id}"),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .map_err(storage_err)?;
             tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
                 .map_err(storage_err)?;
             Ok(bot)
@@ -7803,6 +7823,31 @@ impl SessionStore {
             "INSERT INTO bot_wake_backoff (bot_id, failures, retry_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(bot_id) DO UPDATE SET failures = excluded.failures, retry_at = excluded.retry_at",
             params![bot_id, failures as i64, format_utc_sortable(retry_at)],
+        )
+        .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Whether the bot's current failure streak (its backoff row) already raised its alert.
+    pub fn bot_wake_alerted(&self, bot_id: &str) -> Result<bool> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        let alerted: Option<i64> = conn
+            .query_row(
+                "SELECT alerted FROM bot_wake_backoff WHERE bot_id = ?1",
+                params![bot_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        Ok(alerted.unwrap_or(0) != 0)
+    }
+
+    /// Notes that the bot's current failure streak raised its alert (cleared with the backoff).
+    pub fn mark_bot_wake_alerted(&self, bot_id: &str) -> Result<()> {
+        let conn = self.db.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE bot_wake_backoff SET alerted = 1 WHERE bot_id = ?1",
+            params![bot_id],
         )
         .map_err(|e| AgentError::Storage(e.to_string()))?;
         Ok(())
