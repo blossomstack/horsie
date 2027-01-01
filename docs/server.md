@@ -10,15 +10,15 @@ For checksum verification, Gatekeeper notes, and desktop installation, see [Inst
 
 Prebuilt `horsie-server` archives are published on [GitHub Releases](https://github.com/blossomstack/horsie/releases) for:
 
-- `horsie-server-v0.1.3-darwin-arm64.tar.gz` (macOS Apple Silicon)
-- `horsie-server-v0.1.3-linux-x86_64.tar.gz` (Linux x86_64)
+- `horsie-server-v0.2.0-darwin-arm64.tar.gz` (macOS Apple Silicon)
+- `horsie-server-v0.2.0-linux-x86_64.tar.gz` (Linux x86_64)
 
 Download the archive for your platform along with `SHA256SUMS.txt`:
 
 ```bash
 # Set TARGET to darwin-arm64 (macOS Apple Silicon) or linux-x86_64 (Linux x86_64)
 TARGET=linux-x86_64
-TAG=v0.1.3
+TAG=v0.2.0
 
 curl -LO "https://github.com/blossomstack/horsie/releases/download/${TAG}/horsie-server-${TAG}-${TARGET}.tar.gz"
 curl -LO "https://github.com/blossomstack/horsie/releases/download/${TAG}/SHA256SUMS.txt"
@@ -34,7 +34,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
 
-Extract the archive. It unpacks to `horsie-server-v0.1.3-<target>/horsie-server`:
+Extract the archive. It unpacks to `horsie-server-v0.2.0-<target>/horsie-server`:
 
 ```bash
 tar -xzf "horsie-server-${TAG}-${TARGET}.tar.gz"
@@ -69,7 +69,7 @@ Logging is controlled by `RUST_LOG` (defaults to `info`).
 `horsie-server migrate-from-ti` performs a non-destructive copy from a legacy `~/.ti` directory into a Horsie data directory:
 
 ```bash
-./horsie-server-v0.1.3-<target>/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
+./horsie-server-v0.2.0-<target>/horsie-server migrate-from-ti --from ~/.ti --to ~/.horsie
 ```
 
 Both `--from` (defaults to `~/.ti`) and `--to` (defaults to `~/.horsie`) are optional.
@@ -128,7 +128,7 @@ curl -fsS http://127.0.0.1:7420/api/v1/health
 ### Local loopback (default)
 
 ```bash
-./horsie-server-v0.1.3-<target>/horsie-server
+./horsie-server-v0.2.0-<target>/horsie-server
 ```
 
 On first launch, `horsie-server` listens on `127.0.0.1:7420`, initializes `~/.horsie`, and writes a bearer token to `~/.horsie/server.token`.
@@ -139,7 +139,7 @@ Generate a strong token and pass it via `--token` or `HORSIE_SERVER_TOKEN`:
 
 ```bash
 export HORSIE_SERVER_TOKEN="$(openssl rand -hex 32)"
-./horsie-server-v0.1.3-<target>/horsie-server \
+./horsie-server-v0.2.0-<target>/horsie-server \
   --bind 0.0.0.0:7420 \
   --data-dir ~/.horsie \
   --token "$HORSIE_SERVER_TOKEN"
@@ -150,7 +150,7 @@ When exposing `horsie-server` beyond a trusted local network, place it behind a 
 ### Local-only development (no auth)
 
 ```bash
-./horsie-server-v0.1.3-<target>/horsie-server --no-auth
+./horsie-server-v0.2.0-<target>/horsie-server --no-auth
 ```
 
 ### Graceful shutdown
