@@ -5498,13 +5498,29 @@ fn collect_stage_mutation_path_candidates(
             allow_literal_data_skip && !had_control_or_group_wrapper,
         );
         if !skip_literal_data_args {
-            let expanded_progs = expand_shell_vars(&prog_word.text, vars, home, data_dir_str);
-            let invokes_bot_bin = !expanded_progs.is_empty()
-                && expanded_progs.iter().all(|p| {
-                    stmt_cwds.iter().all(|cwd| {
-                        is_own_space_bot_bin_script_path(store, session_id, &resolve_path(cwd, p))
+            let is_own_bin_script = |word: &ParsedWord| {
+                let expanded = expand_shell_vars(&word.text, vars, home, data_dir_str);
+                !expanded.is_empty()
+                    && expanded.iter().all(|p| {
+                        stmt_cwds.iter().all(|cwd| {
+                            is_own_space_bot_bin_script_path(store, session_id, &resolve_path(cwd, p))
+                        })
                     })
-                });
+            };
+            // `bash|sh <own bin script> args…` (no shell options) runs the script just like
+            // invoking it directly: the script word is exempt, every other arg is checked.
+            let (prog_word, arg_words) = match arg_words.split_first() {
+                Some((script, rest))
+                    if !prog_word.was_quoted
+                        && matches!(prog_word.text.as_str(), "bash" | "sh")
+                        && !script.text.starts_with('-')
+                        && is_own_bin_script(script) =>
+                {
+                    (script, rest)
+                }
+                _ => (prog_word, arg_words),
+            };
+            let invokes_bot_bin = is_own_bin_script(prog_word);
             if !invokes_bot_bin {
                 out.extend(extract_word_path_candidates(
                     &prog_word.text,
@@ -8270,10 +8286,13 @@ mod tests {
             format!("{a} state.mjs"),
             format!("{a} crashes.mjs"),
             format!("{a} state.mjs 2>&1 | tail -20"),
+            format!("bash {a} state.mjs"),
+            format!("sh {a} crashes.mjs 2>&1 | head"),
         ];
         if let Some(t) = tilde_form(&asc_run) {
             allowed.push(format!("{t} state.mjs"));
             allowed.push(format!("{t} crashes.mjs 2>&1 | head"));
+            allowed.push(format!("bash {t} state.mjs"));
         }
         for cmd in allowed {
             let res = eval(cmd.clone()).await;
@@ -8285,6 +8304,13 @@ mod tests {
             format!("mv {a} {}/x.sh", asc_dir.display()),
             format!("echo x > {a}"),
             format!("{} state.mjs", other.display()),
+            format!("bash {} state.mjs", other.display()),
+            format!("bash -c 'rm {a}'"),
+            format!("bash -x {a} {}/x.sh", asc_dir.display()),
+            format!("bash {a} {}/x.sh", asc_dir.display()),
+            format!("sh {a} > {}/out", asc_dir.display()),
+            // Relative args would resolve inside the protected bin dir: still asks.
+            format!("cd {} && ./run.sh state.mjs", asc_dir.display()),
         ] {
             let res = eval(cmd.clone()).await;
             assert!(res.is_err(), "expected blocked '{cmd}'");

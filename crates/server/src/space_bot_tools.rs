@@ -3847,6 +3847,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 
+    /// #HorsieDev/225: the native maintainer shell matches tool names case-insensitively and
+    /// judges `cd <dir> && <rest>` from `<dir>`.
+    #[cfg(unix)] // Unix-only: builds Bash commands from native paths left unquoted, which Git Bash unescapes (`C:\x` -> `C:x`).
+    #[tokio::test]
+    async fn space_bot_gate_bash_read_only_matrix_issue_225() {
+        let data_dir = std::env::temp_dir().join(format!("ti-sb-225-{}", horsie_core::new_id()));
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space_a = store.create_space("Space A").unwrap();
+        let space_b = store.create_space("Space B").unwrap();
+        let bot_a = store
+            .ensure_space_bot(&space_a.id, horsie_core::ThinkingLevel::Off)
+            .unwrap();
+        let ws_a = store.workspace_dir(&space_a.id);
+        let ws_b = store.workspace_dir(&space_b.id);
+        std::fs::create_dir_all(ws_a.join("sub")).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let repo = std::env::temp_dir().join(format!("ti-sb-225-repo-{}", horsie_core::new_id()));
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let hook = SpaceBotGateHook {
+            store: store.clone(),
+        };
+        let decide = |name: &'static str, cmd: String| {
+            let hook = &hook;
+            let sid = bot_a.session_id.clone();
+            async move {
+                let mut call = ToolCall {
+                    id: "c".to_string(),
+                    name: name.to_string(),
+                    arguments: json!({ "command": cmd }),
+                    provider_meta: Default::default(),
+                };
+                hook.before_tool_call(&sid, &mut call).await.unwrap()
+            }
+        };
+        let r = repo.display();
+        for name in ["bash", "Bash"] {
+            for cmd in [
+                "gh pr view 195 --json title,state".to_string(),
+                format!("cd {r} && gh pr list --state open"),
+                format!("git -C {r} status -sb; git -C {r} for-each-ref --count=5"),
+                "curl -s -o /dev/null -m 10 -D - https://example.com/".to_string(),
+                format!("cd {} && ls sub", ws_a.display()),
+            ] {
+                assert_eq!(
+                    decide(name, cmd.clone()).await,
+                    HookAction::Continue,
+                    "{name}: expected allowed '{cmd}'"
+                );
+            }
+            for cmd in [
+                "rm -rf /tmp/x".to_string(),
+                "gh pr merge 1".to_string(),
+                "curl -X POST https://example.com/".to_string(),
+                "sqlite3 -readonly /tmp/x.db \"select 1\"".to_string(),
+                format!("cd {} && ls", ws_b.display()),
+                format!("cd {} && cat ../{}/secret.txt", ws_a.display(), space_b.id),
+                format!("cd {r}; gh pr view 1"),
+            ] {
+                assert!(
+                    matches!(decide(name, cmd.clone()).await, HookAction::Block(_)),
+                    "{name}: expected blocked '{cmd}'"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
     #[tokio::test]
     async fn space_sessions_archive_and_delete_emit_cancel_session_and_drain_pending() {
         let (data_dir, work_dir, store, host, mut rx) = make_test_env("sb_cancel_session");
