@@ -52,7 +52,7 @@ import {
   writeDraft,
 } from "./state";
 import { SubagentInspector } from "./SubagentInspector";
-import { buildTimeline } from "./timeline";
+import { applyLiveTimeline, buildCommittedTimeline } from "./timeline";
 import type {
   ChatMode,
   LightboxImage,
@@ -792,15 +792,18 @@ export function ChatView({ mode, spaceId, sessionId: propSessionId }: ChatViewPr
     [transcript.optimisticMessageIds],
   );
 
+  const committedTimeline = useMemo(
+    () => buildCommittedTimeline(transcript.messages, optimisticSet),
+    [transcript.messages, optimisticSet],
+  );
+
   const timelineItems = useMemo(
     () =>
-      buildTimeline({
-        messages: transcript.messages,
-        optimisticIds: optimisticSet,
+      applyLiveTimeline(committedTimeline, {
         streaming: transcript.streaming,
         isRunning: transcript.isRunning,
       }),
-    [transcript.messages, optimisticSet, transcript.streaming, transcript.isRunning],
+    [committedTimeline, transcript.streaming, transcript.isRunning],
   );
 
   const headerTitle =
