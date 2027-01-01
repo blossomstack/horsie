@@ -1910,6 +1910,10 @@ pub fn is_read_only_bash_command(raw_cmd: &str, working_dir: &Path) -> bool {
 /// Like [`is_read_only_bash_command`], additionally allowing explicitly manifest-listed
 /// read-only executables from `bot_dir/bin/` (validated via `bot_dir/readonly-bin.json`,
 /// canonicalized, non-symlink, regular executable file strictly inside `bot_dir/bin/`).
+///
+/// For Space Maintainer Bots this is a convenience guard against accidental writes and
+/// execution, not a strict read-isolation boundary: e.g. `gh` uses the user's GitHub token, and
+/// maintainers may be able to read other local data.
 pub fn is_read_only_bash_command_for_bot(
     raw_cmd: &str,
     working_dir: &Path,
