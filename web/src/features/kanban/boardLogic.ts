@@ -133,15 +133,157 @@ export function filterBoardItems(
   });
 }
 
-export function compareIssuesInColumn(a: BoardIssueItem, b: BoardIssueItem): number {
-  if (a.issue.position !== b.issue.position) {
-    return a.issue.position - b.issue.position;
+export type LaneSortMode =
+  | "priority"
+  | "updated_desc"
+  | "created_desc"
+  | "created_asc"
+  | "number_desc"
+  | "number_asc";
+
+export type LaneSortMap = Record<IssueStatus, LaneSortMode>;
+
+export const DEFAULT_LANE_SORT: LaneSortMode = "priority";
+
+export const LANE_SORT_STORAGE_KEY = "horsie_kanban_lane_sort_v1";
+
+export interface LaneSortOption {
+  value: LaneSortMode;
+  label: string;
+  shortLabel: string;
+}
+
+export const LANE_SORT_OPTIONS: readonly LaneSortOption[] = [
+  { value: "priority", label: "Priority (Manual)", shortLabel: "Priority" },
+  { value: "updated_desc", label: "Recently Updated", shortLabel: "Updated" },
+  { value: "created_desc", label: "Newest First", shortLabel: "Newest" },
+  { value: "created_asc", label: "Oldest First", shortLabel: "Oldest" },
+  { value: "number_desc", label: "Issue # (High → Low)", shortLabel: "# High → Low" },
+  { value: "number_asc", label: "Issue # (Low → High)", shortLabel: "# Low → High" },
+] as const;
+
+export const DEFAULT_LANE_SORTS: Readonly<LaneSortMap> = {
+  Todo: "priority",
+  InProgress: "priority",
+  Review: "priority",
+  Done: "priority",
+};
+
+export function isLaneSortMode(value: unknown): value is LaneSortMode {
+  return typeof value === "string" && LANE_SORT_OPTIONS.some((o) => o.value === value);
+}
+
+export function getLaneSortOption(mode: LaneSortMode): LaneSortOption {
+  return LANE_SORT_OPTIONS.find((o) => o.value === mode) ?? LANE_SORT_OPTIONS[0];
+}
+
+export function loadLaneSorts(storage?: Pick<Storage, "getItem"> | null): LaneSortMap {
+  const result: LaneSortMap = { ...DEFAULT_LANE_SORTS };
+  try {
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!store) return result;
+    const raw = store.getItem(LANE_SORT_STORAGE_KEY);
+    if (!raw) return result;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return result;
+    }
+    const record = parsed as Record<string, unknown>;
+    for (const col of KANBAN_COLUMNS) {
+      const candidate = record[col.status];
+      if (isLaneSortMode(candidate)) {
+        result[col.status] = candidate;
+      }
+    }
+  } catch {
+    // Storage unavailable (SSR, private mode, or malformed JSON): fall back to defaults.
   }
-  return a.issue.createdAt.localeCompare(b.issue.createdAt);
+  return result;
+}
+
+export function saveLaneSorts(
+  sorts: Partial<Record<IssueStatus, LaneSortMode>>,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const store =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!store) return;
+    const sanitized: Partial<Record<IssueStatus, LaneSortMode>> = {};
+    for (const col of KANBAN_COLUMNS) {
+      const mode = sorts[col.status];
+      if (isLaneSortMode(mode)) {
+        sanitized[col.status] = mode;
+      }
+    }
+    store.setItem(LANE_SORT_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage quota / private-mode errors; in-memory state still works.
+  }
+}
+
+function compareTimestamps(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+    return ta - tb;
+  }
+  return a.localeCompare(b);
+}
+
+export function compareIssuesForSort(
+  a: BoardIssueItem,
+  b: BoardIssueItem,
+  mode: LaneSortMode,
+): number {
+  switch (mode) {
+    case "updated_desc": {
+      const diff = compareTimestamps(b.issue.updatedAt, a.issue.updatedAt);
+      if (diff !== 0) return diff;
+      return b.issue.number - a.issue.number;
+    }
+    case "created_desc": {
+      const diff = compareTimestamps(b.issue.createdAt, a.issue.createdAt);
+      if (diff !== 0) return diff;
+      return b.issue.number - a.issue.number;
+    }
+    case "created_asc": {
+      const diff = compareTimestamps(a.issue.createdAt, b.issue.createdAt);
+      if (diff !== 0) return diff;
+      return a.issue.number - b.issue.number;
+    }
+    case "number_desc":
+      return b.issue.number - a.issue.number;
+    case "number_asc":
+      return a.issue.number - b.issue.number;
+    case "priority":
+    default: {
+      if (a.issue.position !== b.issue.position) {
+        return a.issue.position - b.issue.position;
+      }
+      const createdDiff = compareTimestamps(a.issue.createdAt, b.issue.createdAt);
+      if (createdDiff !== 0) return createdDiff;
+      return a.issue.number - b.issue.number;
+    }
+  }
+}
+
+export function compareIssuesInColumn(a: BoardIssueItem, b: BoardIssueItem): number {
+  return compareIssuesForSort(a, b, "priority");
 }
 
 export function groupByColumn(
   items: readonly BoardIssueItem[],
+  sortModes?: Partial<Record<IssueStatus, LaneSortMode>>,
 ): Record<IssueStatus, BoardIssueItem[]> {
   const grouped: Record<IssueStatus, BoardIssueItem[]> = {
     Todo: [],
@@ -158,7 +300,8 @@ export function groupByColumn(
     }
   }
   for (const col of KANBAN_COLUMNS) {
-    grouped[col.status].sort(compareIssuesInColumn);
+    const mode = sortModes?.[col.status] ?? DEFAULT_LANE_SORT;
+    grouped[col.status].sort((a, b) => compareIssuesForSort(a, b, mode));
   }
   return grouped;
 }
