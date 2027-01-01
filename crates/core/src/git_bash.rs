@@ -127,11 +127,7 @@ fn discovery() -> &'static Discovery {
     CACHE.get_or_init(|| {
         let data_dir = crate::paths::data_dir();
         let env = |k: &str| std::env::var_os(k);
-        let canon = |g: GitBash| GitBash {
-            bash: dunce::canonicalize(&g.bash).unwrap_or(g.bash),
-            root: dunce::canonicalize(&g.root).unwrap_or(g.root),
-            user_configured: g.user_configured,
-        };
+        let system = system_roots(&env);
         let configured = std::fs::read_to_string(data_dir.join(GIT_BASH_CONFIG_FILE))
             .ok()
             .map(|s| s.trim().to_string())
@@ -141,16 +137,16 @@ fn discovery() -> &'static Discovery {
             let bash = PathBuf::from(&path);
             let chosen = bash
                 .is_file()
-                .then(|| root_for_bash(&bash, &|p| p.is_dir() && root_is_trusted(p, &data_dir)))
+                .then(|| root_for_bash(&bash, &|p| p.is_dir()))
                 .flatten()
-                .map(|root| canon(GitBash { bash, root, user_configured: true }));
+                .and_then(|root| {
+                    verify_resolved(GitBash { bash, root, user_configured: true }, &data_dir, &system)
+                });
             Discovery { chosen, refused: None }
         } else {
-            let system = system_roots(&env);
-            let chosen = discover(&env, &|p| p.is_file(), &|p| {
-                p.is_dir() && is_system_trusted(p, &data_dir, &system)
-            })
-            .map(canon);
+            // Candidates as written, then checked against what they resolve to (N1).
+            let chosen = discover(&env, &|p| p.is_file(), &|p| p.is_dir())
+                .and_then(|g| verify_resolved(g, &data_dir, &system));
             // A per-user install we refused, so the message can say how to allow it.
             let refused = chosen
                 .is_none()
@@ -182,10 +178,74 @@ pub fn is_system_trusted(root: &Path, data_dir: &Path, system: &[PathBuf]) -> bo
 
 /// Where only administrators can write: `%ProgramFiles%` and `%ProgramW6432%`.
 fn system_roots(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    // Windows: ask the shell for the known folders; an inherited `%ProgramFiles%` could point
+    // anywhere (N1). The env vars are only a fallback.
+    let known = program_files_known_folders();
+    if !known.is_empty() {
+        return known;
+    }
     ["ProgramFiles", "ProgramW6432"]
         .iter()
         .filter_map(|v| env(v).filter(|v| !v.is_empty()).map(PathBuf::from))
         .collect()
+}
+
+/// `FOLDERID_ProgramFiles`, `…X64` and `…X86` (all admin-only) via `SHGetKnownFolderPath`.
+#[cfg(windows)]
+fn program_files_known_folders() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+        SHGetKnownFolderPath,
+    };
+    let mut out = Vec::new();
+    for id in [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86] {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `id` is a valid GUID and `p` a valid out pointer; on success the shell
+        // allocates a NUL-terminated UTF-16 string that we copy and free with CoTaskMemFree.
+        let hr = unsafe { SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut p) };
+        if hr == 0 && !p.is_null() {
+            // SAFETY: `p` is NUL-terminated (see above).
+            let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+            // SAFETY: `len` u16s are readable at `p`.
+            let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
+            if !s.is_empty() && !out.contains(&PathBuf::from(&s)) {
+                out.push(PathBuf::from(s));
+            }
+        }
+        if !p.is_null() {
+            // SAFETY: allocated by SHGetKnownFolderPath (freed even on failure, as documented).
+            unsafe { CoTaskMemFree(p as *const core::ffi::c_void) };
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn program_files_known_folders() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Checks a found Git Bash against what it RESOLVES to (N1): `bash.exe` and `usr\bin` must
+/// resolve inside the resolved root, the root must not be in the data dir and, unless the user
+/// named it, must resolve inside Program Files. A junction such as `x\usr\bin` -> Program Files
+/// can't make a fake root look trusted. Returns the resolved install.
+pub fn verify_resolved(
+    g: GitBash,
+    data_dir: &Path,
+    system: &[PathBuf],
+) -> Option<GitBash> {
+    let root = dunce::canonicalize(&g.root).ok()?;
+    let bash = dunce::canonicalize(&g.bash).ok()?;
+    let usr_bin = dunce::canonicalize(root.join("usr").join("bin")).ok()?;
+    let within = |p: &Path| {
+        crate::native_path::comparable(p).starts_with(crate::native_path::comparable(&root))
+    };
+    let ok = within(&bash)
+        && within(&usr_bin)
+        && root_is_trusted(&root, data_dir)
+        && (g.user_configured || is_system_trusted(&root, data_dir, system));
+    ok.then_some(GitBash { bash, root, user_configured: g.user_configured })
 }
 
 fn unavailable_reason_for(d: &Discovery, data_dir: &Path) -> String {
@@ -469,6 +529,44 @@ mod tests {
         assert!(!is_system_trusted(&user.join("Git"), &data, &system));
         assert!(!is_system_trusted(&data.join("Git"), &data, &[data.clone()]));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// N1: a fake root whose `usr\bin` is a junction into Program Files (plus a fake
+    /// `bin\bash.exe`) must be refused: trust is checked on what the ROOT resolves to. The real
+    /// Program Files install (the CI runner's) passes.
+    #[test]
+    fn junctioned_fake_root_is_refused() {
+        if !cfg!(windows) {
+            return;
+        }
+        let system = system_roots(&|k| std::env::var_os(k));
+        assert!(!system.is_empty(), "known folders");
+        let data = std::env::temp_dir().join(format!("gb-n1-data-{}", std::process::id()));
+        let fake = std::env::temp_dir().join(format!("gb-n1-fake-{}", std::process::id()));
+        std::fs::create_dir_all(fake.join("bin")).unwrap();
+        std::fs::create_dir_all(fake.join("usr")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(fake.join("bin").join("bash.exe"), "fake").unwrap();
+        let target = system[0].clone();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &fake.join("usr").join("bin").to_string_lossy(), &target.to_string_lossy()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(made, "mklink /J");
+        // The old check (is `usr\bin` inside Program Files?) would have passed.
+        assert!(is_inside(&fake.join("usr").join("bin"), &target));
+        let g = GitBash { bash: fake.join("bin").join("bash.exe"), root: fake.clone(), user_configured: false };
+        assert_eq!(verify_resolved(g, &data, &system), None);
+        // The real install is accepted.
+        if let Some(real) = discover(&|k| std::env::var_os(k), &|p| p.is_file(), &|p| p.is_dir()) {
+            let real = GitBash { user_configured: false, ..real };
+            assert!(verify_resolved(real, &data, &system).is_some());
+        }
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir", &fake.join("usr").join("bin").to_string_lossy()])
+            .status();
+        let _ = std::fs::remove_dir_all(&fake);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
