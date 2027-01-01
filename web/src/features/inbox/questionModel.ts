@@ -52,6 +52,11 @@ export interface QuestionDraft {
   otherText: string;
   /** "Other…" input expanded (always shown when a question has no options). */
   otherOpen: boolean;
+  /**
+   * The user changed this draft (picked, typed, toggled Other… or chose Change). An untouched
+   * draft only holds the creator's defaults, so it must never replace an answer saved elsewhere.
+   */
+  touched: boolean;
 }
 
 export type Drafts = Record<string, QuestionDraft>;
@@ -90,6 +95,28 @@ export function withMissingDrafts(
     next[q.id] = freshDraft(q);
   }
   return next ?? drafts;
+}
+
+/**
+ * The drafts the form shows and sends, given the latest `answers` (a live update may bring
+ * answers saved on another device):
+ * - an untouched draft (defaults only) of a question that now has a saved answer is dropped,
+ *   so the question collapses to that answer instead of overwriting it;
+ * - questions with neither a draft nor a saved answer get a fresh draft.
+ * Drafts the user touched are kept (they re-answer on purpose).
+ */
+export function reconciledDrafts(
+  questions: UserInboxQuestion[],
+  answers: UserInboxAnswer[] | undefined,
+  drafts: Drafts,
+): Drafts {
+  let kept: Drafts | null = null;
+  for (const [id, d] of Object.entries(drafts)) {
+    if (d.touched || !savedAnswer(answers, id)) continue;
+    kept ??= { ...drafts };
+    delete kept[id];
+  }
+  return withMissingDrafts(questions, answers, kept ?? drafts);
 }
 
 /**
@@ -161,10 +188,11 @@ export function freshDraft(q: UserInboxQuestion): QuestionDraft {
     optionIds: q.multi ? defaults : defaults.slice(0, 1),
     otherText: "",
     otherOpen: q.allowOther && q.options.length === 0,
+    touched: false,
   };
 }
 
-/** Re-open a saved answer for editing, starting from the saved choice. */
+/** Re-open a saved answer for editing, starting from the saved choice (a deliberate re-answer). */
 export function draftFromAnswer(q: UserInboxQuestion, answer: UserInboxAnswer): QuestionDraft {
   const valid = new Set(q.options.map((o) => o.id));
   const other = answer.otherText ?? "";
@@ -172,6 +200,7 @@ export function draftFromAnswer(q: UserInboxQuestion, answer: UserInboxAnswer): 
     optionIds: answer.optionIds.filter((id) => valid.has(id)),
     otherText: other,
     otherOpen: (q.allowOther && q.options.length === 0) || other.trim().length > 0,
+    touched: true,
   };
 }
 
@@ -187,9 +216,25 @@ export function toggleOption(
       optionIds: has
         ? draft.optionIds.filter((id) => id !== optionId)
         : [...draft.optionIds, optionId],
+      touched: true,
     };
   }
-  return { ...draft, optionIds: has ? [] : [optionId] };
+  return { ...draft, optionIds: has ? [] : [optionId], touched: true };
+}
+
+/** The "Other…" chip; collapsing discards the text so it isn't sent. */
+export function toggleOther(draft: QuestionDraft): QuestionDraft {
+  return {
+    ...draft,
+    otherOpen: !draft.otherOpen,
+    otherText: draft.otherOpen ? "" : draft.otherText,
+    touched: true,
+  };
+}
+
+/** Typing in "Other…". */
+export function editOther(draft: QuestionDraft, text: string): QuestionDraft {
+  return { ...draft, otherText: text, touched: true };
 }
 
 export function isDraftAnswered(draft: QuestionDraft | undefined): boolean {
@@ -209,15 +254,21 @@ export function isComplete(
   );
 }
 
-/** Answer inputs for every answered draft, in question order. */
+/**
+ * Answer inputs for every answered draft, in question order. An untouched draft (defaults
+ * only) is skipped when the question already has a saved answer, so it never overwrites an
+ * answer given elsewhere; untouched defaults of unanswered questions are sent (accepted).
+ */
 export function answerInputs(
   questions: UserInboxQuestion[],
+  answers: UserInboxAnswer[] | undefined,
   drafts: Drafts,
 ): UserInboxAnswerInput[] {
   const out: UserInboxAnswerInput[] = [];
   for (const q of questions) {
     const d = drafts[q.id];
     if (!d || !isDraftAnswered(d)) continue;
+    if (!d.touched && savedAnswer(answers, q.id)) continue;
     const other = q.allowOther ? d.otherText.trim() : "";
     out.push({
       questionId: q.id,

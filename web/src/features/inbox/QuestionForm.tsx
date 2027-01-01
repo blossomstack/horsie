@@ -30,7 +30,9 @@ import {
   savedAnswer,
   selectionHint,
   toggleOption,
-  withMissingDrafts,
+  reconciledDrafts,
+  toggleOther,
+  editOther,
   type Drafts,
   type PromptKind,
   type QuestionDraft,
@@ -105,8 +107,10 @@ export function QuestionForm({
   const rootRef = useRef<HTMLDivElement>(null);
   const inFlight = useRef(false);
 
-  // Questions without a draft or saved answer (e.g. added by a re-post) get a fresh draft.
-  const drafts = withMissingDrafts(questions, answers, rawDrafts);
+  // Questions without a draft or saved answer (e.g. added by a re-post) get a fresh draft, and
+  // untouched defaults give way to answers saved elsewhere (a live update) instead of
+  // overwriting them on Submit.
+  const drafts = reconciledDrafts(questions, answers, rawDrafts);
   const instant = instantMode(kind, questions);
   const policy = notePolicy(kind);
   const locked = disabled || submitting !== null;
@@ -115,7 +119,7 @@ export function QuestionForm({
   const noteForSubmit = policy === "optional" && noteOpen && note.trim() ? note.trim() : undefined;
 
   const updateDraft = (qid: string, next: QuestionDraft) => {
-    setRawDrafts((prev) => ({ ...withMissingDrafts(questions, answers, prev), [qid]: next }));
+    setRawDrafts((prev) => ({ ...reconciledDrafts(questions, answers, prev), [qid]: next }));
   };
 
   const send = async (
@@ -144,10 +148,10 @@ export function QuestionForm({
     if (final ? !isComplete(questions, answers, from) : !canSavePartial(questions, answers, from)) {
       return;
     }
-    const inputs = answerInputs(questions, from);
+    const inputs = answerInputs(questions, answers, from);
     const ok = await send(final ? "final" : "partial", inputs, noteForSubmit, final);
     if (ok && !final) {
-      setRawDrafts((prev) => dropSavedDrafts(withMissingDrafts(questions, answers, prev), inputs));
+      setRawDrafts((prev) => dropSavedDrafts(reconciledDrafts(questions, answers, prev), inputs));
     }
   };
 
@@ -386,14 +390,7 @@ export function QuestionForm({
                       type="button"
                       aria-expanded={draft.otherOpen}
                       disabled={locked}
-                      // Collapsing discards the text so it isn't sent.
-                      onClick={() =>
-                        updateDraft(q.id, {
-                          ...draft,
-                          otherOpen: !draft.otherOpen,
-                          otherText: draft.otherOpen ? "" : draft.otherText,
-                        })
-                      }
+                      onClick={() => updateDraft(q.id, toggleOther(draft))}
                       className={`${chipBase} ${draft.otherOpen || draft.otherText.trim() ? chipOn : chipIdle}`}
                     >
                       Other…
@@ -410,7 +407,7 @@ export function QuestionForm({
                   autoFocus={q.options.length > 0}
                   aria-label={q.options.length > 0 ? `Other answer for ${q.prompt}` : `Answer for ${q.prompt}`}
                   placeholder={q.options.length > 0 ? "Other…" : "Type your answer…"}
-                  onChange={(e) => updateDraft(q.id, { ...draft, otherText: e.target.value })}
+                  onChange={(e) => updateDraft(q.id, editOther(draft, e.target.value))}
                   className="mt-1.5 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[0.78125rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
                 />
               )}

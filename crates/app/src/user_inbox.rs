@@ -234,6 +234,10 @@ pub struct QuestionDraft {
     pub other_text: String,
     /// "Other…" expanded (always, when the question has no options).
     pub other_open: bool,
+    /// The user changed this draft (picked, typed, toggled "Other…" or chose Change). An
+    /// untouched draft only holds the creator's defaults, so it must never replace an answer
+    /// saved elsewhere.
+    pub touched: bool,
 }
 
 impl QuestionDraft {
@@ -253,9 +257,11 @@ impl QuestionDraft {
             },
             other_text: String::new(),
             other_open: q.allow_other && q.options.is_empty(),
+            touched: false,
         }
     }
 
+    /// Re-opens a saved answer for editing (Change: a deliberate re-answer).
     pub fn from_answer(q: &UserInboxQuestion, answer: &UserInboxAnswer) -> Self {
         let other = answer.other_text.clone().unwrap_or_default();
         Self {
@@ -267,6 +273,7 @@ impl QuestionDraft {
                 .collect(),
             other_open: (q.allow_other && q.options.is_empty()) || !other.trim().is_empty(),
             other_text: other,
+            touched: true,
         }
     }
 
@@ -274,8 +281,17 @@ impl QuestionDraft {
         !self.option_ids.is_empty() || !self.other_text.trim().is_empty()
     }
 
+    /// Typing in "Other…". Re-syncing the same text (e.g. flushing the shared input) isn't an edit.
+    pub fn set_other_text(&mut self, text: String) {
+        if self.other_text != text {
+            self.other_text = text;
+            self.touched = true;
+        }
+    }
+
     /// Single-select: radio that can be cleared; multi-select: checkbox.
     pub fn toggle(&mut self, q: &UserInboxQuestion, option_id: &str) {
+        self.touched = true;
         let has = self.option_ids.iter().any(|id| id == option_id);
         if q.multi {
             if has {
@@ -335,9 +351,17 @@ impl QuestionForm {
         self.signature == Self::signature(questions)
     }
 
-    /// A question with neither a draft nor a saved answer (e.g. one that appeared after the
-    /// form was built) gets a fresh draft, so the form can always be completed.
-    pub fn ensure_drafts(&mut self, questions: &[UserInboxQuestion], answers: &[UserInboxAnswer]) {
+    /// Brings the drafts in line with the latest `answers` (a live update may bring answers
+    /// saved on another device):
+    /// - an untouched draft (defaults only) of a question that now has a saved answer is
+    ///   dropped, so the question collapses to that answer instead of overwriting it;
+    /// - a question with neither a draft nor a saved answer (e.g. one that appeared after the
+    ///   form was built) gets a fresh draft, so the form can always be completed.
+    ///
+    /// Drafts the user touched are kept (they re-answer on purpose).
+    pub fn reconcile_drafts(&mut self, questions: &[UserInboxQuestion], answers: &[UserInboxAnswer]) {
+        self.drafts
+            .retain(|id, d| d.touched || saved_answer(answers, id).is_none());
         for q in questions {
             if !self.drafts.contains_key(&q.id) && saved_answer(answers, &q.id).is_none() {
                 self.drafts.insert(q.id.clone(), QuestionDraft::fresh(q));
@@ -349,6 +373,7 @@ impl QuestionForm {
     pub fn toggle_other(&mut self, question_id: &str) -> Option<bool> {
         self.focused_question = Some(question_id.to_string());
         let draft = self.drafts.get_mut(question_id)?;
+        draft.touched = true;
         draft.other_open = !draft.other_open;
         if !draft.other_open {
             draft.other_text.clear();
@@ -392,12 +417,21 @@ impl QuestionForm {
                 .any(|q| self.drafts.get(&q.id).is_some_and(QuestionDraft::is_answered))
     }
 
-    /// Answer inputs for every answered draft, in question order.
-    pub fn answer_inputs(&self, questions: &[UserInboxQuestion]) -> Vec<UserInboxAnswerInput> {
+    /// Answer inputs for every answered draft, in question order. An untouched draft (defaults
+    /// only) is skipped when the question already has a saved answer, so it never overwrites an
+    /// answer given elsewhere; untouched defaults of unanswered questions are sent (accepted).
+    pub fn answer_inputs(
+        &self,
+        questions: &[UserInboxQuestion],
+        answers: &[UserInboxAnswer],
+    ) -> Vec<UserInboxAnswerInput> {
         questions
             .iter()
             .filter_map(|q| {
                 let d = self.drafts.get(&q.id).filter(|d| d.is_answered())?;
+                if !d.touched && saved_answer(answers, &q.id).is_some() {
+                    return None;
+                }
                 let other = d.other_text.trim();
                 Some(UserInboxAnswerInput::new(
                     q.id.clone(),
@@ -716,7 +750,7 @@ impl UserInboxState {
         if !form.matches(&questions) {
             *form = QuestionForm::new(&questions, &answers);
         }
-        form.ensure_drafts(&questions, &answers);
+        form.reconcile_drafts(&questions, &answers);
         Some(form)
     }
 
@@ -1353,7 +1387,7 @@ mod tests {
         form.drafts.get_mut("targets").unwrap().other_text = "  BSD ".to_string();
         assert!(form.is_complete(&qs, &[]));
         assert!(!form.can_save_partial(&qs, &[]));
-        let inputs = form.answer_inputs(&qs);
+        let inputs = form.answer_inputs(&qs, &[]);
         assert_eq!(inputs.len(), 2);
         assert_eq!(inputs[0].question_id, "db");
         assert_eq!(inputs[0].option_ids, vec!["pg"]);
@@ -1380,7 +1414,7 @@ mod tests {
         form.toggle(&targets, "win");
         assert!(form.is_complete(&qs, &saved));
         // Only the new answer is sent.
-        assert_eq!(form.answer_inputs(&qs).len(), 1);
+        assert_eq!(form.answer_inputs(&qs, &saved).len(), 1);
 
         form.edit_saved(&db, &saved[0]);
         assert_eq!(form.drafts["db"].option_ids, vec!["pg"]);
@@ -1390,7 +1424,7 @@ mod tests {
         // A partial save drops the saved drafts so they collapse.
         let mut partial = QuestionForm::new(&qs, &[]);
         partial.toggle(&db, "sqlite");
-        let inputs = partial.answer_inputs(&qs);
+        let inputs = partial.answer_inputs(&qs, &[]);
         partial.drop_saved(&inputs);
         assert!(!partial.drafts.contains_key("db"));
         assert!(partial.drafts.contains_key("targets"));
@@ -1424,14 +1458,14 @@ mod tests {
         form.toggle(&qs[0], "allow_once");
         assert_eq!(form.note_for_submit(NotePolicy::DenyReason), None);
         assert_eq!(
-            approval_decision_from_answers(&form.answer_inputs(&qs), None),
+            approval_decision_from_answers(&form.answer_inputs(&qs, &[]), None),
             Some(horsie_core::ApprovalDecision::AllowOnce)
         );
         form.toggle(&qs[0], "deny");
         let note = form.note_for_submit(NotePolicy::DenyReason);
         assert_eq!(note.as_deref(), Some("use staging"));
         assert_eq!(
-            approval_decision_from_answers(&form.answer_inputs(&qs), note),
+            approval_decision_from_answers(&form.answer_inputs(&qs, &[]), note),
             Some(horsie_core::ApprovalDecision::Deny("use staging".to_string()))
         );
         assert_eq!(
@@ -1521,7 +1555,7 @@ mod tests {
         form.drafts.get_mut("db").unwrap().other_text = "FreeBSD".to_string();
         assert_eq!(form.toggle_other("db"), Some(false));
         assert!(form.drafts["db"].other_text.is_empty());
-        assert!(form.answer_inputs(&[db]).is_empty());
+        assert!(form.answer_inputs(&[db], &[]).is_empty());
     }
 
     #[test]
@@ -1626,6 +1660,79 @@ mod tests {
     }
 
     #[test]
+    fn untouched_default_never_overwrites_an_answer_saved_elsewhere() {
+        // q1 defaults to `pg`, q2 is free text; another client saves q1 = sqlite meanwhile.
+        let q1 = question("q1", false, false, &["pg", "sqlite"], Some(&["pg"]));
+        let q2 = question("q2", false, true, &[], None);
+        let qs = vec![q1.clone(), q2.clone()];
+        let mut state = UserInboxState::default();
+        state.replace_items(vec![v2_item("it", UserInboxItemType::Question, qs.clone())], 1);
+        assert_eq!(state.form_mut("it").unwrap().drafts["q1"].option_ids, vec!["pg"]);
+        assert!(!state.form_mut("it").unwrap().drafts["q1"].touched);
+
+        let mut live = v2_item("it", UserInboxItemType::Question, qs.clone());
+        let elsewhere = vec![answer("q1", &["sqlite"], None)];
+        live.answers = Some(elsewhere.clone());
+        state.upsert_item(live);
+
+        let form = state.form_mut("it").unwrap();
+        // The untouched default collapses to the saved answer.
+        assert!(!form.drafts.contains_key("q1"));
+        form.toggle_other("q2");
+        form.drafts.get_mut("q2").unwrap().set_other_text("fast".to_string());
+        assert!(form.is_complete(&qs, &elsewhere));
+        let inputs = form.answer_inputs(&qs, &elsewhere);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].question_id, "q2");
+        assert_eq!(inputs[0].other_text.as_deref(), Some("fast"));
+
+        // Even unreconciled drafts never send an untouched default over a saved answer.
+        let stale = QuestionForm::new(&qs, &[]);
+        assert!(stale.answer_inputs(&qs, &elsewhere).is_empty());
+    }
+
+    #[test]
+    fn untouched_default_is_still_sent_when_nothing_is_saved() {
+        let q1 = question("q1", false, false, &["pg", "sqlite"], Some(&["pg"]));
+        let qs = vec![q1];
+        let mut form = QuestionForm::new(&qs, &[]);
+        form.reconcile_drafts(&qs, &[]);
+        let inputs = form.answer_inputs(&qs, &[]);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].option_ids, vec!["pg"]);
+    }
+
+    #[test]
+    fn touched_drafts_survive_an_answer_saved_elsewhere() {
+        let q1 = question("q1", false, true, &["pg", "sqlite"], Some(&["pg"]));
+        let qs = vec![q1.clone()];
+        let elsewhere = vec![answer("q1", &["sqlite"], None)];
+
+        let mut picked = QuestionForm::new(&qs, &[]);
+        picked.toggle(&q1, "sqlite");
+        picked.toggle(&q1, "pg");
+        picked.reconcile_drafts(&qs, &elsewhere);
+        assert_eq!(picked.answer_inputs(&qs, &elsewhere)[0].option_ids, vec!["pg"]);
+
+        let mut other = QuestionForm::new(&qs, &[]);
+        other.toggle_other("q1");
+        other.reconcile_drafts(&qs, &elsewhere);
+        assert!(other.drafts["q1"].touched);
+
+        let mut typed = QuestionForm::new(&qs, &[]);
+        let d = typed.drafts.get_mut("q1").unwrap();
+        d.set_other_text(String::new());
+        assert!(!d.touched, "re-syncing the same text isn't an edit");
+        d.set_other_text("mysql".to_string());
+        assert!(d.touched);
+
+        let mut changed = QuestionForm::new(&qs, &elsewhere);
+        changed.edit_saved(&q1, &elsewhere[0]);
+        changed.reconcile_drafts(&qs, &elsewhere);
+        assert!(changed.drafts.contains_key("q1"));
+    }
+
+    #[test]
     fn repost_with_reworded_prompt_or_labels_resets_and_new_questions_get_drafts() {
         let db = question("db", false, false, &["pg", "sqlite"], None);
         let mut form = QuestionForm::new(&[db.clone()], &[]);
@@ -1642,13 +1749,13 @@ mod tests {
         // A question with neither a draft nor a saved answer becomes answerable.
         let region = question("region", false, false, &["eu", "us"], None);
         let qs = vec![db.clone(), region.clone()];
-        form.ensure_drafts(&qs, &[]);
+        form.reconcile_drafts(&qs, &[]);
         assert!(form.drafts.contains_key("region"));
         form.toggle(&region, "us");
         assert!(form.is_complete(&qs, &[]));
         // Saved answers don't get a draft.
         let mut fresh = QuestionForm::new(&[db.clone()], &[]);
-        fresh.ensure_drafts(&qs, &[answer("region", &["eu"], None)]);
+        fresh.reconcile_drafts(&qs, &[answer("region", &["eu"], None)]);
         assert!(!fresh.drafts.contains_key("region"));
 
         assert!(approval_not_delivered_notice().contains("Already answered elsewhere"));

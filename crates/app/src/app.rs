@@ -3341,7 +3341,7 @@ impl TiApp {
                         {
                             let val = input.read(cx).value().to_string();
                             if let Some(draft) = this.form_entry(&target).drafts.get_mut(&qid) {
-                                draft.other_text = val;
+                                draft.set_other_text(val);
                             }
                             cx.notify();
                         }
@@ -10554,7 +10554,7 @@ impl TiApp {
                 .insert(target.clone(), QuestionForm::new(&questions, &answers));
         }
         let form = self.user_inbox.forms.get_mut(target).expect("form inserted above");
-        form.ensure_drafts(&questions, &answers);
+        form.reconcile_drafts(&questions, &answers);
         form
     }
 
@@ -10572,7 +10572,7 @@ impl TiApp {
             .filter(|f| f.matches(questions))
             .cloned()
             .unwrap_or_else(|| QuestionForm::new(questions, answers));
-        form.ensure_drafts(questions, answers);
+        form.reconcile_drafts(questions, answers);
         form
     }
 
@@ -10693,7 +10693,7 @@ impl TiApp {
         if let Some((target, qid)) = self.user_inbox.synced_other.clone() {
             let val = self.user_inbox_question_input.read(cx).value().to_string();
             if let Some(draft) = self.form_entry(&target).drafts.get_mut(&qid) {
-                draft.other_text = val;
+                draft.set_other_text(val);
             }
         }
         if let Some(target) = self.user_inbox.active_note.clone() {
@@ -10745,7 +10745,7 @@ impl TiApp {
             } else {
                 form.can_save_partial(&questions, &answers)
             };
-            (ready, form.answer_inputs(&questions), form.note_for_submit(kind.note_policy()))
+            (ready, form.answer_inputs(&questions, &answers), form.note_for_submit(kind.note_policy()))
         };
         if !ready {
             return;
@@ -10795,6 +10795,7 @@ impl TiApp {
                 q.id.clone(),
                 QuestionDraft {
                     option_ids: vec![option_id],
+                    touched: true,
                     ..QuestionDraft::default()
                 },
             );
@@ -10813,6 +10814,7 @@ impl TiApp {
             APPROVAL_QUESTION_ID.to_string(),
             QuestionDraft {
                 option_ids: vec![APPROVAL_OPTION_DENY.to_string()],
+                touched: true,
                 ..QuestionDraft::default()
             },
         );

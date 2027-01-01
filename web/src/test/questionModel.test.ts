@@ -16,7 +16,10 @@ import {
   isComplete,
   pickByNumber,
   promptKind,
+  reconciledDrafts,
   toggleOption,
+  toggleOther,
+  editOther,
 } from "../features/inbox/questionModel";
 
 const single: UserInboxQuestion = {
@@ -81,7 +84,7 @@ describe("questionModel", () => {
     expect(isComplete([single, multi], answers, drafts)).toBe(false);
     const next = { ...drafts, t: toggleOption(multi, drafts.t, "mac") };
     expect(isComplete([single, multi], answers, next)).toBe(true);
-    expect(answerInputs([single, multi], next)).toEqual([{ questionId: "t", optionIds: ["mac"] }]);
+    expect(answerInputs([single, multi], answers, next)).toEqual([{ questionId: "t", optionIds: ["mac"] }]);
   });
 
   it("toggles single as radio-with-clear and multi as checkboxes", () => {
@@ -98,7 +101,7 @@ describe("questionModel", () => {
     const drafts = initialDrafts([multi, freeText], []);
     drafts.t = { ...drafts.t, otherText: "  BSD " };
     drafts.f = { ...drafts.f, otherText: "because" };
-    expect(answerInputs([multi, freeText], drafts)).toEqual([
+    expect(answerInputs([multi, freeText], [], drafts)).toEqual([
       { questionId: "t", optionIds: [], otherText: "BSD" },
       { questionId: "f", optionIds: [], otherText: "because" },
     ]);
@@ -121,7 +124,50 @@ describe("questionModel", () => {
 
   it("re-opens a saved answer for editing", () => {
     const d = draftFromAnswer(multi, { questionId: "t", optionIds: ["mac", "gone"], optionLabels: [], otherText: "x" });
-    expect(d).toEqual({ optionIds: ["mac"], otherText: "x", otherOpen: true });
+    expect(d).toEqual({ optionIds: ["mac"], otherText: "x", otherOpen: true, touched: true });
+  });
+
+  it("marks edits as touched but not pre-selected defaults", () => {
+    const fresh = initialDrafts([single, multi], []);
+    expect(fresh.db.touched).toBe(false);
+    expect(toggleOption(multi, fresh.t, "mac").touched).toBe(true);
+    expect(toggleOther(fresh.t).touched).toBe(true);
+    expect(editOther(fresh.t, "BSD").touched).toBe(true);
+    expect(pickByNumber([single, multi], fresh, null, 1).t.touched).toBe(true);
+    expect(draftFromAnswer(single, { questionId: "db", optionIds: ["pg"], optionLabels: ["Postgres"] }).touched).toBe(
+      true,
+    );
+  });
+
+  it("an untouched default gives way to an answer saved on another device", () => {
+    // Built with q1 default `pg`; another device then saved q1 = `sqlite`.
+    const drafts = initialDrafts([single, multi], []);
+    expect(drafts.db.optionIds).toEqual(["pg"]);
+    const elsewhere = [{ questionId: "db", optionIds: ["sqlite"], optionLabels: ["SQLite"] }];
+    const reconciled = reconciledDrafts([single, multi], elsewhere, drafts);
+    expect(reconciled.db).toBeUndefined();
+    expect(reconciled.t).toBeDefined();
+    const next = { ...reconciled, t: toggleOption(multi, reconciled.t, "mac") };
+    expect(isComplete([single, multi], elsewhere, next)).toBe(true);
+    expect(answerInputs([single, multi], elsewhere, next)).toEqual([{ questionId: "t", optionIds: ["mac"] }]);
+    // Even unreconciled drafts never send an untouched default over a saved answer.
+    expect(answerInputs([single], elsewhere, drafts)).toEqual([]);
+  });
+
+  it("an untouched default is still sent when nothing is saved", () => {
+    const drafts = initialDrafts([single], []);
+    expect(reconciledDrafts([single], [], drafts)).toBe(drafts);
+    expect(answerInputs([single], [], drafts)).toEqual([{ questionId: "db", optionIds: ["pg"] }]);
+    expect(answerInputs([single], undefined, drafts)).toEqual([{ questionId: "db", optionIds: ["pg"] }]);
+  });
+
+  it("a touched draft survives an answer saved elsewhere", () => {
+    const drafts = initialDrafts([single], []);
+    drafts.db = toggleOption(single, drafts.db, "sqlite");
+    const elsewhere = [{ questionId: "db", optionIds: ["pg"], optionLabels: ["Postgres"] }];
+    const reconciled = reconciledDrafts([single], elsewhere, drafts);
+    expect(reconciled.db.optionIds).toEqual(["sqlite"]);
+    expect(answerInputs([single], elsewhere, reconciled)).toEqual([{ questionId: "db", optionIds: ["sqlite"] }]);
   });
 
   it("summarizes answers and maps approval answers to decisions", () => {
@@ -176,7 +222,7 @@ describe("questionModel", () => {
 
     const drafts = initialDrafts([single], []);
     const more = withMissingDrafts([single, multi], [], drafts);
-    expect(more.t).toEqual({ optionIds: [], otherText: "", otherOpen: false });
+    expect(more.t).toEqual({ optionIds: [], otherText: "", otherOpen: false, touched: false });
     // Saved answers don't get a draft; nothing missing returns the same object.
     const saved = [{ questionId: "t", optionIds: ["mac"], optionLabels: ["macOS"] }];
     expect(withMissingDrafts([single, multi], saved, drafts)).toBe(drafts);
