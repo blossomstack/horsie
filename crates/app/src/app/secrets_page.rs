@@ -738,7 +738,7 @@ impl TiApp {
         let argv = parse_argv(&page.argv_input.read(cx).value());
         let env = parse_env_lines(&page.env_input.read(cx).value());
         let timeout = parse_secs(&page.timeout_input.read(cx).value(), "Timeout", 1, Some(60));
-        let ttl = parse_secs(&page.ttl_input.read(cx).value(), "Cache TTL", 0, None);
+        let ttl = parse_secs(&page.ttl_input.read(cx).value(), "Cache TTL", 0, Some(86_400));
         let req = (|| {
             if argv.is_empty() {
                 return Err("Enter the command, one argument per line.".to_string());
@@ -1838,5 +1838,13 @@ mod tests {
         assert_eq!(secret_code_hint("command_timeout"), "command timed out");
         assert_eq!(secret_code_hint("command_exit_2"), "command exited with status 2");
         assert_eq!(secret_code_hint("weird_code"), "weird_code");
+    }
+
+    #[test]
+    fn parse_secs_enforces_cache_ttl_max() {
+        assert_eq!(parse_secs("0", "Cache TTL", 0, Some(86_400)), Ok(Some(0)));
+        assert_eq!(parse_secs("86400", "Cache TTL", 0, Some(86_400)), Ok(Some(86_400)));
+        let err = parse_secs("86401", "Cache TTL", 0, Some(86_400)).unwrap_err();
+        assert!(err.contains("86400"), "{err}");
     }
 }

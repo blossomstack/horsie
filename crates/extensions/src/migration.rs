@@ -597,6 +597,13 @@ pub(crate) fn migrate_db_ti_to_horsie(
                 )
                 .map_err(|e| AgentError::Storage(format!("migrate mcp_secrets: {e}")))?;
             }
+            if table_exists(&tx, "mcp_secret_values") {
+                tx.execute(
+                    "UPDATE OR IGNORE mcp_secret_values SET space_id = ?2 WHERE space_id = ?1",
+                    params![LEGACY_ROOT_SPACE_ID, ROOT_SPACE_ID],
+                )
+                .map_err(|e| AgentError::Storage(format!("migrate mcp_secret_values: {e}")))?;
+            }
 
             if tbl_inter_space {
                 tx.execute(
@@ -1149,6 +1156,65 @@ mod tests {
             Some(BUILTIN_HORSIE_SESSION_ID)
         );
         assert_eq!(inbox_item.link.as_deref(), Some("horsie://page/p-legacy"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_from_ti_rewrites_mcp_secret_values_for_legacy_root() {
+        let base = std::env::temp_dir().join(format!(
+            "horsie-migrate-secret-values-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let from_dir = base.join("ti");
+        let to_dir = base.join("horsie");
+        std::fs::create_dir_all(&from_dir).unwrap();
+
+        // Seed a legacy DB with a legacy root space and a secret + DB value under it.
+        {
+            let store = SessionStore::open(&from_dir).unwrap();
+            drop(store);
+            let conn = rusqlite::Connection::open(from_dir.join("horsie.db")).unwrap();
+            conn.execute(
+                "UPDATE spaces SET id = ?1 WHERE id = ?2",
+                params![LEGACY_ROOT_SPACE_ID, ROOT_SPACE_ID],
+            )
+            .unwrap();
+            let now = "2026-12-01T00:00:00Z";
+            conn.execute(
+                "INSERT INTO mcp_secrets (space_id, name, source_kind, value_store, created_at, updated_at) \
+                 VALUES (?1, 'root.tok', 'value', 'db', ?2, ?2)",
+                params![LEGACY_ROOT_SPACE_ID, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mcp_secret_values (space_id, name, value) VALUES (?1, 'root.tok', 'legacy-secret-1234')",
+                params![LEGACY_ROOT_SPACE_ID],
+            )
+            .unwrap();
+            // Rename to ti.db as a legacy ~/.ti dir would have.
+            drop(conn);
+            std::fs::rename(from_dir.join("horsie.db"), from_dir.join("ti.db")).unwrap();
+        }
+
+        migrate_from_ti(&from_dir, &to_dir).expect("migrate_from_ti should succeed");
+
+        let migrated = SessionStore::open(&to_dir).expect("open migrated store");
+        let sec = migrated
+            .get_mcp_secret(ROOT_SPACE_ID, "root.tok")
+            .unwrap()
+            .expect("root secret metadata rewritten to ROOT_SPACE_ID");
+        assert_eq!(sec.space_id, ROOT_SPACE_ID);
+        let db_values = crate::mcp_secrets::DbValueStore::new(migrated.clone());
+        let val = crate::mcp_secrets::SecretValueStore::get(&db_values, ROOT_SPACE_ID, "root.tok")
+            .unwrap()
+            .expect("root secret value rewritten to ROOT_SPACE_ID");
+        assert_eq!(val.expose(), "legacy-secret-1234");
+        assert!(
+            crate::mcp_secrets::SecretValueStore::get(&db_values, LEGACY_ROOT_SPACE_ID, "root.tok")
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

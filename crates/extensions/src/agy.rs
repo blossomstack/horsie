@@ -125,6 +125,7 @@ pub struct AgyRuntime {
     approval_broker: Arc<ApprovalBroker>,
     config_resolver: ExternalAgentConfigResolver,
     pending_messages_drainer: RwLock<Option<PendingMessagesDrainer>>,
+    mcp_manager: RwLock<Option<Arc<crate::mcp::McpManager>>>,
     events: broadcast::Sender<AgentEvent>,
     active_workers: Mutex<HashMap<String, ActiveWorker>>,
     steer_notifiers: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
@@ -201,7 +202,17 @@ pub fn build_acp_mcp_servers(
     bridge: Option<&LocalMcpBridge>,
     extra_servers: &[DiscoveredMcpServer],
 ) -> Vec<Value> {
+    partition_acp_mcp_servers(bridge, extra_servers).0
+}
+
+/// Partitions scoped `.mcp.json` servers into ACP `mcpServers` entries and servers skipped because
+/// they contain `{{secret:}}` handles (which are unsupported in the `agy` runtime).
+fn partition_acp_mcp_servers(
+    bridge: Option<&LocalMcpBridge>,
+    extra_servers: &[DiscoveredMcpServer],
+) -> (Vec<Value>, Vec<DiscoveredMcpServer>) {
     let mut out = Vec::new();
+    let mut skipped_secret_servers = Vec::new();
     if let Some(b) = bridge {
         out.push(json!({
             "type": "http",
@@ -222,6 +233,7 @@ pub fn build_acp_mcp_servers(
                 server = %srv.name,
                 "MCP server uses secret handles, which are unsupported in the agy runtime; skipping it"
             );
+            skipped_secret_servers.push(srv.clone());
             continue;
         }
         match &srv.transport {
@@ -251,7 +263,7 @@ pub fn build_acp_mcp_servers(
             }
         }
     }
-    out
+    (out, skipped_secret_servers)
 }
 
 struct ActiveWorkerGuard<'a> {
@@ -453,6 +465,7 @@ impl AgyRuntime {
             agent,
             config_resolver,
             pending_messages_drainer: RwLock::new(None),
+            mcp_manager: RwLock::new(None),
             events,
             active_workers: Mutex::new(HashMap::new()),
             steer_notifiers: Mutex::new(HashMap::new()),
@@ -460,6 +473,12 @@ impl AgyRuntime {
             next_kept_alive_gen: AtomicU64::new(1),
             timings: Mutex::new(AgyTimings::default()),
         })
+    }
+
+    /// Wires [`crate::mcp::McpManager`] so skipped `{{secret:}}` MCP servers surface
+    /// `unsupported_runtime` on their server snapshots (Design v3 B2).
+    pub fn set_mcp_manager(&self, mcp_manager: Arc<crate::mcp::McpManager>) {
+        *self.mcp_manager.write().expect("mcp_manager poisoned") = Some(mcp_manager);
     }
 
     /// Overrides the idle-hang watchdog timeout for active ACP turns.
@@ -811,8 +830,12 @@ impl AgyRuntime {
     }
 
     /// Discovers enabled `.mcp.json` servers strictly scoped to the session's bot or space
-    /// directly from SQLite (`agent_plugin_files` + `agent_plugin_state`).
-    fn collect_scoped_mcp_servers(&self, session_id: &str) -> Vec<DiscoveredMcpServer> {
+    /// directly from SQLite (`agent_plugin_files` + `agent_plugin_state`), returning the scope ID
+    /// alongside the servers so skipped secret-bearing servers can be surfaced on snapshots.
+    fn collect_scoped_mcp_servers(
+        &self,
+        session_id: &str,
+    ) -> (Option<String>, Vec<DiscoveredMcpServer>) {
         let (profile_id, plugins_root) = match self.store.session_plugin_profile_owner(session_id) {
             Some(PluginProfileOwner::Bot { bot_id }) => (
                 SessionStore::bot_profile_id(&bot_id),
@@ -822,9 +845,30 @@ impl AgyRuntime {
                 SessionStore::space_profile_id(&space_id),
                 self.store.space_plugins_dir(&space_id),
             ),
-            None => return Vec::new(),
+            None => return (None, Vec::new()),
         };
-        discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false)
+        let servers = discover_mcp_servers_from_store(&self.store, &profile_id, &plugins_root, false);
+        (Some(profile_id), servers)
+    }
+
+    async fn record_skipped_secret_servers(
+        &self,
+        scope_id: Option<&str>,
+        skipped: &[DiscoveredMcpServer],
+    ) {
+        let Some(scope_id) = scope_id else { return };
+        if skipped.is_empty() {
+            return;
+        }
+        let mcp = self
+            .mcp_manager
+            .read()
+            .expect("mcp_manager poisoned")
+            .clone();
+        let Some(mcp) = mcp else { return };
+        for srv in skipped {
+            mcp.record_unsupported_runtime(scope_id, srv).await;
+        }
     }
 
     async fn fail_turn(&self, session_id: &str, msg: String) -> Result<StopReason> {
@@ -1651,7 +1695,7 @@ impl AgentRuntime for AgyRuntime {
                     .filter(|a| !a.is_empty())
                     .map(str::to_string)
                     .collect();
-                let scoped_mcp = self.collect_scoped_mcp_servers(&session_id);
+                let (mcp_scope_id, scoped_mcp) = self.collect_scoped_mcp_servers(&session_id);
                 let additional_dirs: Vec<String> = self
                     .additional_dirs(&session_id)
                     .into_iter()
@@ -1670,6 +1714,7 @@ impl AgentRuntime for AgyRuntime {
                         config,
                         &ext_cfg,
                         &boot_spec,
+                        mcp_scope_id.as_deref(),
                         &scoped_mcp,
                         &prepared.bridge_tools,
                         history,
@@ -1781,6 +1826,7 @@ impl AgyRuntime {
         config: &AgentRunConfig,
         ext_cfg: &ExternalAgentConfig,
         boot: &BootSpec,
+        mcp_scope_id: Option<&str>,
         scoped_mcp: &[DiscoveredMcpServer],
         bridge_tools: &[Arc<dyn Tool>],
         history: &[Message],
@@ -1866,7 +1912,10 @@ impl AgyRuntime {
             )
             .await?;
 
-            let mcp_servers = build_acp_mcp_servers(bridge.as_ref(), scoped_mcp);
+            let (mcp_servers, skipped_secret_servers) =
+                partition_acp_mcp_servers(bridge.as_ref(), scoped_mcp);
+            self.record_skipped_secret_servers(mcp_scope_id, &skipped_secret_servers)
+                .await;
             let mut meta = json!({"antigravity": {}});
             if bridge.is_some() {
                 // Load Ti's tools eagerly, so they're named `mcp_ti_<tool>` and always visible.
@@ -1938,6 +1987,7 @@ impl AgyRuntime {
         config: &AgentRunConfig,
         ext_cfg: &ExternalAgentConfig,
         boot: &BootSpec,
+        mcp_scope_id: Option<&str>,
         scoped_mcp: &[DiscoveredMcpServer],
         bridge_tools: &[Arc<dyn Tool>],
         history: &[Message],
@@ -1953,6 +2003,7 @@ impl AgyRuntime {
                     config,
                     ext_cfg,
                     boot,
+                    mcp_scope_id,
                     scoped_mcp,
                     bridge_tools,
                     history,
@@ -2194,6 +2245,74 @@ mod tests {
         let names: Vec<&str> = out.iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, vec!["plain"]);
         assert!(!serde_json::to_string(&out).unwrap().contains("{{secret:"));
+    }
+
+    #[tokio::test]
+    async fn skipped_secret_servers_surface_unsupported_runtime_on_snapshot() {
+        let dir = std::env::temp_dir().join(format!("agy-secret-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("AgySecretSpace").unwrap();
+        let sess = store
+            .create_session_with_target(&space.id, Some("agy-test".into()), AgentTarget::agy(None))
+            .unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+        store
+            .write_plugin_file(
+                &profile_id,
+                crate::session_store::PLUGIN_KIND_CUSTOM,
+                crate::mcp::MCP_CONFIG_FILENAME,
+                &json!({
+                    "mcpServers": {
+                        "plain": { "url": "https://a.example/mcp" },
+                        "secret-srv": {
+                            "url": "https://b.example/mcp",
+                            "headers": { "Authorization": "Bearer {{secret:gh.token}}" }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let mcp = crate::mcp::McpManager::new(store.clone());
+        let extensions = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
+        let runtime = AgyRuntime::new(
+            store.clone(),
+            Agent::new(extensions),
+            Arc::new(ExternalAgentConfig::default_agy),
+        );
+        runtime.set_mcp_manager(mcp.clone());
+
+        let (scope_id, discovered) = runtime.collect_scoped_mcp_servers(&sess.id);
+        let (acp_servers, skipped) = partition_acp_mcp_servers(None, &discovered);
+        assert_eq!(acp_servers.len(), 1);
+        assert_eq!(acp_servers[0]["name"], "plain");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "secret-srv");
+
+        runtime
+            .record_skipped_secret_servers(scope_id.as_deref(), &skipped)
+            .await;
+
+        let snaps = mcp
+            .scope_snapshots(&profile_id, &store.space_plugins_dir(&space.id))
+            .await;
+        let secret_snap = snaps.iter().find(|s| s.name == "secret-srv").unwrap();
+        assert!(
+            matches!(secret_snap.status, crate::mcp::McpServerStatus::Error(ref e) if e.contains("unsupported_runtime")),
+            "expected unsupported_runtime error status, got: {:?}",
+            secret_snap.status
+        );
+        let issue = secret_snap
+            .secret_issue
+            .as_ref()
+            .expect("secret_issue must be populated");
+        assert_eq!(issue.space_id, space.id);
+        assert_eq!(issue.name, "gh.token");
+        assert_eq!(issue.code, "unsupported_runtime");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -841,10 +841,58 @@ impl SecretValueStore for KeyringValueStore {
     }
 }
 
+/// Returned when the OS keyring was selected, but startup could not initialize its namespace
+/// (e.g. reading `mcp_secret_install_id()` failed). Fails closed with `keyring_unavailable`
+/// instead of silently falling back to `DbValueStore` (Design v3).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+struct UnavailableKeyringStore;
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl SecretValueStore for UnavailableKeyringStore {
+    fn kind(&self) -> ValueStoreKind {
+        ValueStoreKind::Keyring
+    }
+    fn get(&self, _space_id: &str, _name: &str) -> Result<Option<SecretValue>, SecretErrorCode> {
+        Err(SecretErrorCode::KeyringUnavailable)
+    }
+    fn set(&self, _space_id: &str, _name: &str, _value: &SecretValue) -> Result<(), SecretErrorCode> {
+        Err(SecretErrorCode::KeyringUnavailable)
+    }
+    fn delete(&self, _space_id: &str, _name: &str) -> Result<(), SecretErrorCode> {
+        Err(SecretErrorCode::KeyringUnavailable)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn keyring_or_unavailable(
+    install_id: Result<String, SecretError>,
+) -> Arc<dyn SecretValueStore> {
+    match install_id {
+        Ok(id) => {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                Arc::new(KeyringValueStore::new(id))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let _ = id;
+                Arc::new(UnavailableKeyringStore)
+            }
+        }
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "mcp secrets: could not read install id; refusing to fall back to DB store (keyring_unavailable)"
+            );
+            Arc::new(UnavailableKeyringStore)
+        }
+    }
+}
+
 /// Picks the value store. `HORSIE_SECRETS_STORE=db|keyring` wins; otherwise the OS keyring when
 /// `prefer_keyring` (the desktop app) and one is compiled in (macOS, Windows), else the DB
-/// (headless servers, Linux, test servers). A keyring *error* at runtime surfaces as
-/// `keyring_unavailable`: there is no silent fallback.
+/// (headless servers, Linux, test servers). A keyring *error* (including failing to read the
+/// install id on startup) surfaces as `keyring_unavailable`: there is no silent fallback.
 pub fn default_value_store(
     store: &Arc<SessionStore>,
     prefer_keyring: bool,
@@ -857,12 +905,7 @@ pub fn default_value_store(
     };
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if use_keyring {
-        match store.mcp_secret_install_id() {
-            Ok(install_id) => return Arc::new(KeyringValueStore::new(install_id)),
-            Err(err) => {
-                tracing::warn!(error = %err, "mcp secrets: could not read install id; using the DB store");
-            }
-        }
+        return keyring_or_unavailable(store.mcp_secret_install_id());
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if use_keyring {
@@ -1343,28 +1386,53 @@ impl SecretManager {
         if value.expose().contains('\0') {
             return Err(invalid("values must not contain NUL bytes"));
         }
+        // Snapshot any prior value in `self.values` so we can roll back if the subsequent
+        // SQLite metadata write fails.
+        let prior_value = self.values.get(space_id, name).ok().flatten();
         self.values
             .set(space_id, name, &value)
             .map_err(|code| SecretError::resolve(name, code))?;
-        let created = self.store.insert_mcp_secret_slot(space_id, name, "", actor)?;
-        let mut s = self.get_existing(space_id, name)?;
-        // A value kept earlier in a different store (e.g. the DB before the keyring) is removed,
-        // so no orphaned plaintext copy stays behind.
-        if let Some(previous) = s.value_store
+        let persist = (|| -> Result<(McpSecret, bool, Option<ValueStoreKind>), SecretError> {
+            let created = self.store.insert_mcp_secret_slot(space_id, name, "", actor)?;
+            let mut s = self.get_existing(space_id, name)?;
+            let previous_store = s.value_store;
+            s.source_kind = SecretSourceKind::Value;
+            s.source_set_at = Some(Utc::now().to_rfc3339());
+            s.command = None;
+            s.value_store = Some(self.values.kind());
+            s.inbox_suppressed = false;
+            s.last_status = "unknown".into();
+            s.last_error_code = None;
+            s.updated_at = Utc::now().to_rfc3339();
+            s.updated_by = actor.label();
+            self.store.save_mcp_secret(&s)?;
+            Ok((s, created, previous_store))
+        })();
+        let (s, created, previous_store) = match persist {
+            Ok(v) => v,
+            Err(err) => {
+                let rollback_res = match &prior_value {
+                    Some(prev) => self.values.set(space_id, name, prev),
+                    None => self.values.delete(space_id, name),
+                };
+                if let Err(code) = rollback_res {
+                    tracing::warn!(
+                        space_id,
+                        name,
+                        code = %code.as_code(),
+                        "mcp secrets: failed to roll back value store after SQLite write error"
+                    );
+                }
+                return Err(err);
+            }
+        };
+        // A value kept earlier in a different store (e.g. the DB before the keyring) is removed
+        // only after SQLite commits, so no orphaned plaintext copy stays behind.
+        if let Some(previous) = previous_store
             && previous != self.values.kind()
         {
             self.delete_stored_value(space_id, name, previous);
         }
-        s.source_kind = SecretSourceKind::Value;
-        s.source_set_at = Some(Utc::now().to_rfc3339());
-        s.command = None;
-        s.value_store = Some(self.values.kind());
-        s.inbox_suppressed = false;
-        s.last_status = "unknown".into();
-        s.last_error_code = None;
-        s.updated_at = Utc::now().to_rfc3339();
-        s.updated_by = actor.label();
-        self.store.save_mcp_secret(&s)?;
         self.invalidate(space_id, name);
         self.store.insert_mcp_secret_audit(
             space_id,
@@ -2340,5 +2408,128 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("argv"));
+    }
+
+    #[test]
+    fn keyring_install_id_failure_surfaces_keyring_unavailable_without_db_fallback() {
+        let store = keyring_or_unavailable(Err(SecretError::Storage(
+            horsie_core::AgentError::Storage("install id read failed".into()),
+        )));
+        assert_eq!(store.kind(), ValueStoreKind::Keyring);
+        assert_eq!(
+            store.get("sp-1", "tok").unwrap_err(),
+            SecretErrorCode::KeyringUnavailable
+        );
+        assert_eq!(
+            store
+                .set("sp-1", "tok", &SecretValue::new("secret-value-1234"))
+                .unwrap_err(),
+            SecretErrorCode::KeyringUnavailable
+        );
+        assert_eq!(
+            store.delete("sp-1", "tok").unwrap_err(),
+            SecretErrorCode::KeyringUnavailable
+        );
+    }
+
+    #[test]
+    fn set_value_rolls_back_value_store_when_sqlite_write_fails() {
+        #[derive(Default)]
+        struct MemValueStore {
+            map: StdMutex<BTreeMap<(String, String), String>>,
+        }
+        impl SecretValueStore for MemValueStore {
+            fn kind(&self) -> ValueStoreKind {
+                ValueStoreKind::Keyring
+            }
+            fn get(
+                &self,
+                space_id: &str,
+                name: &str,
+            ) -> Result<Option<SecretValue>, SecretErrorCode> {
+                Ok(self
+                    .map
+                    .lock()
+                    .unwrap()
+                    .get(&(space_id.to_string(), name.to_string()))
+                    .cloned()
+                    .map(SecretValue::new))
+            }
+            fn set(
+                &self,
+                space_id: &str,
+                name: &str,
+                value: &SecretValue,
+            ) -> Result<(), SecretErrorCode> {
+                self.map
+                    .lock()
+                    .unwrap()
+                    .insert((space_id.to_string(), name.to_string()), value.expose().to_string());
+                Ok(())
+            }
+            fn delete(&self, space_id: &str, name: &str) -> Result<(), SecretErrorCode> {
+                self.map
+                    .lock()
+                    .unwrap()
+                    .remove(&(space_id.to_string(), name.to_string()));
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("mcp-secret-rb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir).unwrap();
+        let space = store.create_space("RollbackSpace").unwrap();
+        let values = Arc::new(MemValueStore::default());
+        let mgr = SecretManager::new(store.clone(), values.clone());
+        let db_path = dir.join("horsie.db");
+
+        // Case 1: New secret — SQLite INSERT fails, so value store must be rolled back to None.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_insert BEFORE INSERT ON mcp_secrets \
+                 BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(
+            mgr.set_value(&space.id, "rb.new", SecretValue::new("new-secret-value-1"), &user())
+                .is_err()
+        );
+        assert!(values.get(&space.id, "rb.new").unwrap().is_none());
+
+        // Remove the insert trigger and save an initial value.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_insert;").unwrap();
+        }
+        mgr.set_value(&space.id, "rb.upd", SecretValue::new("initial-secret-val"), &user())
+            .unwrap();
+        assert_eq!(
+            values.get(&space.id, "rb.upd").unwrap().unwrap().expose(),
+            "initial-secret-val"
+        );
+
+        // Case 2: Updating an existing secret — SQLite UPDATE fails, so value store must roll
+        // back to the previous value.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_update BEFORE UPDATE ON mcp_secrets \
+                 BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(
+            mgr.set_value(&space.id, "rb.upd", SecretValue::new("updated-secret-val"), &user())
+                .is_err()
+        );
+        assert_eq!(
+            values.get(&space.id, "rb.upd").unwrap().unwrap().expose(),
+            "initial-secret-val"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

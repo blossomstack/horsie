@@ -5,6 +5,7 @@ import type { McpSecret } from "../api/secrets";
 import { parseInboxDeepLink, linkButtonLabel } from "../features/inbox/inboxUtils";
 import { parseSafeLinkTarget } from "../features/pages/pageUtils";
 import { SecretIssueNotice } from "../features/settings/SecretIssueNotice";
+import { buildCommandRequest, formatReferenceScope } from "../features/settings/SecretsTab";
 import { SettingsView } from "../features/settings/SettingsView";
 import {
   AppStoreProvider,
@@ -107,7 +108,20 @@ function makeFetch(requests: Req[]) {
     if (path === "/api/v1/spaces") {
       return json({ spaces: [space("__root__", "Horsie", true), space("sp-a", "Alpha")] });
     }
-    if (path === "/api/v1/bots") return json({ bots: [] });
+    if (path === "/api/v1/bots") {
+      return json({
+        bots: [
+          {
+            id: "bot-9",
+            spaceId: "sp-a",
+            name: "Alpha Bot",
+            sessionId: "sess-bot-9",
+            thinkingLevel: "Medium",
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+      });
+    }
     if (path.startsWith("/api/v1/sessions")) return json({ sessions: [] });
     if (path.startsWith("/api/v1/user-inbox")) return json({ openCount: 0, items: [] });
     if (path === "/api/v1/settings") {
@@ -322,8 +336,10 @@ describe("Settings → Secrets", () => {
     fireEvent.click(within(editor).getByRole("button", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog");
     const refs = within(dialog).getByTestId("secret-delete-refs");
-    expect(refs).toHaveTextContent("github");
-    expect(refs).toHaveTextContent("github-bot");
+    expect(refs).toHaveTextContent("github (space)");
+    expect(refs).toHaveTextContent("github-bot (bot Alpha Bot)");
+    expect(refs).not.toHaveTextContent("space:sp-a");
+    expect(refs).not.toHaveTextContent("bot:bot-9");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() =>
       expect(requests).toContainEqual({
@@ -414,5 +430,30 @@ describe("Settings → Secrets", () => {
       secretSpaceId: "sp-a",
       secretName: "notes.key",
     });
+  });
+
+  it("enforces the server 86400 max on Cache TTL validation", () => {
+    expect(
+      buildCommandRequest({
+        argv: "/usr/bin/op\nread",
+        env: [],
+        timeoutSecs: "10",
+        ttlSecs: "86400",
+      }).ttlSecs,
+    ).toBe(86400);
+    expect(() =>
+      buildCommandRequest({
+        argv: "/usr/bin/op\nread",
+        env: [],
+        timeoutSecs: "10",
+        ttlSecs: "86401",
+      }),
+    ).toThrow(/86400/);
+  });
+
+  it("formats friendly reference scope labels", () => {
+    expect(formatReferenceScope("space:sp-a")).toBe("space");
+    expect(formatReferenceScope("bot:bot-9", { id: "bot-9", name: "Alpha Bot" })).toBe("bot Alpha Bot");
+    expect(formatReferenceScope("bot:bot-other", { id: "bot-9", name: "Alpha Bot" })).toBe("bot bot-other");
   });
 });

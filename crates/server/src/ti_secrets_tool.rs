@@ -783,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn only_set_command_requires_confirmation() {
+    fn set_command_and_widening_upsert_require_confirmation() {
         let dir = temp_dir("confirm-gate");
         let store = SessionStore::open(&dir).unwrap();
         let tool = TiSecretsTool::new(admin_ctx(&store));
