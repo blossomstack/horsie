@@ -12,10 +12,12 @@ use horsie_api::voice_lexicon::{
 use horsie_core::{ContentBlock, IssueStatus, Message, Role};
 use horsie_server::start_embedded_server;
 use horsie_server::voice_lexicon::{
-    ExtractedTerm, ExtractionDocument, LexiconExtractor, SourceKind, V1LexiconExtractor,
-    VoiceLexiconService, VoiceLexiconStore, compute_term_score, latin_shape_boost,
-    strip_code_blocks_and_urls,
+    ExtractedTerm, ExtractionDocument, GLOBAL_SCOPE, LexiconCursor, LexiconExtractor, LexiconQuery,
+    MAX_STORED_CONFUSIONS, SourceKind, TermDelta, V1LexiconExtractor, VoiceLexiconService,
+    VoiceLexiconStore, build_lexicon_response, compute_term_score, latin_shape_boost,
+    looks_like_secret, run_incremental_pass, strip_code_blocks_and_urls,
 };
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +69,26 @@ async fn send_req(
         .await
         .expect("read body");
     (status, bytes.to_vec())
+}
+
+async fn wait_for_lexicon<F>(router: &Router, uri: &str, mut pred: F) -> VoiceLexiconResponse
+where
+    F: FnMut(&VoiceLexiconResponse) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (status, body) = send_req(router, Method::GET, uri, Some(TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: VoiceLexiconResponse = serde_json::from_slice(&body).unwrap();
+        if pred(&resp) {
+            return resp;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for lexicon condition; last response: {resp:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[test]
@@ -149,14 +171,254 @@ We also need TinyASR and voice_lexicon to support phonetic correction and phonet
 }
 
 #[test]
-fn recency_decay_favors_recent_terms_over_stale_ones() {
+fn v1_extractor_rejects_secrets_api_keys_jwts_and_high_entropy_tokens() {
     let now = Utc::now();
-    let recent = (now - ChronoDuration::hours(1)).to_rfc3339();
-    let stale = (now - ChronoDuration::days(60)).to_rfc3339();
+    // Synthetic secret-shaped strings assembled at runtime (not real credentials).
+    let synthetic_ghp = format!("{}{}", "ghp_", "SyntheticToken1234567890AbCdEfGhIj");
+    let synthetic_gho = format!("{}{}", "gho_", "AnotherFakeOAuthToken9876543210XyZ");
+    let synthetic_pat = format!("{}{}", "github_pat_", "11AAAAA00_FakePersonalAccessToken99999");
+    let synthetic_sk = format!("{}{}", "sk-proj-", "FakeOpenAiKey9a8b7c6d5e4f3g2h1i0j");
+    let synthetic_ant = format!("{}{}", "sk-ant-api03-", "FakeAnthropicKey1234567890abcdef");
+    let synthetic_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let synthetic_gcp = format!("{}{}", "AIza", "SyFakeGoogleApiKey1234567890abcdef");
+    let synthetic_slack = format!("{}{}", "xoxb-", "1234567890-1234567890-FakeSlackBotToken");
+    let synthetic_jwt_hdr = format!("{}{}", "eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+    let synthetic_jwt = format!(
+        "{synthetic_jwt_hdr}.{}.{}",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3QifQ",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    );
+    let synthetic_bearer = "MySecretBearerValue9876543210XYZ";
+    let synthetic_entropy = "a9K2mP8qR4vX7zB1cN6wL3jF5hT0";
 
-    let s_recent = compute_term_score(3.0, 2, 100, 1.5, 1.0, &recent, now);
-    let s_stale = compute_term_score(3.0, 2, 100, 1.5, 1.0, &stale, now);
+    let text = format!(
+        "Keep TinyASR and voice_lexicon and #HorsieDev/265, but drop \
+         `{synthetic_ghp}` {synthetic_gho} {synthetic_pat} `{synthetic_sk}` {synthetic_ant} \
+         {synthetic_aws} {synthetic_gcp} {synthetic_slack} {synthetic_jwt} \
+         Bearer {synthetic_bearer} {synthetic_entropy}."
+    );
+
+    let extractor = V1LexiconExtractor;
+    let terms = extractor.extract_batch(&[ExtractionDocument {
+        text,
+        timestamp: now,
+        source_kind: SourceKind::Message,
+        weight: 1.5,
+    }]);
+
+    let norms: std::collections::HashSet<&str> =
+        terms.iter().map(|t| t.norm_term.as_str()).collect();
+
+    // Legitimate identifiers must survive.
+    assert!(norms.contains("tinyasr"));
+    assert!(norms.contains("voice_lexicon"));
+    assert!(norms.contains("#horsiedev/265"));
+
+    // None of the secret-shaped tokens or JWT segments may appear anywhere in extracted terms.
+    for secret in [
+        synthetic_ghp.as_str(),
+        synthetic_gho.as_str(),
+        synthetic_pat.as_str(),
+        synthetic_sk.as_str(),
+        synthetic_ant.as_str(),
+        synthetic_aws.as_str(),
+        synthetic_gcp.as_str(),
+        synthetic_slack.as_str(),
+        synthetic_bearer,
+        synthetic_entropy,
+        synthetic_jwt_hdr.as_str(),
+    ] {
+        let lower = secret.to_ascii_lowercase();
+        assert!(
+            !terms.iter().any(|t| t.norm_term.contains(&lower)),
+            "secret token leaked into lexicon: {secret}"
+        );
+    }
+
+    assert!(looks_like_secret(&synthetic_ghp));
+    assert!(looks_like_secret(&synthetic_sk));
+    assert!(looks_like_secret(&synthetic_aws));
+    assert!(looks_like_secret(synthetic_entropy));
+    assert!(!looks_like_secret("TinyASR"));
+    assert!(!looks_like_secret("voice_lexicon"));
+    assert!(!looks_like_secret("BrandNewSessionTerm"));
+}
+
+#[test]
+fn recency_decay_favors_recent_terms_over_stale_ones_at_query_time() {
+    let now = Utc::now();
+    let recent = now - ChronoDuration::hours(1);
+    let stale = now - ChronoDuration::days(90);
+
+    let s_recent = compute_term_score(3.0, 2, 100, 1.5, 1.0, &recent.to_rfc3339(), now);
+    let s_stale = compute_term_score(3.0, 2, 100, 1.5, 1.0, &stale.to_rfc3339(), now);
     assert!(s_recent > s_stale * 4.0);
+
+    // Verify untouched old terms in SQLite naturally decay below fresher terms at query time.
+    let dir = TempDir::new("voice-lexicon-query-decay");
+    let session_store = horsie_extensions::SessionStore::open(&dir.0).expect("open session store");
+    let lexicon_store = VoiceLexiconStore::open_in_data_dir(&dir.0).expect("open lexicon store");
+    lexicon_store.set_enabled(true).unwrap();
+
+    // Seed old term first as if it was indexed 90 days ago (so its persisted score was high when written).
+    lexicon_store
+        .apply_incremental_batch(
+            "v1",
+            10,
+            &[TermDelta {
+                scope: GLOBAL_SCOPE.to_string(),
+                norm_term: "ancientterm".to_string(),
+                display_term: "AncientTerm".to_string(),
+                tf_delta: 6.0,
+                df_delta: 2,
+                shape_boost: 1.9,
+                pmi_boost: 1.0,
+                last_seen_at: stale,
+                source_kind: "message",
+            }],
+            &LexiconCursor::default(),
+            stale,
+        )
+        .unwrap();
+
+    // Seed a fresh term today with lower raw TF; the ancient term is NOT touched in this batch.
+    lexicon_store
+        .apply_incremental_batch(
+            "v1",
+            1,
+            &[TermDelta {
+                scope: GLOBAL_SCOPE.to_string(),
+                norm_term: "freshterm".to_string(),
+                display_term: "FreshTerm".to_string(),
+                tf_delta: 3.0,
+                df_delta: 1,
+                shape_boost: 1.9,
+                pmi_boost: 1.0,
+                last_seen_at: now,
+                source_kind: "message",
+            }],
+            &LexiconCursor::default(),
+            now,
+        )
+        .unwrap();
+
+    let resp = build_lexicon_response(
+        &session_store,
+        &lexicon_store,
+        &V1LexiconExtractor,
+        &LexiconQuery::default(),
+    )
+    .unwrap();
+    let fresh_idx = resp
+        .terms
+        .iter()
+        .position(|t| t.term == "FreshTerm")
+        .expect("FreshTerm present");
+    let ancient_idx = resp
+        .terms
+        .iter()
+        .position(|t| t.term == "AncientTerm")
+        .expect("AncientTerm present");
+    assert!(
+        fresh_idx < ancient_idx,
+        "expected FreshTerm to outrank untouched 90-day-old AncientTerm at query time: {:?}",
+        resp.terms
+    );
+}
+
+#[test]
+fn confusion_cap_saturation_never_returns_500_or_exceeds_limit() {
+    let store = VoiceLexiconStore::open_in_memory().expect("open in-memory store");
+    store.set_enabled(true).unwrap();
+
+    // Saturate all 1,000 slots with count = 2.
+    for i in 0..MAX_STORED_CONFUSIONS {
+        let heard = format!("heard_{i}");
+        let intended = format!("Intended_{i}");
+        let r1 = store.record_confusion(&heard, &intended, None).unwrap();
+        assert_eq!(r1.count, 1);
+        let r2 = store.record_confusion(&heard, &intended, None).unwrap();
+        assert_eq!(r2.count, 2);
+    }
+    assert_eq!(store.counts().unwrap().1 as usize, MAX_STORED_CONFUSIONS);
+
+    // Inserting a 1,001st brand-new confusion (count = 1) must succeed cleanly and preserve cap.
+    let newest = store
+        .record_confusion("brand new heard", "BrandNewIntended", None)
+        .expect("must not fail with QueryReturnedNoRows at cap");
+    assert_eq!(newest.count, 1);
+    assert_eq!(newest.intended, "BrandNewIntended");
+    assert_eq!(store.counts().unwrap().1 as usize, MAX_STORED_CONFUSIONS);
+}
+
+#[test]
+fn incremental_pass_survives_invalid_utf8_and_vanished_jsonl_without_wedging() {
+    let dir = TempDir::new("voice-lexicon-utf8");
+    let session_store = horsie_extensions::SessionStore::open(&dir.0).expect("open session store");
+    let lexicon_store = VoiceLexiconStore::open_in_data_dir(&dir.0).expect("open lexicon store");
+    lexicon_store.set_enabled(true).unwrap();
+
+    let space = session_store.create_space("ResilienceSpace").unwrap();
+    let sess_corrupt = session_store
+        .create_session_in_space(
+            &space.id,
+            Some("Corrupt UTF-8 session".to_string()),
+            "anthropic",
+            "claude",
+        )
+        .unwrap();
+    let sess_vanished = session_store
+        .create_session_in_space(
+            &space.id,
+            Some("Vanished session".to_string()),
+            "anthropic",
+            "claude",
+        )
+        .unwrap();
+
+    // Remove the second session's JSONL file to simulate a file vanishing mid-pass.
+    let _ = std::fs::remove_file(&sess_vanished.jsonl_path);
+
+    // Write valid message, then raw invalid UTF-8 bytes, then another valid message.
+    session_store
+        .append_message(
+            &sess_corrupt.id,
+            &Message::user_text("BeforeCorruptToken appears first."),
+        )
+        .unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sess_corrupt.jsonl_path)
+            .unwrap();
+        f.write_all(b"\xff\xfe not valid utf8 json line\n").unwrap();
+    }
+    session_store
+        .append_message(
+            &sess_corrupt.id,
+            &Message::user_text("AfterCorruptToken appears after bad utf8."),
+        )
+        .unwrap();
+
+    // First pass must succeed and extract both valid messages without wedging.
+    let snap = run_incremental_pass(&session_store, &lexicon_store, &V1LexiconExtractor)
+        .expect("pass must survive invalid UTF-8 and vanished file");
+    assert!(snap.cursor.sessions.contains_key(&sess_corrupt.id));
+    let terms = lexicon_store.list_top_terms(GLOBAL_SCOPE, 100).unwrap();
+    assert!(terms.iter().any(|t| t.display_term == "BeforeCorruptToken"));
+    assert!(terms.iter().any(|t| t.display_term == "AfterCorruptToken"));
+
+    // Subsequent message appended after the corrupt line must still be picked up incrementally.
+    session_store
+        .append_message(
+            &sess_corrupt.id,
+            &Message::user_text("NextIncrementalToken arrives cleanly."),
+        )
+        .unwrap();
+    run_incremental_pass(&session_store, &lexicon_store, &V1LexiconExtractor)
+        .expect("second pass must advance cursor cleanly");
+    let terms2 = lexicon_store.list_top_terms(GLOBAL_SCOPE, 100).unwrap();
+    assert!(terms2.iter().any(|t| t.display_term == "NextIncrementalToken"));
 }
 
 #[tokio::test]
@@ -223,7 +485,7 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
     let router = handle.router();
     let store = handle.state.store.clone();
 
-    // Enable on an empty DB first to verify empty-DB handling.
+    // Enable on an empty DB first to verify empty-DB handling (non-blocking PATCH).
     let enable_body = serde_json::to_string(&UpdateVoiceLexiconSettingsRequest::new(true)).unwrap();
     let (status, body) = send_req(
         &router,
@@ -236,7 +498,13 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
     assert_eq!(status, StatusCode::OK);
     let settings_resp: VoiceLexiconSettingsResponse = serde_json::from_slice(&body).unwrap();
     assert!(settings_resp.enabled);
-    assert!(settings_resp.updated_at.is_some());
+
+    // Wait for async initial pass on empty DB to record `updated_at`.
+    let empty_lex = wait_for_lexicon(&router, "/api/v1/voice/lexicon", |r| {
+        r.enabled && r.updated_at.is_some()
+    })
+    .await;
+    assert!(empty_lex.updated_at.is_some());
 
     // Seed two spaces, an issue, and two sessions with messages.
     let space_a = store.create_space("VoiceSpace").expect("create space A");
@@ -284,8 +552,8 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
         )
         .expect("append msg 2");
 
-    // Re-trigger immediate incremental pass via PATCH enabled=true.
-    let (status, body) = send_req(
+    // Re-trigger async immediate incremental pass via PATCH enabled=true.
+    let (status, _) = send_req(
         &router,
         Method::PATCH,
         "/api/v1/voice/lexicon/settings",
@@ -294,8 +562,7 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let settings_resp: VoiceLexiconSettingsResponse = serde_json::from_slice(&body).unwrap();
-    assert!(settings_resp.term_count > 0);
+    wait_for_lexicon(&router, "/api/v1/voice/lexicon", |r| r.term_count > 0).await;
 
     // Append a brand-new message to sess_a AFTER the first pass to verify incremental cursor!
     store
@@ -340,7 +607,7 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
     assert!(!lex.hotwords.iter().any(|h| h.contains("hidden_code_tok")));
     assert!(!lex.hotwords.iter().any(|h| h.contains("nope_url")));
 
-    // Run another incremental pass and verify BrandNewSessionTerm is now persisted via cursor advance.
+    // Trigger another incremental pass and verify BrandNewSessionTerm is persisted via cursor advance.
     let (status, _) = send_req(
         &router,
         Method::PATCH,
@@ -350,25 +617,31 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, body) = send_req(
+    wait_for_lexicon(
         &router,
-        Method::GET,
         &format!("/api/v1/voice/lexicon?space_id={}&max_terms=200", space_a.id),
-        Some(TOKEN),
-        None,
+        |r| r.terms.iter().any(|t| t.term == "BrandNewSessionTerm"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let lex_after: VoiceLexiconResponse = serde_json::from_slice(&body).unwrap();
-    assert!(
-        lex_after
-            .terms
-            .iter()
-            .any(|t| t.term == "BrandNewSessionTerm"),
-        "expected incremental pass to persist new session message term"
-    );
 
-    // Record confusions & test validation.
+    // Unknown space_id in POST /api/v1/voice/confusions must return 404 Not Found.
+    let unknown_space_req = serde_json::to_string(&RecordVoiceConfusionRequest::new(
+        "tiny acer".to_string(),
+        "TinyASR".to_string(),
+        Some("nonexistent-space-id".to_string()),
+    ))
+    .unwrap();
+    let (status, _) = send_req(
+        &router,
+        Method::POST,
+        "/api/v1/voice/confusions",
+        Some(TOKEN),
+        Some(unknown_space_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Record valid confusion & test increment.
     let conf_req = serde_json::to_string(&RecordVoiceConfusionRequest::new(
         "tiny acer".to_string(),
         "TinyASR".to_string(),
@@ -475,7 +748,7 @@ async fn voice_lexicon_end_to_end_incremental_ranking_confusions_and_reset() {
 }
 
 #[tokio::test]
-async fn voice_lexicon_worker_lifecycle_and_pluggable_extractor() {
+async fn voice_lexicon_worker_lifecycle_pluggable_extractor_and_concurrent_toggles() {
     struct StubExtractor;
     impl LexiconExtractor for StubExtractor {
         fn version(&self) -> &'static str {
@@ -517,18 +790,42 @@ async fn voice_lexicon_worker_lifecycle_and_pluggable_extractor() {
     // Seed a space so the extractor gets at least one document.
     session_store.create_space("PluginSpace").expect("create space");
 
-    // Enabling starts the worker and runs the custom extractor immediately.
+    // Enabling starts the worker and asynchronously triggers the custom extractor.
     let res = svc.set_enabled(true).await.expect("enable");
     assert!(res.enabled);
     assert!(svc.is_worker_running().await);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let top = lexicon_store.list_top_terms("global", 10).unwrap();
+        if top.iter().any(|t| t.display_term == "CustomPluginTerm") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for async pass");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(lexicon_store.get_state().unwrap().extractor_version, "stub-v2");
 
-    let top = lexicon_store.list_top_terms("global", 10).unwrap();
-    assert!(top.iter().any(|t| t.display_term == "CustomPluginTerm"));
+    // Concurrent enable/disable + ensure_worker_running calls must never leave a worker
+    // running once disabled.
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let s = Arc::clone(&svc);
+        handles.push(tokio::spawn(async move {
+            let _ = s.set_enabled(i % 2 == 0).await;
+            s.ensure_worker_running(false).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
 
-    // Disabling stops the worker cleanly.
     let res = svc.set_enabled(false).await.expect("disable");
     assert!(!res.enabled);
+    assert!(!svc.is_worker_running().await);
+
+    // A subsequent ensure_worker_running while disabled must remain a no-op.
+    svc.ensure_worker_running(false).await;
     assert!(!svc.is_worker_running().await);
 
     shutdown.cancel();

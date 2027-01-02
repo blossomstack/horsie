@@ -9,11 +9,11 @@ pub mod storage;
 
 pub use analyzer::{
     DEFAULT_MAX_HOTWORDS, DEFAULT_MAX_TERMS, LexiconQuery, MAX_ALLOWED_HOTWORDS, MAX_ALLOWED_TERMS,
-    build_lexicon_response, run_incremental_pass,
+    MAX_BYTES_PER_PASS, MAX_DOCS_PER_PASS, build_lexicon_response, run_incremental_pass,
 };
 pub use extractor::{
     ExtractedTerm, ExtractionDocument, LexiconExtractor, SourceKind, V1LexiconExtractor,
-    latin_shape_boost, strip_code_blocks_and_urls,
+    latin_shape_boost, looks_like_secret, strip_code_blocks_and_urls,
 };
 pub use storage::{
     GLOBAL_SCOPE, LexiconCursor, LexiconStateSnapshot, MAX_CONFUSION_TEXT_BYTES,
@@ -30,7 +30,7 @@ use horsie_extensions::SessionStore;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +39,7 @@ pub const DEFAULT_ANALYZE_INTERVAL: Duration = Duration::from_secs(60);
 
 struct WorkerHandle {
     cancel: CancellationToken,
+    wake: Arc<Notify>,
     join: JoinHandle<()>,
 }
 
@@ -94,7 +95,7 @@ impl VoiceLexiconService {
             worker: AsyncMutex::new(None),
         });
         service.maybe_spawn_worker_sync();
-        Ok::<_, horsie_core::AgentError>(service).unwrap()
+        service
     }
 
     pub fn store(&self) -> &Arc<VoiceLexiconStore> {
@@ -115,33 +116,45 @@ impl VoiceLexiconService {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let svc = Arc::clone(self);
             handle.spawn(async move {
-                svc.ensure_worker_running().await;
+                svc.ensure_worker_running(false).await;
             });
         }
     }
 
-    /// Ensures the background worker is running if and only if `enabled == true`.
-    pub async fn ensure_worker_running(self: &Arc<Self>) {
-        if !self.lexicon_store.is_enabled().unwrap_or(false) {
-            return;
+    /// Spawns the background worker while the caller ALREADY holds `self.worker` lock.
+    /// Re-verifies `enabled` under the lock to eliminate TOCTOU races with `set_enabled(false)`.
+    fn spawn_worker_locked(
+        &self,
+        guard: &mut Option<WorkerHandle>,
+        trigger_immediate_pass: bool,
+    ) {
+        if let Some(existing) = guard.as_ref() {
+            if !existing.join.is_finished() {
+                if trigger_immediate_pass {
+                    existing.wake.notify_one();
+                }
+                return;
+            }
         }
-        let mut guard = self.worker.lock().await;
-        if guard.as_ref().is_some_and(|w| !w.join.is_finished()) {
-            return;
-        }
+
         let cancel = self.server_shutdown.child_token();
         let worker_cancel = cancel.clone();
+        let wake = Arc::new(Notify::new());
+        let worker_wake = Arc::clone(&wake);
         let session_store = Arc::clone(&self.session_store);
         let lexicon_store = Arc::clone(&self.lexicon_store);
         let extractor = Arc::clone(&self.extractor);
         let analyze_lock = Arc::clone(&self.analyze_lock);
         let poll_interval = self.poll_interval;
 
+        if trigger_immediate_pass {
+            wake.notify_one();
+        }
+
         let join = tokio::spawn(async move {
             let mut interval = tokio::time::interval(poll_interval);
-            // Skip immediate first tick since enabling triggers an explicit immediate pass;
-            // on server restart with enabled=true, wait one tick or run right away after 1s.
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first interval tick; explicit wake handles immediate runs.
             interval.tick().await;
             loop {
                 tokio::select! {
@@ -149,46 +162,58 @@ impl VoiceLexiconService {
                         tracing::debug!("voice_lexicon background worker stopped");
                         break;
                     }
-                    _ = interval.tick() => {
-                        let _pass_guard = analyze_lock.lock().await;
-                        let ss = Arc::clone(&session_store);
-                        let ls = Arc::clone(&lexicon_store);
-                        let ex = Arc::clone(&extractor);
-                        let res = tokio::task::spawn_blocking(move || {
-                            run_incremental_pass(&ss, &ls, ex.as_ref())
-                        })
-                        .await;
-                        match res {
-                            Ok(Ok(snapshot)) => {
-                                if !snapshot.enabled {
-                                    break;
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(error = %err, "voice_lexicon background pass failed");
-                            }
-                            Err(join_err) => {
-                                tracing::warn!(error = %join_err, "voice_lexicon background pass panicked");
-                            }
+                    _ = worker_wake.notified() => {}
+                    _ = interval.tick() => {}
+                }
+
+                if worker_cancel.is_cancelled() {
+                    break;
+                }
+
+                let _pass_guard = analyze_lock.lock().await;
+                if worker_cancel.is_cancelled() {
+                    break;
+                }
+                let ss = Arc::clone(&session_store);
+                let ls = Arc::clone(&lexicon_store);
+                let ex = Arc::clone(&extractor);
+                let res = tokio::task::spawn_blocking(move || {
+                    run_incremental_pass(&ss, &ls, ex.as_ref())
+                })
+                .await;
+                match res {
+                    Ok(Ok(snapshot)) => {
+                        if !snapshot.enabled {
+                            break;
                         }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "voice_lexicon background pass failed");
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(error = %join_err, "voice_lexicon background pass panicked");
                     }
                 }
             }
         });
 
-        *guard = Some(WorkerHandle { cancel, join });
+        *guard = Some(WorkerHandle { cancel, wake, join });
     }
 
-    /// Stops the background worker if currently running.
-    pub async fn stop_worker(&self) {
-        let prev = {
-            let mut guard = self.worker.lock().await;
-            guard.take()
-        };
-        if let Some(handle) = prev {
-            handle.cancel.cancel();
-            let _ = handle.join.await;
+    /// Ensures the background worker is running if and only if `enabled == true`.
+    /// Checks `is_enabled()` while holding `self.worker` lock to prevent TOCTOU races.
+    pub async fn ensure_worker_running(self: &Arc<Self>, trigger_immediate_pass: bool) {
+        let mut guard = self.worker.lock().await;
+        let ls = Arc::clone(&self.lexicon_store);
+        let enabled = tokio::task::spawn_blocking(move || ls.is_enabled())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+        if !enabled {
+            return;
         }
+        self.spawn_worker_locked(&mut guard, trigger_immediate_pass);
     }
 
     /// Runs a single incremental analysis pass immediately (serialized via `analyze_lock`).
@@ -204,31 +229,42 @@ impl VoiceLexiconService {
 
     /// Toggles `voice_lexicon` enabled state.
     ///
-    /// Enabling starts the background worker and immediately runs an incremental pass;
-    /// disabling stops the background worker cleanly without wiping stored data.
+    /// Serialized under `self.worker` lock so concurrent enable/disable calls can never
+    /// leave a background worker running while disabled.
+    ///
+    /// Enabling starts the background worker and triggers an asynchronous immediate
+    /// incremental pass without blocking the HTTP response; disabling stops the worker
+    /// cleanly without wiping stored data.
     pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<VoiceLexiconSettingsResponse> {
-        let mut state = self.lexicon_store.set_enabled(enabled)?;
+        let mut guard = self.worker.lock().await;
+        let ls = Arc::clone(&self.lexicon_store);
+        let (state, counts) = tokio::task::spawn_blocking(move || {
+            let state = ls.set_enabled(enabled)?;
+            let counts = ls.counts()?;
+            Ok::<_, horsie_core::AgentError>((state, counts))
+        })
+        .await
+        .map_err(|e| horsie_core::AgentError::Storage(format!("voice_lexicon join error: {e}")))??;
+
         if enabled {
-            self.ensure_worker_running().await;
-            state = self.run_pass_now().await?;
-        } else {
-            self.stop_worker().await;
+            self.spawn_worker_locked(&mut guard, true);
+        } else if let Some(handle) = guard.take() {
+            handle.cancel.cancel();
+            let _ = handle.join.await;
         }
-        let (term_count, confusion_count) = self.lexicon_store.counts()?;
+
         Ok(VoiceLexiconSettingsResponse::new(
             state.enabled,
             state.updated_at,
-            term_count,
-            confusion_count,
+            counts.0,
+            counts.1,
         ))
     }
 
     /// Builds the `GET /api/v1/voice/lexicon` response.
     pub async fn get_lexicon(self: &Arc<Self>, query: LexiconQuery) -> Result<VoiceLexiconResponse> {
-        // If enabled (e.g. after server restart in a sync constructor), ensure worker is live.
-        if self.lexicon_store.is_enabled()? {
-            self.ensure_worker_running().await;
-        }
+        // Ensure worker is live if enabled (serialized under worker lock to avoid TOCTOU).
+        self.ensure_worker_running(false).await;
         let ss = Arc::clone(&self.session_store);
         let ls = Arc::clone(&self.lexicon_store);
         let ex = Arc::clone(&self.extractor);
@@ -238,22 +274,55 @@ impl VoiceLexiconService {
     }
 
     /// Records or increments a user confusion pair (`POST /api/v1/voice/confusions`).
-    pub fn record_confusion(
+    ///
+    /// Validates `space_id` existence against `SessionStore` when provided, and runs
+    /// SQLite I/O inside `spawn_blocking`.
+    pub async fn record_confusion(
         &self,
-        heard: &str,
-        intended: &str,
-        space_id: Option<&str>,
+        heard: String,
+        intended: String,
+        space_id: Option<String>,
     ) -> std::result::Result<VoiceConfusion, VoiceLexiconError> {
-        let rec = self
-            .lexicon_store
-            .record_confusion(heard, intended, space_id)?;
-        Ok(VoiceConfusion::new(rec.heard, rec.intended, rec.count))
+        let ss = Arc::clone(&self.session_store);
+        let ls = Arc::clone(&self.lexicon_store);
+        tokio::task::spawn_blocking(move || {
+            if !ls.is_enabled()? {
+                return Err(VoiceLexiconError::Disabled);
+            }
+            let trimmed_space = space_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(sid) = trimmed_space {
+                if sid.len() > 128 || sid.chars().any(|c| c.is_control()) {
+                    return Err(VoiceLexiconError::Invalid("invalid space_id".to_string()));
+                }
+                if ss.get_space(sid)?.is_none() {
+                    return Err(VoiceLexiconError::NotFound(format!(
+                        "space '{sid}' not found"
+                    )));
+                }
+            }
+
+            let rec = ls.record_confusion(&heard, &intended, trimmed_space)?;
+            Ok(VoiceConfusion::new(rec.heard, rec.intended, rec.count))
+        })
+        .await
+        .map_err(|e| {
+            VoiceLexiconError::Storage(horsie_core::AgentError::Storage(format!(
+                "voice_lexicon join error: {e}"
+            )))
+        })?
     }
 
     /// Wipes all derived terms and confusions and resets the incremental cursor.
     pub async fn reset(&self) -> Result<()> {
         let _pass_guard = self.analyze_lock.lock().await;
-        self.lexicon_store.reset_all()?;
+        let ls = Arc::clone(&self.lexicon_store);
+        tokio::task::spawn_blocking(move || ls.reset_all())
+            .await
+            .map_err(|e| horsie_core::AgentError::Storage(format!("voice_lexicon join error: {e}")))??;
         Ok(())
     }
 }

@@ -32,6 +32,7 @@ fn map_lexicon_error(err: VoiceLexiconError) -> ServerError {
     match err {
         VoiceLexiconError::Disabled => ServerError::conflict(err.to_string()),
         VoiceLexiconError::Invalid(msg) => ServerError::bad_request(msg),
+        VoiceLexiconError::NotFound(msg) => ServerError::not_found(msg),
         VoiceLexiconError::Storage(e) => ServerError::from(e),
     }
 }
@@ -59,7 +60,8 @@ pub async fn record_confusion(
 ) -> ApiResult<Json<VoiceConfusion>> {
     let svc = require_service(service)?;
     let confusion = svc
-        .record_confusion(&req.heard, &req.intended, req.space_id.as_deref())
+        .record_confusion(req.heard, req.intended, req.space_id)
+        .await
         .map_err(map_lexicon_error)?;
     Ok(Json(confusion))
 }

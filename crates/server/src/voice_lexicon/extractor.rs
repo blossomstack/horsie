@@ -87,6 +87,16 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid uuid regex")
 });
 
+static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}")
+        .expect("valid bearer token regex")
+});
+
+static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+        .expect("valid jwt regex")
+});
+
 static ENGLISH_STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
         "the", "and", "for", "that", "with", "this", "from", "have", "are", "was", "were", "been",
@@ -176,8 +186,10 @@ pub fn strip_code_blocks_and_urls(input: &str) -> String {
         }
 
         let without_urls = URL_RE.replace_all(line, " ");
+        let without_bearer = BEARER_TOKEN_RE.replace_all(&without_urls, " ");
+        let without_jwt = JWT_RE.replace_all(&without_bearer, " ");
         // Strip markdown inline-code backticks while keeping the identifier inside.
-        for ch in without_urls.chars() {
+        for ch in without_jwt.chars() {
             if ch == '`' {
                 out.push(' ');
             } else {
@@ -275,6 +287,108 @@ pub fn latin_shape_boost(token: &str) -> f64 {
     boost
 }
 
+const SECRET_PREFIXES_LOWER: &[&str] = &[
+    "sk-",
+    "sk_",
+    "pk_",
+    "rk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "glpat-",
+    "hf_",
+    "npm_",
+    "whsec_",
+    "pypi-",
+    "dop_v1_",
+    "sq0atp-",
+    "sq0csp-",
+];
+
+fn shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut freq = [0usize; 128];
+    let mut total = 0usize;
+    for b in s.bytes() {
+        if (b as usize) < 128 {
+            freq[b as usize] += 1;
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    let mut entropy = 0.0;
+    for &count in &freq {
+        if count > 0 {
+            let p = count as f64 / total_f;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Returns `true` if `token` looks like an API key, auth token, JWT segment,
+/// or high-entropy random secret that must never enter the lexicon or hotwords.
+pub fn looks_like_secret(token: &str) -> bool {
+    let len = token.len();
+    let lower = token.to_ascii_lowercase();
+
+    if SECRET_PREFIXES_LOWER.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    // AWS access keys (`AKIA...` / `ASIA...`), Google API keys (`AIza...`), JWT segments (`eyJ...`)
+    if (token.starts_with("AKIA") || token.starts_with("ASIA")) && len >= 16 {
+        return true;
+    }
+    if token.starts_with("AIza") && len >= 20 {
+        return true;
+    }
+    if token.starts_with("eyJ") && len >= 16 {
+        return true;
+    }
+    // Long hex hash (>= 16 hex chars with at least one digit and one a-f letter)
+    if len >= 16
+        && token.chars().all(|c| c.is_ascii_hexdigit())
+        && token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    // High-entropy / random base64 or alphanumeric token:
+    // - len >= 20 with digits + mixed case (or digits + high Shannon entropy)
+    // - len >= 28 with very high Shannon entropy even without digits
+    if len >= 20 {
+        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+        let has_upper = token.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = token.chars().any(|c| c.is_ascii_lowercase());
+        let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
+        let entropy = shannon_entropy(token);
+
+        if has_digit && has_upper && has_lower && entropy >= 3.5 {
+            return true;
+        }
+        if has_digit && (digit_count * 5 >= len || entropy >= 3.9) {
+            return true;
+        }
+        if len >= 28 && has_upper && has_lower && entropy >= 4.2 {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_noise_token(token: &str) -> bool {
     let len = token.len();
     if len < 2 || len > 64 {
@@ -287,12 +401,7 @@ fn is_noise_token(token: &str) -> bool {
     if token.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '_') {
         return true;
     }
-    // Long hex hash (>= 16 hex chars with at least one digit and one a-f letter)
-    if len >= 16
-        && token.chars().all(|c| c.is_ascii_hexdigit())
-        && token.chars().any(|c| c.is_ascii_digit())
-        && token.chars().any(|c| c.is_ascii_alphabetic())
-    {
+    if looks_like_secret(token) {
         return true;
     }
     false

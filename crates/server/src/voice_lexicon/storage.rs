@@ -83,6 +83,8 @@ pub fn space_scope(space_id: &str) -> String {
 pub struct SessionCursor {
     pub lines_read: usize,
     #[serde(default)]
+    pub byte_offset: u64,
+    #[serde(default)]
     pub message_count: usize,
     pub updated_at: String,
 }
@@ -157,6 +159,8 @@ pub enum VoiceLexiconError {
     Disabled,
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error(transparent)]
     Storage(#[from] AgentError),
 }
@@ -568,15 +572,23 @@ impl VoiceLexiconStore {
         )
         .map_err(|e| AgentError::Storage(format!("failed to upsert voice_lexicon_confusions: {e}")))?;
 
-        // Enforce global cap on total stored confusion pairs by evicting lowest-count / oldest rows.
+        // Enforce global cap on total stored confusion pairs while never evicting the
+        // newly upserted row (prevents QueryReturnedNoRows when 1,000 existing rows have count >= 2).
         tx.execute(
             "DELETE FROM voice_lexicon_confusions
-             WHERE rowid NOT IN (
-                 SELECT rowid FROM voice_lexicon_confusions
-                 ORDER BY count DESC, updated_at DESC
-                 LIMIT ?1
-             )",
-            params![MAX_STORED_CONFUSIONS as i64],
+             WHERE NOT (scope = ?1 AND heard_norm = ?2 AND intended_norm = ?3)
+               AND rowid NOT IN (
+                   SELECT rowid FROM voice_lexicon_confusions
+                   WHERE NOT (scope = ?1 AND heard_norm = ?2 AND intended_norm = ?3)
+                   ORDER BY count DESC, updated_at DESC
+                   LIMIT ?4
+               )",
+            params![
+                scope,
+                heard_norm,
+                intended_norm,
+                (MAX_STORED_CONFUSIONS.saturating_sub(1)) as i64
+            ],
         )
         .map_err(|e| AgentError::Storage(format!("failed to prune voice_lexicon_confusions: {e}")))?;
 
