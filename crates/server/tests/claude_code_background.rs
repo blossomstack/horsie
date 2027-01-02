@@ -307,7 +307,7 @@ async fn background_task_keeps_the_cli_and_its_finish_runs_a_new_turn() {
 }
 
 #[tokio::test]
-async fn wake_up_turn_reports_a_second_session_finished_to_the_maintainer() {
+async fn background_task_suppresses_session_finished_until_idle() {
     let data = TempDir::new("ti-cc-bg-inbox-data");
     let bin = TempDir::new("ti-cc-bg-inbox-bin");
     let api = Api::start(&data.0).await;
@@ -324,21 +324,50 @@ async fn wake_up_turn_reports_a_second_session_finished_to_the_maintainer() {
 
     api.say(&session_id, "start").await;
     api.wait_idle_with_last(&session_id, NOTE).await;
-    let reports = finished_reports(&api, &bot.id, &session_id);
-    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        api.get(&format!("sessions/{session_id}")).await["state"],
+        "waiting_on_background_tasks"
+    );
     assert!(
-        reports[0].contains("background task still running"),
-        "{}",
-        reports[0]
+        finished_reports(&api, &bot.id, &session_id).is_empty(),
+        "no session_finished while waiting on background tasks"
+    );
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .any(|(sid, _)| sid == &session_id),
+        "parked session stays marked in-flight for restart recovery"
+    );
+
+    // Another turn ending while the background task is still running also emits no session_finished.
+    api.say(&session_id, "status?").await;
+    api.wait_idle_with_last(&session_id, NOTE).await;
+    assert!(
+        finished_reports(&api, &bot.id, &session_id).is_empty(),
+        "repeated turns while waiting on background tasks must not emit session_finished"
     );
 
     std::fs::write(bin.0.join("RELEASE"), "").unwrap();
     api.wait_idle_with_last(&session_id, "done").await;
     let reports = finished_reports(&api, &bot.id, &session_id);
-    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports.iter().any(|b| b.contains("Summary: done")),
+        reports[0].contains("Summary: done"),
         "{reports:?}"
+    );
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .all(|(sid, _)| sid != &session_id),
+        "in-flight marker clears once the session is truly idle"
     );
 
     api.handle.shutdown().await.expect("shutdown");
@@ -448,13 +477,32 @@ async fn stale_wake_up_request_runs_no_turn_and_reports_nothing() {
         "the empty run ends at once"
     );
     assert_eq!(api.texts(&session_id).await, texts);
-    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 1);
+    assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
     assert!(process_alive(&pid), "the CLI stays parked");
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .any(|(sid, _)| sid == &session_id),
+        "stale wake-up preserves the in-flight marker while the CLI stays parked"
+    );
 
     // Its task still finishes into a real turn.
     std::fs::write(bin.0.join("RELEASE"), "").unwrap();
     api.wait_idle_with_last(&session_id, "done").await;
-    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 2);
+    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 1);
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .all(|(sid, _)| sid != &session_id)
+    );
 
     api.handle.shutdown().await.expect("shutdown");
 }
@@ -502,7 +550,16 @@ async fn wake_up_after_the_target_changed_runs_no_other_runtime() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!api.is_running(&session_id).await);
     assert_eq!(api.texts(&session_id).await, texts, "no Native turn ran");
-    assert_eq!(finished_reports(&api, &bot_id, &session_id).len(), 1);
+    assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .all(|(sid, _)| sid != &session_id)
+    );
 
     api.handle.shutdown().await.expect("shutdown");
 }
@@ -518,7 +575,18 @@ async fn kept_alive_cli_stopping_on_its_own_is_reported_to_the_maintainer() {
         let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
         let failed = wait_reports(&api, &bot_id, &session_id, "session_failed").await;
         assert!(failed[0].contains("stopped after idling"), "{failed:?}");
+        assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
         wait_dead(&pid).await;
+        assert!(
+            api.handle
+                .state
+                .store
+                .in_flight_turns()
+                .unwrap()
+                .iter()
+                .all(|(sid, _)| sid != &session_id),
+            "timeout clears the in-flight marker"
+        );
         api.handle.shutdown().await.expect("shutdown");
     }
     // Exits with an error, or cleanly.
@@ -531,9 +599,166 @@ async fn kept_alive_cli_stopping_on_its_own_is_reported_to_the_maintainer() {
         std::fs::write(bin.0.join("EXIT"), code).unwrap();
         let found = wait_reports(&api, &bot_id, &session_id, event_type).await;
         assert_eq!(found.len(), 1, "exit {code}: {found:?}");
+        assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
         if code == "2" {
             assert!(found[0].contains("exit code 2"), "{found:?}");
         }
+        assert!(
+            api.handle
+                .state
+                .store
+                .in_flight_turns()
+                .unwrap()
+                .iter()
+                .all(|(sid, _)| sid != &session_id),
+            "exit {code} clears the in-flight marker"
+        );
         api.handle.shutdown().await.expect("shutdown");
     }
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_on_background_tasks_clears_in_flight_and_reports_interrupted() {
+    // 1. User Stop (POST /sessions/{id}/interrupt) while parked.
+    {
+        let data = TempDir::new("ti-cc-bg-user-stop-data");
+        let bin = TempDir::new("ti-cc-bg-user-stop-bin");
+        let api = Api::start(&data.0).await;
+        api.use_fake_claude(&bin.0).await;
+        let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+
+        let resp = api
+            .post(&format!("sessions/{session_id}/interrupt"), json!({}))
+            .await;
+        assert_eq!(resp["ok"], true, "{resp:?}");
+        wait_dead(&pid).await;
+        assert_eq!(api.get(&format!("sessions/{session_id}")).await["state"], "idle");
+        assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
+        let interrupted = wait_reports(&api, &bot_id, &session_id, "session_interrupted").await;
+        assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+        assert!(
+            api.handle
+                .state
+                .store
+                .in_flight_turns()
+                .unwrap()
+                .iter()
+                .all(|(sid, _)| sid != &session_id),
+            "user stop clears the in-flight marker"
+        );
+        api.handle.shutdown().await.expect("shutdown");
+    }
+
+    // 2. Tool stop (`stop_session`) while parked.
+    {
+        let data = TempDir::new("ti-cc-bg-tool-stop-data");
+        let bin = TempDir::new("ti-cc-bg-tool-stop-bin");
+        let api = Api::start(&data.0).await;
+        api.use_fake_claude(&bin.0).await;
+        let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+
+        let outcome = api.handle.state.stop_session(&session_id).await;
+        assert!(outcome.was_running);
+        wait_dead(&pid).await;
+        assert_eq!(api.get(&format!("sessions/{session_id}")).await["state"], "idle");
+        assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
+        let interrupted = wait_reports(&api, &bot_id, &session_id, "session_interrupted").await;
+        assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+        assert!(
+            api.handle
+                .state
+                .store
+                .in_flight_turns()
+                .unwrap()
+                .iter()
+                .all(|(sid, _)| sid != &session_id),
+            "tool stop clears the in-flight marker"
+        );
+        api.handle.shutdown().await.expect("shutdown");
+    }
+
+    // 3. Archive while parked: unreported, clears in-flight marker.
+    {
+        let data = TempDir::new("ti-cc-bg-archive-stop-data");
+        let bin = TempDir::new("ti-cc-bg-archive-stop-bin");
+        let api = Api::start(&data.0).await;
+        api.use_fake_claude(&bin.0).await;
+        let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+
+        api.post(&format!("sessions/{session_id}/archive"), json!({}))
+            .await;
+        wait_dead(&pid).await;
+        assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
+        assert!(reports(&api, &bot_id, &session_id, "session_interrupted").is_empty());
+        assert!(
+            api.handle
+                .state
+                .store
+                .in_flight_turns()
+                .unwrap()
+                .iter()
+                .all(|(sid, _)| sid != &session_id),
+            "archive clears the in-flight marker"
+        );
+        api.handle.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn server_restart_while_waiting_on_background_tasks_emits_session_interrupted() {
+    let data = TempDir::new("ti-cc-bg-restart-data");
+    let bin = TempDir::new("ti-cc-bg-restart-bin");
+
+    let (session_id, bot_id, pid) = {
+        let api = Api::start(&data.0).await;
+        api.use_fake_claude(&bin.0).await;
+        let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+        assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
+        assert!(
+            api.handle
+                .state
+                .store
+                .in_flight_turns()
+                .unwrap()
+                .iter()
+                .any(|(sid, _)| sid == &session_id),
+            "parked session is persisted in session_turns_in_flight before shutdown"
+        );
+        api.handle.shutdown().await.expect("first shutdown");
+        (session_id, bot_id, pid)
+    };
+    assert!(!process_alive(&pid), "shutdown kills the kept-alive CLI");
+
+    // Restart Horsie against the same data_dir: the lost background-task session must be
+    // reported as an urgent `session_interrupted` with `reason: server_restart`.
+    let api = Api::start(&data.0).await;
+    let interrupted: Vec<_> = api
+        .handle
+        .state
+        .store
+        .list_bot_inbox_messages(&bot_id, false, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.event_type == "session_interrupted")
+        .filter(|m| {
+            serde_json::from_str::<Value>(&m.metadata_json).unwrap()["session_id"] == session_id
+        })
+        .collect();
+    assert_eq!(interrupted.len(), 1, "{interrupted:?}");
+    assert_eq!(interrupted[0].severity, horsie_core::InboxSeverity::Urgent);
+    assert_eq!(
+        serde_json::from_str::<Value>(&interrupted[0].metadata_json).unwrap()["reason"],
+        "server_restart"
+    );
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .is_empty(),
+        "restart recovery consumes the in-flight marker"
+    );
+
+    api.handle.shutdown().await.expect("second shutdown");
 }

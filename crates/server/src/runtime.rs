@@ -1495,12 +1495,21 @@ impl ServerState {
         }
     }
 
+    /// Discards any kept-alive Claude Code CLI parked for `session_id` and clears its in-flight
+    /// restart marker if no turn is currently running.
+    pub async fn discard_parked_session(&self, session_id: &str) {
+        self.claude_code.discard_parked(session_id).await;
+        if !self.shutdown.is_cancelled() && !self.is_session_running(session_id) {
+            let _ = self.store.clear_turn_in_flight(session_id);
+        }
+    }
+
     /// Interrupts a running turn (or parked background-task CLI) on `session_id`, awaits runtime
     /// resource teardown, and keeps the session unarchived. If a wedged ACP worker ignores
     /// `session/cancel` past the cancel grace window, forcefully kills and evicts it.
     /// Returns `true` if the session was running or waiting on background tasks; safe and
     /// idempotent when already idle. Leaves queued messages alone.
-    async fn halt_session_turn(&self, session_id: &str) -> bool {
+    async fn halt_session_turn(self: &Arc<Self>, session_id: &str) -> bool {
         // Taken before the cancel, so the stopped run can't start its queue mid-teardown.
         let teardown = self.teardown_lock(session_id).lock_owned().await;
         let token = self
@@ -1533,6 +1542,16 @@ impl ServerState {
                     .wait_for_cancelled_run_exit(session_id, Duration::from_secs(2))
                     .await;
             }
+        } else if was_parked {
+            if !self.shutdown.is_cancelled() {
+                let _ = self.store.clear_turn_in_flight(session_id);
+            }
+            let report =
+                self.record_session_turn_outcome(session_id, SessionTurnOutcome::Interrupted);
+            if let Ok(Some(updated)) = self.store.get_session(session_id) {
+                self.emit_session_updated(&updated);
+            }
+            self.deliver_bot_inbox_event(report);
         }
         was_running
     }
@@ -1655,6 +1674,7 @@ impl ServerState {
             .get(&sid)
             .cloned();
         let was_running = token.is_some() || self.claude_code.is_parked(&sid);
+        let had_active_run = token.is_some();
 
         self.cancel_session_interactive_prompts(&sid, "Session cancelled");
         if let Some(tok) = token {
@@ -1662,6 +1682,9 @@ impl ServerState {
         }
         let killed_pid = self.agy.force_reset_worker(&sid).await;
         self.runtimes.cancel_session_resources(&sid).await;
+        if !had_active_run && was_running && !self.shutdown.is_cancelled() {
+            let _ = self.store.clear_turn_in_flight(&sid);
+        }
 
         let idle = self
             .wait_for_session_idle(&sid, Duration::from_secs(5))
@@ -1891,6 +1914,13 @@ impl ServerState {
         // 2. Await runtime-level resource cancellation (e.g. active/parked external CLIs).
         for sid in &all_ids {
             self.runtimes.cancel_session_resources(sid).await;
+            if !self.shutdown.is_cancelled() && !self.is_session_running(sid) {
+                let _ = self.store.clear_turn_in_flight(sid);
+                self.unreported_cancels
+                    .lock()
+                    .expect("unreported_cancels mutex poisoned")
+                    .remove(sid);
+            }
         }
 
         // 3. Wait briefly for active run loops to finish and reap child processes.
@@ -1959,7 +1989,7 @@ impl ServerState {
     }
 
     fn mark_unreported_cancel(&self, session_id: &str) {
-        if self.is_session_running(session_id) {
+        if self.is_session_running(session_id) || self.claude_code.is_parked(session_id) {
             self.unreported_cancels
                 .lock()
                 .expect("unreported_cancels mutex poisoned")
@@ -1972,7 +2002,10 @@ impl ServerState {
     /// instead of running them. The drop is never silent: it returns one preview per dropped
     /// message and records a "queued message discarded" notice in the session transcript.
     /// Tools stop with [`Self::stop_session`] instead, which keeps the queue.
-    pub fn user_interrupt_session(&self, session_id: &str) -> (bool, Vec<DiscardedMessage>) {
+    pub fn user_interrupt_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> (bool, Vec<DiscardedMessage>) {
         // Marked before the cancel: a message the stopped run already popped is then dropped
         // and reported when the run exits, instead of requeued.
         self.user_stops
@@ -1994,14 +2027,16 @@ impl ServerState {
             .collect();
         let previews: Vec<String> = discarded.iter().map(|d| d.preview.clone()).collect();
         self.report_discarded_messages(session_id, &previews);
-        let interrupted = self.interrupt_session(session_id);
-        if !interrupted {
-            // No run to exit and clear the mark.
+        let had_active_run = self.is_session_running(session_id);
+        let (interrupted, report) = self.interrupt_session_inner(session_id);
+        if !had_active_run {
+            // No run loop to exit and clear the mark.
             self.user_stops
                 .lock()
                 .expect("user_stops mutex poisoned")
                 .remove(session_id);
         }
+        self.deliver_bot_inbox_event(report);
         (interrupted, discarded)
     }
 
@@ -2034,15 +2069,49 @@ impl ServerState {
     }
 
     pub fn interrupt_session(&self, session_id: &str) -> bool {
+        let (interrupted, report) = self.interrupt_session_inner(session_id);
+        if let Some(msg) = report {
+            let space_id = self
+                .store
+                .get_bot(&msg.bot_id)
+                .ok()
+                .flatten()
+                .map(|b| b.space_id)
+                .unwrap_or_default();
+            if space_id != horsie_core::ROOT_SPACE_ID
+                && let Ok(Some(ti)) = self.store.get_space_bot(horsie_core::ROOT_SPACE_ID)
+            {
+                self.emit_bot_inbox_updated(ti.space_id, ti.id);
+            }
+            self.emit_bot_inbox_updated(space_id, msg.bot_id);
+        }
+        interrupted
+    }
+
+    fn interrupt_session_inner(
+        &self,
+        session_id: &str,
+    ) -> (bool, Option<horsie_core::InboxMessage>) {
         let token = self
             .active_runs
             .lock()
             .expect("active_runs mutex poisoned")
             .get(session_id)
             .cloned();
+        let was_parked = token.is_none() && self.claude_code.is_parked(session_id);
         self.cancel_session_interactive_prompts(session_id, "Session cancelled");
         let runtimes = self.runtimes.clone();
         let sid = session_id.to_string();
+        let event_tx = self.event_tx.clone();
+        let space_id = if was_parked {
+            self.store
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.space_id)
+        } else {
+            None
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // Taken now, before the cancel, so the stopped run can't start its queue before the
             // teardown below has finished (`run_queue_left_by_stop` waits on this lock).
@@ -2054,13 +2123,26 @@ impl ServerState {
                     None => lock.lock_owned().await,
                 };
                 runtimes.cancel_session_resources(&sid).await;
+                if was_parked {
+                    let _ = event_tx.send(ServerEvent::SessionsUpdated(StateChangePayload::new(
+                        space_id,
+                        Some(sid),
+                    )));
+                }
             });
         }
         if let Some(tok) = token {
             tok.cancel();
-            true
+            (true, None)
+        } else if was_parked {
+            if !self.shutdown.is_cancelled() {
+                let _ = self.store.clear_turn_in_flight(session_id);
+            }
+            let report =
+                self.record_session_turn_outcome(session_id, SessionTurnOutcome::Interrupted);
+            (true, report)
         } else {
-            false
+            (false, None)
         }
     }
 
@@ -2398,7 +2480,13 @@ impl ServerState {
                 ))
             )),
         };
+        if !self.shutdown.is_cancelled() && !self.is_session_running(session_id) {
+            let _ = self.store.clear_turn_in_flight(session_id);
+        }
         let report = self.record_session_turn_outcome(session_id, outcome);
+        if let Ok(Some(updated)) = self.store.get_session(session_id) {
+            self.emit_session_updated(&updated);
+        }
         self.deliver_bot_inbox_event(report);
     }
 
@@ -2413,6 +2501,9 @@ impl ServerState {
         };
         // The session moved to another runtime: drop the CLI rather than run that runtime.
         if !matches!(sess.target, AgentTarget::ClaudeCode { .. }) {
+            if !self.is_session_running(session_id) {
+                let _ = self.store.clear_turn_in_flight(session_id);
+            }
             let cc = self.claude_code.clone();
             let sid = session_id.to_string();
             tokio::spawn(async move { cc.discard_parked(&sid).await });
@@ -2706,7 +2797,11 @@ impl ServerState {
                         }
                         // Nothing ran (an empty wake-up turn whose CLI hadn't woken).
                         Err(horsie_core::AgentError::NoTurn) => {
-                            in_flight.finish();
+                            if self.claude_code.is_parked(&session_id) {
+                                in_flight.keep();
+                            } else {
+                                in_flight.finish();
+                            }
                             next_messages = self.next_session_messages(&session_id, &cancel, &mut finished);
                             continue;
                         }
@@ -2739,8 +2834,12 @@ impl ServerState {
                     SessionTurnOutcome::Failed(err.to_string())
                 }
             };
-            // A turn cut off by shutdown is reported on the next start; any other ending clears it.
-            if self.shutdown.is_cancelled() && !matches!(outcome, SessionTurnOutcome::Finished) {
+            let waiting_on_bg = self.claude_code.is_parked(&session_id);
+            // A turn cut off by shutdown, or parked waiting on background tasks, stays in
+            // `session_turns_in_flight` so a restart or crash reports it as `session_interrupted`.
+            if waiting_on_bg
+                || (self.shutdown.is_cancelled() && !matches!(outcome, SessionTurnOutcome::Finished))
+            {
                 in_flight.keep();
             } else {
                 in_flight.finish();
@@ -2798,7 +2897,11 @@ impl ServerState {
             } else {
                 consecutive_idle_hangs = 0;
             }
-            reports.extend(self.record_session_turn_outcome(&session_id, outcome));
+            // Do not emit `session_finished` while the session is waiting on background tasks:
+            // it will continue automatically and emit `session_finished` once it becomes idle.
+            if !(waiting_on_bg && matches!(outcome, SessionTurnOutcome::Finished)) {
+                reports.extend(self.record_session_turn_outcome(&session_id, outcome));
+            }
 
             if consecutive_idle_hangs >= MAX_CONSECUTIVE_IDLE_HANGS {
                 tracing::warn!(
@@ -2968,6 +3071,10 @@ impl ServerState {
         outcome: SessionTurnOutcome,
     ) -> Option<horsie_core::InboxMessage> {
         if self.shutdown.is_cancelled() {
+            return None;
+        }
+        if matches!(outcome, SessionTurnOutcome::Finished) && self.claude_code.is_parked(session_id)
+        {
             return None;
         }
         if self
