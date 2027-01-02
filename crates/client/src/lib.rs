@@ -1484,13 +1484,18 @@ impl TiClient {
         &self,
         space_id: Option<&str>,
         name: Option<&str>,
+        limit: Option<usize>,
     ) -> ClientResult<McpSecretAuditResponse> {
+        let limit = limit.map(|l| l.to_string());
         let mut query = Vec::new();
         if let Some(sid) = space_id {
             query.push(("space_id", sid));
         }
         if let Some(n) = name {
             query.push(("name", n));
+        }
+        if let Some(l) = limit.as_deref() {
+            query.push(("limit", l));
         }
         self.get_json(&["mcp-secrets", "audit"], &query).await
     }

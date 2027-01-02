@@ -51,6 +51,7 @@ pub(crate) const MCP_SECRETS_SCHEMA: &str = "
         last_error_code TEXT,
         last_resolved_at TEXT,
         inbox_suppressed INTEGER NOT NULL DEFAULT 0,
+        source_set_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         updated_by TEXT NOT NULL DEFAULT '',
@@ -191,6 +192,8 @@ pub struct McpSecret {
     pub created_at: String,
     pub updated_at: String,
     pub updated_by: String,
+    /// When the current value or command was set (`None` while not set).
+    pub source_set_at: Option<String>,
 }
 
 impl McpSecret {
@@ -435,7 +438,7 @@ pub(crate) fn migrate_secret_policies(conn: &mut Connection) -> horsie_core::Res
 
 const SECRET_COLS: &str = "space_id, name, description, origin, allow_plain_http, allow_stdio_env,
     source_kind, command_json, value_store, last_status, last_error_code, last_resolved_at,
-    inbox_suppressed, created_at, updated_at, updated_by";
+    inbox_suppressed, created_at, updated_at, updated_by, source_set_at";
 
 fn secret_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpSecret> {
     let command_json: Option<String> = row.get(7)?;
@@ -457,6 +460,7 @@ fn secret_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpSecret> {
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
         updated_by: row.get(15)?,
+        source_set_at: row.get(16)?,
     })
 }
 
@@ -527,9 +531,10 @@ impl SessionStore {
             "INSERT INTO mcp_secrets
              (space_id, name, description, origin, allow_plain_http, allow_stdio_env, source_kind,
               command_json, value_store, last_status, last_error_code, last_resolved_at,
-              inbox_suppressed, created_at, updated_at, updated_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+              inbox_suppressed, created_at, updated_at, updated_by, source_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(space_id, name) DO UPDATE SET
+               source_set_at = excluded.source_set_at,
                description = excluded.description, origin = excluded.origin,
                allow_plain_http = excluded.allow_plain_http,
                allow_stdio_env = excluded.allow_stdio_env, source_kind = excluded.source_kind,
@@ -555,6 +560,7 @@ impl SessionStore {
                 s.created_at,
                 s.updated_at,
                 s.updated_by,
+                s.source_set_at,
             ],
         )
         .map_err(storage)?;
@@ -1258,6 +1264,7 @@ impl SecretManager {
             created_at: now.clone(),
             updated_at: now,
             updated_by: actor.label(),
+            source_set_at: None,
         });
         let mut changed: Vec<&str> = Vec::new();
         if let Some(d) = patch.description {
@@ -1349,6 +1356,7 @@ impl SecretManager {
             self.delete_stored_value(space_id, name, previous);
         }
         s.source_kind = SecretSourceKind::Value;
+        s.source_set_at = Some(Utc::now().to_rfc3339());
         s.command = None;
         s.value_store = Some(self.values.kind());
         s.inbox_suppressed = false;
@@ -1388,6 +1396,7 @@ impl SecretManager {
             self.delete_stored_value(space_id, name, kind);
         }
         s.source_kind = SecretSourceKind::Command;
+        s.source_set_at = Some(Utc::now().to_rfc3339());
         s.command = Some(cmd);
         s.value_store = None;
         s.inbox_suppressed = false;
@@ -1513,6 +1522,7 @@ impl SecretManager {
         }
         let previous = s.source_kind;
         s.source_kind = SecretSourceKind::None;
+        s.source_set_at = None;
         s.command = None;
         s.value_store = None;
         s.last_status = "unknown".into();
@@ -1595,6 +1605,10 @@ impl SecretManager {
             }
             Err(_) => return Err(SecretErrorCode::StoreError),
         };
+        // "Not set" comes first: it's the first thing the user has to fix.
+        if s.source_kind == SecretSourceKind::None {
+            return Err(SecretErrorCode::NotSet);
+        }
         match destination {
             SecretDestination::Http { url } => {
                 let Some(bound) = s.origin.as_deref() else {

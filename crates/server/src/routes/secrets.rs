@@ -60,14 +60,23 @@ fn to_api_mcp_secret_with_refs(
         })
         .collect();
     let state = s.state().to_string();
-    let (argv, env_keys, timeout, ttl) = match &s.command {
+    let (argv, env_keys, env_refs, timeout, ttl) = match &s.command {
         Some(c) if s.source_kind == SecretSourceKind::Command => (
             Some(c.argv.clone()),
             Some(c.env.keys().cloned().collect()),
+            // Env values are `{{secret:<name>}}` references: return the names only.
+            Some(
+                c.env
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        horsie_extensions::parse_exact_secret_handle(v).map(|n| (k.clone(), n))
+                    })
+                    .collect::<HashMap<String, String>>(),
+            ),
             Some(c.timeout_secs),
             Some(c.ttl_secs),
         ),
-        _ => (None, None, None, None),
+        _ => (None, None, None, None, None),
     };
     ApiMcpSecret {
         space_id: s.space_id,
@@ -80,6 +89,8 @@ fn to_api_mcp_secret_with_refs(
         value_store: s.value_store.map(|k| k.as_str().to_string()),
         command_argv: argv,
         command_env_keys: env_keys,
+        command_env_refs: env_refs,
+        source_set_at: s.source_set_at,
         command_timeout_secs: timeout,
         command_ttl_secs: ttl,
         error_code: if state == "error" { s.last_error_code } else { None },

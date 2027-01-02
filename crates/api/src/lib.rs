@@ -396,6 +396,12 @@ mod tests {
             value_store: None,
             command_argv: Some(vec!["/usr/bin/op".to_string(), "read".to_string()]),
             command_env_keys: Some(vec!["OP_TOKEN".to_string()]),
+            command_env_refs: Some(
+                [("OP_TOKEN".to_string(), "op.bootstrap".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            source_set_at: Some("2027-01-02T00:00:00Z".to_string()),
             command_timeout_secs: Some(10),
             command_ttl_secs: Some(300),
             state: "ok".to_string(),

@@ -557,7 +557,6 @@ mod tests {
     use crate::settings::SettingsService;
     use crate::space_bot_tools::SpaceBotExtension;
     use crate::ti_tools::{TiAdminExtension, TiStateChange};
-    use crate::{ServerConfig, start_server};
     use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
@@ -722,7 +721,9 @@ mod tests {
         // Root manages any space, unattended.
         let (e, out) = run(&tool, &root, json!({"action":"upsert","space_id":space_a.id,"name":"gh.token","origin":"https://api.github.com/mcp"})).await;
         assert!(!e, "{out}");
-        let (e, out) = run(&tool, &root, json!({"action":"set_command","space_id":space_a.id,"name":"gh.token","argv":["/bin/echo","tok-from-command"]})).await;
+        // Any existing executable: the command isn't run here (no server references the secret).
+        let program = if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/bin/echo" };
+        let (e, out) = run(&tool, &root, json!({"action":"set_command","space_id":space_a.id,"name":"gh.token","argv":[program,"tok-from-command"]})).await;
         assert!(!e, "{out}");
         let (e, out) = run(&tool, &root, json!({"action":"list"})).await;
         assert!(!e);
@@ -730,7 +731,7 @@ mod tests {
         let (e, out) = run(&tool, &root, json!({"action":"audit","space_id":space_a.id})).await;
         assert!(!e);
         assert!(out.contains("set_command") && out.contains("root_bot") && out.contains("maintainer"));
-        assert!(!out.contains("/bin/echo"), "audit never carries argv");
+        assert!(!out.contains("tok-from-command"), "audit never carries argv");
 
         // Space list is scoped.
         let (e, out) = run(&tool, &coding, json!({"action":"list"})).await;
@@ -823,9 +824,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// REST round trip; the canary value never appears in any response or in captured logs.
+    /// REST round trip; the canary value and the command's output never appear in any response
+    /// or in captured logs. Unix-only: it runs a `/bin/sh` credential helper.
+    #[cfg(unix)]
     #[tokio::test]
     async fn rest_routes_roundtrip_and_values_never_leak() {
+        use crate::{ServerConfig, start_server};
         use std::io::Write;
         use std::sync::Mutex as StdMutex;
 
@@ -910,12 +914,15 @@ mod tests {
         assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
         let r = put(
             format!("/api/v1/mcp-secrets/{}/cmd.key/command", space.id),
-            json!({ "argv": ["/bin/echo", "cmd-output-value"], "env": { "T": "{{secret:api.key}}" } }),
+            // The output ("cmd-output-value") is not a substring of the argv, which the API returns.
+            json!({ "argv": ["/bin/sh", "-c", "printf 'cmd-%s' output-value"], "env": { "T": "{{secret:api.key}}" } }),
         )
         .await;
         assert_eq!(r.status(), reqwest::StatusCode::OK);
         let cmd: Value = r.json().await.unwrap();
         assert_eq!(cmd["commandEnvKeys"], json!(["T"]));
+        assert_eq!(cmd["commandEnvRefs"], json!({ "T": "api.key" }));
+        assert!(cmd["sourceSetAt"].is_string());
         bodies.push_str(&cmd.to_string());
 
         let test: Value = client
