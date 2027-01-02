@@ -176,6 +176,15 @@ fn secret_error_text(err: &SecretError) -> String {
     err.to_string()
 }
 
+/// Runs a store write that may touch the OS keyring (which can block) off the async runtime.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::result::Result<T, SecretError> + Send + 'static,
+) -> std::result::Result<T, SecretError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|_| Err(SecretError::Invalid("secret write task failed".to_string())))
+}
+
 pub struct TiSecretsTool {
     admin: Arc<TiAdminContext>,
 }
@@ -227,21 +236,39 @@ impl Tool for TiSecretsTool {
         ToolRisk::Mutating
     }
 
-    /// `set_command` runs code at connect time, so it shares the gate of registering a stdio MCP
-    /// server: unattended under Full Control (with a Comms audit entry), asks in Confirm mode.
-    /// Every other action needs no per-call confirmation.
+    /// Same gate as registering a stdio MCP server (unattended under Full Control with a Comms
+    /// audit entry; asks in Confirm mode) for the two actions that can move a credential:
+    /// - `set_command`: runs a program at connect time;
+    /// - `upsert` that binds/changes the origin or enables `allow_plain_http` / `allow_stdio_env`
+    ///   (where a secret may be sent).
+    ///
+    /// Everything else (metadata, unbinding, clear, delete, declare, list, audit) needs no
+    /// per-call confirmation.
     fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
-        let action = call
-            .arguments
+        let args = &call.arguments;
+        let action = args
             .get("action")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        (action == "set_command").then(|| {
-            format!(
+        match action {
+            "set_command" => Some(format!(
                 "Setting a secret command source via `{TI_SECRETS_TOOL_NAME}` runs a program when MCP servers connect"
-            )
-        })
+            )),
+            "upsert" => {
+                let binds_origin = args
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|o| !o.trim().is_empty());
+                let widens = |key: &str| args.get(key).and_then(|v| v.as_bool()) == Some(true);
+                (binds_origin || widens("allow_plain_http") || widens("allow_stdio_env")).then(|| {
+                    format!(
+                        "Changing where a secret may be sent (origin, plain HTTP, or stdio env) via `{TI_SECRETS_TOOL_NAME}`"
+                    )
+                })
+            }
+            _ => None,
+        }
     }
 
     fn permission_rule(&self, _mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
@@ -323,9 +350,17 @@ impl Tool for TiSecretsTool {
         if action == "list" {
             return match secrets.list(space_id.as_deref()) {
                 Ok(items) => {
+                    let mut refs_by_space = std::collections::HashMap::new();
                     let items: Vec<Value> = items
                         .iter()
-                        .map(|s| secret_json(s, mcp.servers_referencing_secret(&s.space_id, &s.name)))
+                        .map(|s| {
+                            let refs = refs_by_space
+                                .entry(s.space_id.clone())
+                                .or_insert_with(|| mcp.secret_references_for_space(&s.space_id))
+                                .remove(&s.name)
+                                .unwrap_or_default();
+                            secret_json(s, refs)
+                        })
                         .collect();
                     Ok(ToolResult::text(
                         &call.id,
@@ -440,26 +475,29 @@ impl Tool for TiSecretsTool {
                         (Ok(a), Ok(b)) => (a, b),
                         (Err(e), _) | (_, Err(e)) => return err(e),
                     };
-                secrets
-                    .set_command(
-                        &space_id,
-                        &name,
-                        CommandInput {
-                            argv,
-                            env,
-                            timeout_secs,
-                            ttl_secs,
-                        },
-                        &actor,
-                    )
+                let (m, sp, nm, a) = (secrets.clone(), space_id.clone(), name.clone(), actor.clone());
+                let input = CommandInput {
+                    argv,
+                    env,
+                    timeout_secs,
+                    ttl_secs,
+                };
+                blocking(move || m.set_command(&sp, &nm, input, &a))
+                    .await
                     .map(|s| json!({ "ok": true, "secret": secret_json(&s, vec![]) }))
             }
-            "clear" => secrets
-                .clear(&space_id, &name, &actor)
-                .map(|s| json!({ "ok": true, "secret": secret_json(&s, vec![]) })),
-            "delete" => secrets
-                .delete(&space_id, &name, &actor)
-                .map(|deleted| json!({ "ok": true, "deleted": deleted })),
+            "clear" => {
+                let (m, sp, nm, a) = (secrets.clone(), space_id.clone(), name.clone(), actor.clone());
+                blocking(move || m.clear(&sp, &nm, &a))
+                    .await
+                    .map(|s| json!({ "ok": true, "secret": secret_json(&s, vec![]) }))
+            }
+            "delete" => {
+                let (m, sp, nm, a) = (secrets.clone(), space_id.clone(), name.clone(), actor.clone());
+                blocking(move || m.delete(&sp, &nm, &a))
+                    .await
+                    .map(|deleted| json!({ "ok": true, "deleted": deleted }))
+            }
             _ => unreachable!("action validated above"),
         };
 
@@ -761,6 +799,17 @@ mod tests {
                 "{action}"
             );
         }
+        // `upsert` is gated only when it widens where a secret may be sent.
+        for (args, gated) in [
+            (json!({"action":"upsert","space_id":"s","name":"a.b","description":"d"}), false),
+            (json!({"action":"upsert","space_id":"s","name":"a.b","origin":""}), false),
+            (json!({"action":"upsert","space_id":"s","name":"a.b","allow_stdio_env":false}), false),
+            (json!({"action":"upsert","space_id":"s","name":"a.b","origin":"https://x.example"}), true),
+            (json!({"action":"upsert","space_id":"s","name":"a.b","allow_plain_http":true}), true),
+            (json!({"action":"upsert","space_id":"s","name":"a.b","allow_stdio_env":true}), true),
+        ] {
+            assert_eq!(tool.confirmation_required(&call(args.clone())).is_some(), gated, "{args}");
+        }
         // The Full Control audit brief names only the target, never argv/env.
         let brief = crate::runtime::format_root_autonomy_audit_brief(&call(json!({
             "action": "set_command",
@@ -836,7 +885,7 @@ mod tests {
 
         let r = put(
             format!("/api/v1/mcp-secrets/{}/api.key", space.id),
-            json!({ "description": "API", "origin": "https://api.example.com/v1" }),
+            json!({ "description": "API", "origin": "https://api.example.com/v1", "allowStdioEnv": true }),
         )
         .await;
         assert_eq!(r.status(), reqwest::StatusCode::OK);

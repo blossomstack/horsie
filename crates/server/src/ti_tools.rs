@@ -1252,10 +1252,12 @@ impl Tool for TiSpacesTool {
                     self.admin.cancel_sessions(session_ids.clone()).await;
                 }
                 // Remove the space's MCP secrets first so keyring items don't outlive it.
-                if let Some(secrets) = self.admin.mcp_manager().secrets()
-                    && let Err(err) = secrets.purge_space(&space_id)
-                {
-                    tracing::warn!(space_id = %space_id, error = %err, "failed to purge space MCP secrets");
+                if let Some(secrets) = self.admin.mcp_manager().secrets() {
+                    let sid = space_id.to_string();
+                    let purged = tokio::task::spawn_blocking(move || secrets.purge_space(&sid)).await;
+                    if !matches!(purged, Ok(Ok(()))) {
+                        tracing::warn!(space_id = %space_id, "failed to purge space MCP secrets");
+                    }
                 }
                 match self.admin.store.delete_space(&space_id) {
                     Ok(()) => {

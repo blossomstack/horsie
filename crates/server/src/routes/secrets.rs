@@ -19,6 +19,7 @@ use horsie_extensions::{
     SecretSourceKind, SecretValue,
 };
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -42,8 +43,15 @@ fn secrets(state: &ServerState) -> Result<Arc<SecretManager>, ServerError> {
 
 /// Converts a secret to its API form (metadata only), including the servers referencing it.
 pub fn to_api_mcp_secret(mcp: &McpManager, s: McpSecret) -> ApiMcpSecret {
-    let referenced_by = mcp
-        .servers_referencing_secret(&s.space_id, &s.name)
+    let refs = mcp.servers_referencing_secret(&s.space_id, &s.name);
+    to_api_mcp_secret_with_refs(s, refs)
+}
+
+fn to_api_mcp_secret_with_refs(
+    s: McpSecret,
+    refs: Vec<(String, String, Option<String>)>,
+) -> ApiMcpSecret {
+    let referenced_by = refs
         .into_iter()
         .map(|(scope_id, server_name, url)| McpSecretReference {
             scope_id,
@@ -103,10 +111,20 @@ pub async fn list_mcp_secrets(
     Query(query): Query<ListMcpSecretsQuery>,
 ) -> Result<Json<McpSecretListResponse>, ServerError> {
     let mgr = secrets(&state)?;
+    // Discover each space's MCP configs once, not once per secret.
+    let mut refs_by_space: HashMap<String, BTreeMap<String, Vec<(String, String, Option<String>)>>> =
+        HashMap::new();
     let items = mgr
         .list(non_empty(query.space_id.as_deref()))?
         .into_iter()
-        .map(|s| to_api_mcp_secret(&state.mcp_manager, s))
+        .map(|s| {
+            let refs = refs_by_space
+                .entry(s.space_id.clone())
+                .or_insert_with(|| state.mcp_manager.secret_references_for_space(&s.space_id))
+                .remove(&s.name)
+                .unwrap_or_default();
+            to_api_mcp_secret_with_refs(s, refs)
+        })
         .collect();
     Ok(Json(McpSecretListResponse {
         secrets: items,
@@ -164,7 +182,13 @@ pub async fn set_mcp_secret_command(
         timeout_secs: req.timeout_secs,
         ttl_secs: req.ttl_secs,
     };
-    let saved = mgr.set_command(&space_id, &name, input, &SecretActor::user())?;
+    let saved = tokio::task::spawn_blocking({
+        let mgr = mgr.clone();
+        let (space_id, name) = (space_id.clone(), name.clone());
+        move || mgr.set_command(&space_id, &name, input, &SecretActor::user())
+    })
+    .await
+    .map_err(|_| ServerError::internal("secret write task failed"))??;
     spawn_reconnect(&state, &space_id, &name);
     Ok(Json(to_api_mcp_secret(&state.mcp_manager, saved)))
 }

@@ -45,7 +45,8 @@ the server fail with `secret_handle_unsupported_field` instead of sending the ha
   - as an argv array with no shell; `argv[0]` is resolved to an absolute path when you save;
   - with a cleared environment (`PATH`, `HOME`, `USER`, `LANG`, `TMPDIR` are kept) plus the
     command's own `env`, whose values must be `{{secret:<name>}}` references to **value** secrets
-    in the same space (for a helper's bootstrap token);
+    in the same space that have **Allow in stdio env** on (for a helper's bootstrap token);
+    changing that value re-runs the command;
   - in `$HOME`, with stdin closed and stderr discarded;
   - with a timeout (default 10 s, max 60 s) that kills the whole process group, and a 64 KiB
     output cap;
@@ -53,15 +54,16 @@ the server fail with `secret_handle_unsupported_field` instead of sending the ha
     waits 30 s before running it again. An HTTP 401/403 from the server drops the cache and
     retries once.
 
-  One trailing newline is stripped. Interactive helpers (biometric prompts, a locked keychain)
-  don't work on headless servers and fail with `command_timeout`.
+  One trailing newline is stripped; output shorter than 8 characters is rejected. Interactive
+  helpers (biometric prompts, a locked keychain) don't work on headless servers and fail with
+  `command_timeout`.
 
 ## Who can change secrets
 
 | Who | List names + status | Declare an empty slot | Set value | Set command, bind origin, clear, delete, audit |
 |---|---|---|---|---|
 | You (Settings, REST API) | ✓ | ✓ | ✓ | ✓ |
-| Horsie root bot (`horsie_secrets` tool) | ✓ | ✓ | ✗ | ✓ (a command source asks for confirmation unless Full Control is on) |
+| Horsie root bot (`horsie_secrets` tool) | ✓ | ✓ | ✗ | ✓ (setting a command, binding an origin, or enabling plain HTTP / stdio env asks for confirmation unless Full Control is on) |
 | Space maintainers, coding sessions | own space | own space | ✗ | ✗ |
 
 Nobody can read a value back: no API, tool, log, or UI returns it. Agents can never pass a value

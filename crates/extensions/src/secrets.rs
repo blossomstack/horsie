@@ -54,6 +54,8 @@ pub enum SecretErrorCode {
     CommandExit(i32),
     CommandKilled,
     CommandOutputEmpty,
+    /// Shorter than [`MIN_SCRUB_SECRET_BYTES`]: it couldn't be redacted from output.
+    CommandOutputTooShort,
     CommandOutputTooLarge,
     CommandOutputInvalidUtf8,
     /// A command `env` reference points at a missing, unset, or non-value secret.
@@ -83,6 +85,7 @@ impl SecretErrorCode {
             Self::CommandExit(code) => format!("command_exit_{code}"),
             Self::CommandKilled => "command_killed".into(),
             Self::CommandOutputEmpty => "command_output_empty".into(),
+            Self::CommandOutputTooShort => "command_output_too_short".into(),
             Self::CommandOutputTooLarge => "command_output_too_large".into(),
             Self::CommandOutputInvalidUtf8 => "command_output_invalid_utf8".into(),
             Self::CommandEnvRefInvalid => "command_env_ref_invalid".into(),
@@ -108,6 +111,7 @@ impl SecretErrorCode {
             "command_timeout" => Self::CommandTimeout,
             "command_killed" => Self::CommandKilled,
             "command_output_empty" => Self::CommandOutputEmpty,
+            "command_output_too_short" => Self::CommandOutputTooShort,
             "command_output_too_large" => Self::CommandOutputTooLarge,
             "command_output_invalid_utf8" => Self::CommandOutputInvalidUtf8,
             "command_env_ref_invalid" => Self::CommandEnvRefInvalid,
@@ -144,6 +148,9 @@ impl SecretErrorCode {
             Self::CommandExit(code) => format!("command exited with status {code}"),
             Self::CommandKilled => "command was killed by a signal".into(),
             Self::CommandOutputEmpty => "command printed nothing".into(),
+            Self::CommandOutputTooShort => {
+                "command output is shorter than 8 characters (it couldn't be redacted)".into()
+            }
             Self::CommandOutputTooLarge => "command output is too large".into(),
             Self::CommandOutputInvalidUtf8 => "command output is not valid UTF-8".into(),
             Self::CommandEnvRefInvalid => {
@@ -932,6 +939,7 @@ mod tests {
             SecretErrorCode::CommandExit(3),
             SecretErrorCode::CommandKilled,
             SecretErrorCode::CommandOutputEmpty,
+            SecretErrorCode::CommandOutputTooShort,
             SecretErrorCode::CommandOutputTooLarge,
             SecretErrorCode::CommandOutputInvalidUtf8,
             SecretErrorCode::CommandEnvRefInvalid,

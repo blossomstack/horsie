@@ -1026,6 +1026,10 @@ pub async fn run_command_source(
     if buf.is_empty() {
         return Err(SecretErrorCode::CommandOutputEmpty);
     }
+    if buf.len() < MIN_SCRUB_SECRET_BYTES {
+        buf.iter_mut().for_each(|b| *b = 0);
+        return Err(SecretErrorCode::CommandOutputTooShort);
+    }
     match String::from_utf8(buf) {
         Ok(s) => Ok(SecretValue::new(s)),
         Err(err) => {
@@ -1119,12 +1123,32 @@ impl SecretManager {
         }
     }
 
-    /// Drops cached values/failures for one secret (after any write, or an upstream 401/403).
+    /// Drops cached values/failures for one secret and for every command secret whose `env`
+    /// references it (after any write, or an upstream 401/403).
     pub fn invalidate(&self, space_id: &str, name: &str) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key(space_id, name));
+        let dependents = self.dependents(space_id, name);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&key(space_id, name));
+        for dep in dependents {
+            cache.remove(&key(space_id, &dep));
+        }
+    }
+
+    /// Command secrets in `space_id` whose `env` references `name`.
+    pub fn dependents(&self, space_id: &str, name: &str) -> Vec<String> {
+        self.store
+            .list_mcp_secrets(Some(space_id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| {
+                s.command.as_ref().is_some_and(|c| {
+                    c.env
+                        .values()
+                        .any(|v| parse_exact_secret_handle(v).as_deref() == Some(name))
+                })
+            })
+            .map(|s| s.name)
+            .collect()
     }
 
     fn validate_name(name: &str) -> Result<(), SecretError> {
@@ -1213,8 +1237,28 @@ impl SecretManager {
     ) -> Result<McpSecret, SecretError> {
         Self::validate_name(name)?;
         self.ensure_space(space_id)?;
-        let created = self.store.insert_mcp_secret_slot(space_id, name, "", actor)?;
-        let mut s = self.get_existing(space_id, name)?;
+        // Validate on an in-memory copy first; nothing is written if validation fails.
+        let existing = self.store.get_mcp_secret(space_id, name)?;
+        let created = existing.is_none();
+        let now = Utc::now().to_rfc3339();
+        let mut s = existing.unwrap_or_else(|| McpSecret {
+            space_id: space_id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            origin: None,
+            allow_plain_http: false,
+            allow_stdio_env: false,
+            source_kind: SecretSourceKind::None,
+            command: None,
+            value_store: None,
+            last_status: "unknown".into(),
+            last_error_code: None,
+            last_resolved_at: None,
+            inbox_suppressed: false,
+            created_at: now.clone(),
+            updated_at: now,
+            updated_by: actor.label(),
+        });
         let mut changed: Vec<&str> = Vec::new();
         if let Some(d) = patch.description {
             let d: String = d.trim().chars().take(500).collect();
@@ -1297,6 +1341,13 @@ impl SecretManager {
             .map_err(|code| SecretError::resolve(name, code))?;
         let created = self.store.insert_mcp_secret_slot(space_id, name, "", actor)?;
         let mut s = self.get_existing(space_id, name)?;
+        // A value kept earlier in a different store (e.g. the DB before the keyring) is removed,
+        // so no orphaned plaintext copy stays behind.
+        if let Some(previous) = s.value_store
+            && previous != self.values.kind()
+        {
+            self.delete_stored_value(space_id, name, previous);
+        }
         s.source_kind = SecretSourceKind::Value;
         s.command = None;
         s.value_store = Some(self.values.kind());
@@ -1405,11 +1456,13 @@ impl SecretManager {
             if ref_name == name {
                 return Err(invalid("a command can't reference its own secret"));
             }
+            // Injecting a value into a child process env *is* stdio-env use, so the referenced
+            // secret must have opted in (its origin binding doesn't apply to a command).
             match self.store.get_mcp_secret(space_id, &ref_name)? {
-                Some(r) if r.source_kind == SecretSourceKind::Value => {}
+                Some(r) if r.source_kind == SecretSourceKind::Value && r.allow_stdio_env => {}
                 _ => {
                     return Err(invalid(
-                        "env references must point at an existing value secret in the same space",
+                        "env references must point at an existing value secret in the same space that has allow_stdio_env enabled",
                     ));
                 }
             }
@@ -1582,7 +1635,12 @@ impl SecretManager {
             SecretSourceKind::Value => {
                 let kind = s.value_store.unwrap_or(self.values.kind());
                 let got = if kind == self.values.kind() {
-                    self.values.get(&s.space_id, &s.name)
+                    // Keyring reads can block (or show an OS prompt): keep them off the runtime.
+                    let values = self.values.clone();
+                    let (space_id, name) = (s.space_id.clone(), s.name.clone());
+                    tokio::task::spawn_blocking(move || values.get(&space_id, &name))
+                        .await
+                        .unwrap_or(Err(SecretErrorCode::StoreError))
                 } else if kind == ValueStoreKind::Db {
                     self.store
                         .db_secret_value_get(&s.space_id, &s.name)
@@ -1626,7 +1684,11 @@ impl SecretManager {
                         return self.cache_failure(k, SecretErrorCode::CommandEnvRefInvalid);
                     };
                     let referenced = match self.store.get_mcp_secret(&s.space_id, &ref_name) {
-                        Ok(Some(r)) if r.source_kind == SecretSourceKind::Value => r,
+                        Ok(Some(r))
+                            if r.source_kind == SecretSourceKind::Value && r.allow_stdio_env =>
+                        {
+                            r
+                        }
                         _ => return self.cache_failure(k, SecretErrorCode::CommandEnvRefInvalid),
                     };
                     match Box::pin(self.load_value(&referenced)).await {
@@ -1705,11 +1767,6 @@ impl SecretManager {
             self.invalidate(space_id, name);
             self.record_failure(space_id, name, &SecretErrorCode::Upstream(status));
         }
-    }
-
-    /// Records a code for a secret (e.g. `unsupported_runtime`) without resolving it.
-    pub fn record_code(&self, space_id: &str, name: &str, code: &SecretErrorCode) {
-        self.record_failure(space_id, name, code);
     }
 
     fn record_ok(&self, space_id: &str, name: &str) {
@@ -2121,6 +2178,7 @@ mod tests {
         let cases: Vec<(&str, SecretErrorCode)> = vec![
             ("echo STDOUT-CANARY; echo STDERR-CANARY >&2; exit 3", SecretErrorCode::CommandExit(3)),
             ("printf ''", SecretErrorCode::CommandOutputEmpty),
+            ("printf 'CANARY\\n'", SecretErrorCode::CommandOutputTooShort),
             ("printf '\\377\\376CANARY'", SecretErrorCode::CommandOutputInvalidUtf8),
             ("head -c 70000 /dev/zero | tr '\\0' a", SecretErrorCode::CommandOutputTooLarge),
         ];
@@ -2169,7 +2227,8 @@ mod tests {
         ));
         mgr.set_value(&space, "boot.token", SecretValue::new("bootstrap-123456"), &user())
             .unwrap();
-        // Literal env rejected; ref to a missing secret rejected.
+        // Literal env rejected; ref to a missing secret rejected; ref to a value secret without
+        // the stdio opt-in rejected.
         let mut env = BTreeMap::new();
         env.insert("BOOT".to_string(), "literal-value".to_string());
         assert!(mgr
@@ -2180,6 +2239,11 @@ mod tests {
             .set_command(&space, "cmd.x", CommandInput { argv: vec![helper.to_string_lossy().into()], env: env.clone(), ..Default::default() }, &user())
             .is_err());
         env.insert("BOOT".to_string(), "{{secret:boot.token}}".to_string());
+        assert!(mgr
+            .set_command(&space, "cmd.x", CommandInput { argv: vec![helper.to_string_lossy().into()], env: env.clone(), ..Default::default() }, &user())
+            .is_err());
+        mgr.upsert(&space, "boot.token", SecretMetaPatch { allow_stdio_env: Some(true), ..Default::default() }, &user())
+            .unwrap();
         let s = mgr
             .set_command(
                 &space,
@@ -2222,6 +2286,29 @@ mod tests {
             .unwrap();
         mgr.resolve(&space, "cmd.x", SecretDestination::StdioEnv).await.unwrap();
         assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 2);
+
+        // Rotating the referenced bootstrap value invalidates the dependent command's cache.
+        assert_eq!(mgr.dependents(&space, "boot.token"), vec!["cmd.x".to_string()]);
+        mgr.set_value(&space, "boot.token", SecretValue::new("bootstrap-rotated-2"), &user())
+            .unwrap();
+        let v = mgr.resolve(&space, "cmd.x", SecretDestination::StdioEnv).await.unwrap();
+        assert_eq!(v.expose(), "cmd-bootstrap-rotated-2");
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_upsert_validation_writes_nothing() {
+        let (mgr, store, space) = manager();
+        assert!(mgr
+            .upsert(
+                &space,
+                "bad.origin",
+                SecretMetaPatch { origin: Some(Some("http://example.com".into())), ..Default::default() },
+                &user(),
+            )
+            .is_err());
+        assert!(store.get_mcp_secret(&space, "bad.origin").unwrap().is_none());
+        assert!(store.list_mcp_secret_audit(Some(&space), Some("bad.origin"), 10).unwrap().is_empty());
     }
 
     #[test]

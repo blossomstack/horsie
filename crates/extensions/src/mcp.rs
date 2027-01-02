@@ -1901,6 +1901,29 @@ impl McpManager {
         out
     }
 
+    /// Every `{{secret:}}` reference in the space and its bots, discovered once:
+    /// secret name → `(scope_id, server_name, url_if_http)`.
+    pub fn secret_references_for_space(
+        &self,
+        space_id: &str,
+    ) -> BTreeMap<String, Vec<(String, String, Option<String>)>> {
+        let mut out: BTreeMap<String, Vec<(String, String, Option<String>)>> = BTreeMap::new();
+        for (scope_id, plugins_dir) in self.scopes_for_space(space_id) {
+            for srv in discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true) {
+                let url = match &srv.transport {
+                    McpTransportConfig::Http { url, .. } => Some(url.clone()),
+                    McpTransportConfig::Stdio { .. } => None,
+                };
+                for name in config_secret_names(&srv.transport) {
+                    out.entry(name)
+                        .or_default()
+                        .push((scope_id.clone(), srv.name.clone(), url.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Servers (in the space and its bots) whose config references `{{secret:<name>}}`:
     /// `(scope_id, server_name, url_if_http)`.
     pub fn servers_referencing_secret(
@@ -1908,54 +1931,68 @@ impl McpManager {
         space_id: &str,
         name: &str,
     ) -> Vec<(String, String, Option<String>)> {
-        let mut out = Vec::new();
-        for (scope_id, plugins_dir) in self.scopes_for_space(space_id) {
-            for srv in discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true) {
-                if config_secret_names(&srv.transport).iter().any(|n| n == name) {
-                    let url = match &srv.transport {
-                        McpTransportConfig::Http { url, .. } => Some(url.clone()),
-                        McpTransportConfig::Stdio { .. } => None,
-                    };
-                    out.push((scope_id.clone(), srv.name.clone(), url));
-                }
-            }
-        }
-        out
+        self.secret_references_for_space(space_id)
+            .remove(name)
+            .unwrap_or_default()
     }
 
-    /// After a secret changes: drops its cache and reconnects every enabled server in the space
-    /// and its bots that references it (debounced per server). Returns the affected snapshots.
+    /// After a secret changes: drops its cache (and that of command secrets whose env references
+    /// it) and reconnects the affected servers that are already running or failed, in the space
+    /// and its bots. Servers that were never started (e.g. an idle bot's) are left alone; they pick
+    /// up the change on their next connect. Returns the affected snapshots.
+    ///
+    /// Reconnects are only triggered by explicit secret writes (user / root bot), and failing
+    /// command sources have their own 30 s backoff, so there is no extra rate limit: a skipped
+    /// reconnect would leave a connected server on a stale credential.
     pub async fn reconnect_secret_users(&self, space_id: &str, name: &str) -> Vec<McpServerSnapshot> {
+        let mut names = vec![name.to_string()];
         if let Some(secrets) = &self.secrets {
             secrets.invalidate(space_id, name);
+            names.extend(secrets.dependents(space_id, name));
         }
         let mut snapshots = Vec::new();
         for (scope_id, plugins_dir) in self.scopes_for_space(space_id) {
-            let affected: Vec<String> =
-                discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true)
-                    .into_iter()
-                    .filter(|s| config_secret_names(&s.transport).iter().any(|n| n == name))
-                    .map(|s| s.name)
-                    .collect();
+            let discovered = discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true);
+            let affected: Vec<DiscoveredMcpServer> = discovered
+                .iter()
+                .filter(|s| s.enabled)
+                .filter(|s| config_secret_names(&s.transport).iter().any(|n| names.contains(n)))
+                .cloned()
+                .collect();
             if affected.is_empty() {
                 continue;
             }
-            // Reconnects are only triggered by explicit secret writes (user / root bot), and
-            // failing command sources have their own 30 s backoff, so no extra rate limit here: a
-            // skipped reconnect would leave a connected server on a stale credential.
-            let clients: Vec<Arc<McpClient>> = {
+            let (to_connect, clients): (Vec<DiscoveredMcpServer>, Vec<Arc<McpClient>>) = {
                 let mut pool = self.pool.lock().await;
-                affected
-                    .iter()
-                    .filter_map(|srv| pool.remove(&(scope_id.clone(), srv.clone())))
-                    .filter_map(|m| m.client)
-                    .collect()
+                let mut to_connect = Vec::new();
+                let mut clients = Vec::new();
+                for cfg in &affected {
+                    if let Some(prev) = pool.remove(&(scope_id.clone(), cfg.name.clone())) {
+                        if let Some(client) = prev.client {
+                            clients.push(client);
+                        }
+                        to_connect.push(cfg.clone());
+                    }
+                }
+                (to_connect, clients)
             };
             for client in clients {
                 client.shutdown().await;
             }
-            let snaps = self.ensure_scope_connected(&scope_id, &plugins_dir).await;
-            snapshots.extend(snaps.into_iter().filter(|s| affected.contains(&s.name)));
+            let mut managed = Vec::new();
+            for cfg in to_connect {
+                managed.push(self.connect_server(&scope_id, cfg).await);
+            }
+            let mut pool = self.pool.lock().await;
+            for m in managed {
+                pool.insert((scope_id.clone(), m.config.name.clone()), m);
+            }
+            let affected_names: Vec<&str> = affected.iter().map(|s| s.name.as_str()).collect();
+            snapshots.extend(
+                build_snapshots(&scope_id, &discovered, &pool)
+                    .into_iter()
+                    .filter(|s| affected_names.contains(&s.name.as_str())),
+            );
         }
         snapshots
     }
