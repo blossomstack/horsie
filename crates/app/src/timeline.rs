@@ -1721,12 +1721,18 @@ mod tests {
         assert!(!parsed.body.contains("Use `bot_inbox`"));
         assert!(!parsed.body.starts_with('\n'));
 
-        let urgent_plural = format_coalesced_wakeup(&[msg1, msg2], false);
+        let urgent_plural = format_coalesced_wakeup(&[msg1.clone(), msg2], false);
         let parsed =
             parse_event_notification(&urgent_plural).expect("should parse urgent wake-up");
         assert_eq!(parsed.kind, EventNotificationKind::BotInboxUrgent);
         assert_eq!(parsed.title, "📬 Bot Inbox Urgent Wake-Up: 2 notifications");
         assert!(parsed.body.contains("Main build red"));
+
+        // Without an Urgent event the wake-up is neutral, not an Urgent card (#HorsieDev/260).
+        let routine = format_coalesced_wakeup(&[msg1], false);
+        let parsed = parse_event_notification(&routine).expect("should parse routine wake-up");
+        assert_eq!(parsed.kind, EventNotificationKind::BotInboxOther);
+        assert_eq!(parsed.title, "📬 Bot Inbox Wake-Up: 1 notification");
 
         let generic_inbox = "[Bot Inbox Alert: Disk space low]\nOnly 2 GB remaining.";
         let parsed =

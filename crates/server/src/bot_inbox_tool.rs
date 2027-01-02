@@ -49,8 +49,13 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
             if messages.len() == 1 { "" } else { "s" }
         )
     } else {
+        let label = if messages.iter().any(|m| m.severity == InboxSeverity::Urgent) {
+            "Bot Inbox Urgent Wake-Up"
+        } else {
+            "Bot Inbox Wake-Up"
+        };
         format!(
-            "[Bot Inbox Urgent Wake-Up: {} notification{}]",
+            "[{label}: {} notification{}]",
             messages.len(),
             if messages.len() == 1 { "" } else { "s" }
         )
@@ -1294,7 +1299,7 @@ impl Tool for BotInboxTool {
                     "digest_interval_secs": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "For `update_settings`: periodic digest interval in seconds (0 = pull-only, no automatic digest)."
+                        "description": "For `update_settings`: periodic digest interval in seconds (0 = pull-only, no automatic digest; un-muted `session_finished` and communication events still wake immediately — mute them to opt out)."
                     },
                     "muted_event_types": {
                         "type": "array",

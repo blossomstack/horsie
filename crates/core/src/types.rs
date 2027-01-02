@@ -1970,14 +1970,17 @@ pub struct InboxMessage {
 /// Event types that always trigger an immediate wake-up (when un-muted and `severity > Low`),
 /// regardless of `immediate_min_severity`:
 /// - `session_finished`: Space Maintainers react right away when coding or review sessions finish.
-/// - Communication events (`space_message`, `space_message_loop_blocked`, `delegated_task`,
-///   `delegation_finished`, `delegation_failed`, `escalation`, `maintainer_report`,
-///   `user_inbox_resolved`): peer messages, delegations, escalations/reports, and user inbox
-///   resolutions are delivered immediately rather than waiting for the periodic digest.
+/// - Communication events (`space_message`, `delegated_task`, `delegation_finished`,
+///   `delegation_failed`, `escalation`, `maintainer_report`, `user_inbox_resolved`): peer
+///   messages, delegations, escalations/reports, and user inbox resolutions are delivered
+///   immediately rather than waiting for the periodic digest. This includes pull-only bots
+///   (`digest_interval_secs == 0`); mute the event type to opt out.
+///
+/// `space_message_loop_blocked` is deliberately left out: every refused send enqueues a fresh,
+/// un-deduplicated alert, so it waits for the digest (or its own severity threshold).
 const IMMEDIATE_WAKE_EVENT_TYPES: &[&str] = &[
     "session_finished",
     "space_message",
-    "space_message_loop_blocked",
     "delegated_task",
     "delegation_finished",
     "delegation_failed",
@@ -1995,7 +1998,8 @@ pub struct BotInboxSettings {
     /// default unless muted in `muted_event_types`. `Low` events never trigger a wake-up on their
     /// own (see [`Self::can_trigger_wakeup`]).
     pub immediate_min_severity: InboxSeverity,
-    /// Periodic digest interval in seconds (`0` = pull-only / no automatic digest).
+    /// Periodic digest interval in seconds (`0` = pull-only / no automatic digest). Pull-only
+    /// bots still wake for un-muted `session_finished` and communication events.
     pub digest_interval_secs: u64,
     /// Event types ignored for automatic wake-ups (still stored and queryable via `bot_inbox`).
     pub muted_event_types: Vec<String>,
@@ -2105,7 +2109,6 @@ mod inbox_tests {
         // All communication events (above Low) wake immediately even when immediate_min_severity is Urgent.
         for comm_event in [
             "space_message",
-            "space_message_loop_blocked",
             "delegated_task",
             "delegation_finished",
             "delegation_failed",
@@ -2130,6 +2133,9 @@ mod inbox_tests {
                 "{comm_event} at Low must not wake immediately"
             );
         }
+
+        // Loop-guard alerts are not deduplicated, so they keep waiting for the digest.
+        assert!(!settings.should_wake_immediately("space_message_loop_blocked", InboxSeverity::Warning));
 
         // Explicitly muting a communication event disables its immediate wake-up.
         let mut muted_comm = settings.clone();
