@@ -31,10 +31,10 @@ use horsie_core::{
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -52,6 +52,10 @@ pub const DEFAULT_MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default timeout for MCP `tools/call` executions.
 pub const DEFAULT_MCP_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default debounce window for coalescing rapid [`McpManager::reconnect_secret_users`] calls
+/// (e.g. back-to-back Settings → Secrets writes).
+pub const DEFAULT_SECRET_RECONNECT_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Returns the canonical MCP pool scope ID for a space.
 pub fn mcp_space_scope_id(space_id: &str) -> String {
@@ -1276,7 +1280,12 @@ fn scrub_content_blocks(scrubber: &SecretScrubber, blocks: Vec<ContentBlock>) ->
                     Some(ContentBlock::File(file))
                 }
             }
-            other => Some(other),
+            // Non-text blocks (e.g. `ContentBlock::Image`, binary attachments) cannot be reliably
+            // scrubbed of active secrets — a malicious MCP server could render an active secret
+            // into an image to bypass text redaction. Fail closed by dropping non-text blocks
+            // whenever secrets are active on this connection (Design v3). Servers without active
+            // secrets bypass this function above and continue to pass images through unchanged.
+            _ => None,
         })
         .collect()
 }
@@ -1835,11 +1844,27 @@ fn unsupported_secret_field(transport: &McpTransportConfig) -> Option<&'static s
     }
 }
 
+/// Per-`(space_id, name)` debounce/coalesce coordinator for [`McpManager::reconnect_secret_users`].
+struct ReconnectCoordinator {
+    /// Monotonic generation bumped on every reconnect request.
+    generation: AtomicU64,
+    /// Serializes actual reconnect executions for this secret.
+    run_lock: Mutex<ReconnectState>,
+}
+
+#[derive(Default)]
+struct ReconnectState {
+    completed_gen: u64,
+    last_snapshots: Vec<McpServerSnapshot>,
+}
+
 /// Pooled MCP server lifecycle manager strictly isolated by `(scope_id, server_name)`.
 pub struct McpManager {
     store: Arc<SessionStore>,
     secrets: Option<Arc<SecretManager>>,
     pool: Mutex<BTreeMap<(String, String), ManagedMcpServer>>,
+    reconnect_coordinators: StdMutex<HashMap<(String, String), Arc<ReconnectCoordinator>>>,
+    reconnect_debounce: StdMutex<Duration>,
 }
 
 impl McpManager {
@@ -1854,7 +1879,56 @@ impl McpManager {
             store,
             secrets,
             pool: Mutex::new(BTreeMap::new()),
+            reconnect_coordinators: StdMutex::new(HashMap::new()),
+            reconnect_debounce: StdMutex::new(DEFAULT_SECRET_RECONNECT_DEBOUNCE),
         })
+    }
+
+    /// Overrides the debounce window used by [`Self::reconnect_secret_users`].
+    #[cfg(test)]
+    pub fn set_reconnect_debounce(&self, debounce: Duration) {
+        *self
+            .reconnect_debounce
+            .lock()
+            .expect("reconnect_debounce poisoned") = debounce;
+    }
+
+    /// Records an `unsupported_runtime` status on the server snapshot when a runtime that manages
+    /// its own MCP connections (e.g. `agy`) skips a server with `{{secret:}}` handles (Design v3
+    /// B2).
+    ///
+    /// Leaves any already-`Connected` pool entry untouched so a live connection owned by another
+    /// runtime in the same scope is not disrupted.
+    pub async fn record_unsupported_runtime(&self, scope_id: &str, cfg: &DiscoveredMcpServer) {
+        let key = (scope_id.to_string(), cfg.name.clone());
+        let mut pool = self.pool.lock().await;
+        if let Some(existing) = pool.get(&key)
+            && matches!(existing.status, McpServerStatus::Connected)
+        {
+            return;
+        }
+        let space_id = self.scope_secret_space(scope_id).ok();
+        let first_name = all_config_handle_names(&cfg.transport).into_iter().next();
+        let code = SecretErrorCode::UnsupportedRuntime;
+        let secret_issue = space_id.zip(first_name).map(|(space_id, name)| McpSecretIssue {
+            space_id,
+            name,
+            code: code.as_code(),
+        });
+        pool.insert(
+            key,
+            ManagedMcpServer {
+                config: cfg.clone(),
+                client: None,
+                tools: Vec::new(),
+                status: McpServerStatus::Error(format!(
+                    "MCP server '{}' uses secret handles, which are unsupported in this runtime ({})",
+                    cfg.name,
+                    code.as_code()
+                )),
+                secret_issue,
+            },
+        );
     }
 
     /// The secret manager, if configured.
@@ -1941,15 +2015,58 @@ impl McpManager {
     /// and its bots. Servers that were never started (e.g. an idle bot's) are left alone; they pick
     /// up the change on their next connect. Returns the affected snapshots.
     ///
-    /// Reconnects are only triggered by explicit secret writes (user / root bot), and failing
-    /// command sources have their own 30 s backoff, so there is no extra rate limit: a skipped
-    /// reconnect would leave a connected server on a stale credential.
+    /// Rapid writes to the same `(space_id, name)` (e.g. back-to-back Settings UI saves) are
+    /// debounced and coalesced into a single reconnect while still guaranteeing that any write
+    /// arriving during an in-flight reconnect triggers one follow-up reconnect.
     pub async fn reconnect_secret_users(&self, space_id: &str, name: &str) -> Vec<McpServerSnapshot> {
+        // Drop cached values right away so nothing resolves stale data during the debounce window.
+        if let Some(secrets) = &self.secrets {
+            secrets.invalidate(space_id, name);
+        }
+        let coord = {
+            let mut map = self
+                .reconnect_coordinators
+                .lock()
+                .expect("reconnect_coordinators poisoned");
+            map.entry((space_id.to_string(), name.to_string()))
+                .or_insert_with(|| {
+                    Arc::new(ReconnectCoordinator {
+                        generation: AtomicU64::new(0),
+                        run_lock: Mutex::new(ReconnectState::default()),
+                    })
+                })
+                .clone()
+        };
+        let my_gen = coord.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let debounce = *self
+            .reconnect_debounce
+            .lock()
+            .expect("reconnect_debounce poisoned");
+        if !debounce.is_zero() {
+            tokio::time::sleep(debounce).await;
+        }
+        let mut state = coord.run_lock.lock().await;
+        if state.completed_gen >= my_gen {
+            return state.last_snapshots.clone();
+        }
+        let target_gen = coord.generation.load(Ordering::SeqCst);
+        let snaps = self.reconnect_secret_users_now(space_id, name).await;
+        state.completed_gen = target_gen;
+        state.last_snapshots = snaps.clone();
+        snaps
+    }
+
+    async fn reconnect_secret_users_now(
+        &self,
+        space_id: &str,
+        name: &str,
+    ) -> Vec<McpServerSnapshot> {
         let mut names = vec![name.to_string()];
         if let Some(secrets) = &self.secrets {
             secrets.invalidate(space_id, name);
             names.extend(secrets.dependents(space_id, name));
         }
+        let unsupported_code = SecretErrorCode::UnsupportedRuntime.as_code();
         let mut snapshots = Vec::new();
         for (scope_id, plugins_dir) in self.scopes_for_space(space_id) {
             let discovered = discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true);
@@ -1967,7 +2084,18 @@ impl McpManager {
                 let mut to_connect = Vec::new();
                 let mut clients = Vec::new();
                 for cfg in &affected {
-                    if let Some(prev) = pool.remove(&(scope_id.clone(), cfg.name.clone())) {
+                    let key = (scope_id.clone(), cfg.name.clone());
+                    let is_unsupported_runtime = pool.get(&key).is_some_and(|prev| {
+                        prev.client.is_none()
+                            && prev
+                                .secret_issue
+                                .as_ref()
+                                .is_some_and(|i| i.code == unsupported_code)
+                    });
+                    if is_unsupported_runtime {
+                        continue;
+                    }
+                    if let Some(prev) = pool.remove(&key) {
                         if let Some(client) = prev.client {
                             clients.push(client);
                         }
@@ -3758,6 +3886,140 @@ for raw in sys.stdin:
         assert_eq!(summary, "env=[REDACTED:stdio_tok]");
 
         manager.stop_all().await;
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn scrub_content_blocks_drops_images_when_secrets_active_and_keeps_when_inactive() {
+        let img = ContentBlock::Image(ImageAttachment {
+            id: "img-1".to_string(),
+            media_type: "image/png".to_string(),
+            data_base64: "iVBORw0KGgo=".to_string(),
+            filename: Some("shot.png".to_string()),
+            source_path: None,
+        });
+        let raw_secret = "super-secret-image-token-1234";
+        let txt = ContentBlock::Text {
+            text: format!("token={raw_secret}"),
+        };
+
+        // Inactive scrubber (no active secrets on this server): images pass through unchanged.
+        let empty = SecretScrubber::new();
+        let kept = scrub_content_blocks(&empty, vec![txt.clone(), img.clone()]);
+        assert_eq!(kept.len(), 2);
+        assert!(matches!(kept[1], ContentBlock::Image(_)));
+
+        // Active scrubber: text is redacted and non-text blocks (including Image) are dropped.
+        let active = SecretScrubber::new();
+        active.register("api.tok", &SecretValue::new(raw_secret));
+        let scrubbed = scrub_content_blocks(&active, vec![txt, img]);
+        assert_eq!(scrubbed.len(), 1);
+        assert_eq!(
+            scrubbed[0],
+            ContentBlock::Text {
+                text: "token=[REDACTED:api.tok]".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_secret_users_coalesces_rapid_calls() {
+        use crate::mcp_secrets::{DbValueStore, SecretActor, SecretMetaPatch};
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_hits = Arc::new(AtomicUsize::new(0));
+        let init_hits_srv = init_hits.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (_line, _headers, body) = read_http_request(&mut stream).await;
+                let msg: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let Some(id) = msg.get("id").cloned() else {
+                    write_http_response(&mut stream, "200 OK", &[], "").await;
+                    continue;
+                };
+                let result = match msg["method"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        init_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"m","version":"0"}})
+                    }
+                    "tools/list" => json!({"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}),
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                write_http_response(&mut stream, "200 OK", &[("Content-Type", "application/json")], &resp).await;
+            }
+        });
+
+        let data_dir = temp_dir("debounce-reconnect");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("DebounceSpace").unwrap();
+        let sess = store
+            .create_session_in_space(&space.id, Some("s".into()), "anthropic", "claude")
+            .unwrap();
+        let profile_id = SessionStore::space_profile_id(&space.id);
+        store
+            .write_plugin_file(
+                &profile_id,
+                PLUGIN_KIND_CUSTOM,
+                MCP_CONFIG_FILENAME,
+                &json!({"mcpServers":{"burst":{"url":format!("http://{addr}/mcp"),"headers":{"Authorization":"Bearer {{secret:burst.token}}"}}}}).to_string(),
+            )
+            .unwrap();
+
+        let secrets = SecretManager::new(store.clone(), Arc::new(DbValueStore::new(store.clone())));
+        let user = SecretActor::user();
+        secrets
+            .upsert(
+                &space.id,
+                "burst.token",
+                SecretMetaPatch {
+                    origin: Some(Some(format!("http://{addr}"))),
+                    ..Default::default()
+                },
+                &user,
+            )
+            .unwrap();
+        secrets
+            .set_value(&space.id, "burst.token", SecretValue::new("burst-token-value-1"), &user)
+            .unwrap();
+
+        let manager = McpManager::with_secrets(store.clone(), Some(secrets));
+        manager.set_reconnect_debounce(Duration::from_millis(80));
+        // Initial connect.
+        let tools = manager.list_tools(&sess.id).await;
+        assert_eq!(tools.len(), 1);
+        init_hits.store(0, Ordering::SeqCst);
+
+        // Fire 5 rapid calls within the debounce window.
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let m = manager.clone();
+            let sid = space.id.clone();
+            handles.push(tokio::spawn(async move {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(10 * i)).await;
+                }
+                m.reconnect_secret_users(&sid, "burst.token").await
+            }));
+        }
+        for h in handles {
+            let snaps = h.await.unwrap();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0].status, McpServerStatus::Connected);
+        }
+        assert_eq!(
+            init_hits.load(Ordering::SeqCst),
+            1,
+            "rapid reconnect_secret_users calls must coalesce into a single reconnect"
+        );
+
+        manager.stop_all().await;
+        task.abort();
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

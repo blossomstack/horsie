@@ -106,6 +106,15 @@ function sourceLabel(secret: McpSecret): string {
   return "No source";
 }
 
+export function formatReferenceScope(
+  scopeId: string,
+  bot?: { id: string; name: string },
+): string {
+  return scopeId.startsWith("bot:")
+    ? `bot ${bot && `bot:${bot.id}` === scopeId ? bot.name : scopeId.slice(4)}`
+    : "space";
+}
+
 function ReferenceList({ secret }: { secret: McpSecret }) {
   const { botsBySpace } = useAppStore();
   if (secret.referencedBy.length === 0) {
@@ -115,9 +124,7 @@ function ReferenceList({ secret }: { secret: McpSecret }) {
   return (
     <span className="flex flex-wrap gap-1">
       {secret.referencedBy.map((r) => {
-        const scope = r.scopeId.startsWith("bot:")
-          ? `bot ${bot && `bot:${bot.id}` === r.scopeId ? bot.name : r.scopeId.slice(4)}`
-          : "space";
+        const scope = formatReferenceScope(r.scopeId, bot);
         return (
           <span
             key={`${r.scopeId}/${r.serverName}`}
@@ -242,7 +249,7 @@ export function buildCommandRequest(draft: CommandDraft) {
     argv,
     env,
     timeoutSecs: parseSecs(draft.timeoutSecs, "Timeout", 1, 60),
-    ttlSecs: parseSecs(draft.ttlSecs, "Cache TTL", 0),
+    ttlSecs: parseSecs(draft.ttlSecs, "Cache TTL", 0, 86400),
   };
 }
 
@@ -258,7 +265,8 @@ function SecretEditor({
   onChanged: () => void;
   onDeleted: () => void;
 }) {
-  const { api } = useAppStore();
+  const { api, botsBySpace } = useAppStore();
+  const bot = botsBySpace[secret.spaceId];
   const idPrefix = useId();
   const { spaceId, name } = secret;
 
@@ -638,7 +646,7 @@ function SecretEditor({
                   onChange={(e) => setCmdDraft({ ...cmdDraft, timeoutSecs: e.target.value })}
                 />
               </FieldLabel>
-              <FieldLabel label="Cache TTL (seconds)" hint="Default 300; 0 = every connect" htmlFor={`${idPrefix}-ttl`}>
+              <FieldLabel label="Cache TTL (seconds)" hint="Default 300, max 86400; 0 = every connect" htmlFor={`${idPrefix}-ttl`}>
                 <input
                   id={`${idPrefix}-ttl`}
                   inputMode="numeric"
@@ -761,7 +769,10 @@ function SecretEditor({
                 <ul className="mt-1.5 list-disc pl-5" data-testid="secret-delete-refs">
                   {secret.referencedBy.map((r) => (
                     <li key={`${r.scopeId}/${r.serverName}`}>
-                      {r.serverName} <span className="text-[var(--text-muted)]">({r.scopeId})</span>
+                      {r.serverName}{" "}
+                      <span className="text-[var(--text-muted)]">
+                        ({formatReferenceScope(r.scopeId, bot)})
+                      </span>
                     </li>
                   ))}
                 </ul>

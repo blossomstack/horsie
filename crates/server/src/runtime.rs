@@ -770,6 +770,7 @@ impl ServerState {
                 store.clone(),
                 active_run_unattended.clone(),
             ));
+            agy_runtime.set_mcp_manager(mcp_manager.clone());
             runtimes.register(agy_runtime.clone());
             agy_runtime
         };
