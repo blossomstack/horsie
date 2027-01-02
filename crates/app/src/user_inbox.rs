@@ -926,6 +926,8 @@ pub fn link_button_label(link: &str) -> &'static str {
         "Open Chat"
     } else if trimmed.starts_with("horsie://space/") || trimmed.starts_with("ti://space/") {
         "Open Space"
+    } else if trimmed.starts_with("horsie://settings/secrets") {
+        "Open Secrets"
     } else {
         "Open Link"
     }
@@ -1104,6 +1106,10 @@ mod tests {
         assert_eq!(link_button_label("horsie://issue/HorsieDev/120"), "Open Issue");
         assert_eq!(link_button_label("horsie://session/sess-1"), "Open Chat");
         assert_eq!(link_button_label("horsie://space/sp-1"), "Open Space");
+        assert_eq!(
+            link_button_label("horsie://settings/secrets?space=sp-1&name=github.token"),
+            "Open Secrets"
+        );
         // Legacy ti:// links also map cleanly
         assert_eq!(link_button_label("ti://page/abc-123"), "Open Page");
         assert_eq!(link_button_label("ti://issue/HorsieDev/120"), "Open Issue");
