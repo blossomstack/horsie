@@ -774,7 +774,7 @@ pub fn is_elevated_comms_kind(kind: &str) -> bool {
 /// Accent color (RGB hex) for a feed item kind pill string.
 pub fn comms_kind_color_str(kind: &str) -> u32 {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "urgent" => 0xf85149,
+        "urgent" => 0x8b5cf6,
         "warning" => 0xd29922,
         "request" => 0x58a6ff,
         "reply" => 0x3fb950,
@@ -1334,7 +1334,7 @@ mod tests {
         assert!(is_elevated_comms_kind("escalation"));
         assert!(is_elevated_comms_kind("delegation"));
         assert!(is_elevated_comms_kind(" URGENT "));
-        assert_eq!(comms_kind_color_str("urgent"), 0xf85149);
+        assert_eq!(comms_kind_color_str("urgent"), 0x8b5cf6);
         assert_eq!(comms_kind_color_str("warning"), 0xd29922);
     }
 }

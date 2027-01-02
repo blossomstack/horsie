@@ -12099,7 +12099,7 @@ impl TiApp {
                                 .py(px(1.0))
                                 .rounded_full()
                                 .bg(if has_urgent {
-                                    rgb(0xf85149)
+                                    rgb(0x7c3aed)
                                 } else {
                                     rgb(0xd97706)
                                 })
@@ -12284,11 +12284,12 @@ impl TiApp {
                     };
                     let is_approval_expanded =
                         self.user_inbox.expanded_approval_ids.contains(&item_id);
+                    let is_light_theme = self.theme_mode == "light";
                     let (urg_bg, urg_fg, urg_border) = match urgency_tone(&item.urgency) {
-                        UrgencyTone::Red => (
-                            gpui::rgba(0xf8514922),
-                            gpui::Hsla::from(rgb(0xf85149)),
-                            gpui::rgba(0xf8514955),
+                        UrgencyTone::Violet => (
+                            gpui::rgba(0x8b5cf622),
+                            gpui::Hsla::from(rgb(if is_light_theme { 0x7c3aed } else { 0x8b5cf6 })),
+                            gpui::rgba(0x8b5cf655),
                         ),
                         UrgencyTone::Amber => (
                             gpui::rgba(0xd2992222),
@@ -17427,9 +17428,14 @@ impl TiApp {
                 .flex_col()
                 .gap_1();
 
+            let urgent_color = gpui::Hsla::from(rgb(if self.theme_mode == "light" {
+                0x7c3aed
+            } else {
+                0x8b5cf6
+            }));
             for (idx, item) in parsed.bot_inbox_items.iter().enumerate() {
                 let severity_color = match item.severity.as_str() {
-                    "URGENT" => gpui::Hsla::from(rgb(0xf85149)),
+                    "URGENT" => urgent_color,
                     "WARNING" => gpui::Hsla::from(rgb(0xd29922)),
                     "INFO" => gpui::Hsla::from(rgb(0x58a6ff)),
                     _ => theme.muted_foreground,
@@ -19198,7 +19204,7 @@ impl TiApp {
                                         .py(px(1.0))
                                         .rounded_full()
                                         .bg(if user_inbox_has_urgent {
-                                            rgb(0xf85149)
+                                            rgb(0x7c3aed)
                                         } else {
                                             rgb(0xd97706)
                                         })
@@ -26099,8 +26105,11 @@ impl TiApp {
                                     .filter(|m| m.acked_at.is_none())
                                     .map(|m| m.severity)
                                     .max();
+                                let urgent_color = gpui::Hsla::from(rgb(
+                                    if self.theme_mode == "light" { 0x7c3aed } else { 0x8b5cf6 },
+                                ));
                                 let badge_color = match highest_unread_severity {
-                                    Some(InboxSeverity::Urgent) => gpui::Hsla::from(rgb(0xf85149)),
+                                    Some(InboxSeverity::Urgent) => urgent_color,
                                     Some(InboxSeverity::Warning) => gpui::Hsla::from(rgb(0xd29922)),
                                     _ => gpui::Hsla::from(rgb(0x58a6ff)),
                                 };
@@ -28547,8 +28556,13 @@ impl TiApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let urgent_color = gpui::Hsla::from(rgb(if self.theme_mode == "light" {
+            0x7c3aed
+        } else {
+            0x8b5cf6
+        }));
         let severity_color = match msg.severity {
-            InboxSeverity::Urgent => gpui::Hsla::from(rgb(0xf85149)),
+            InboxSeverity::Urgent => urgent_color,
             InboxSeverity::Warning => gpui::Hsla::from(rgb(0xd29922)),
             InboxSeverity::Info => gpui::Hsla::from(rgb(0x58a6ff)),
             InboxSeverity::Low => theme.muted_foreground,
@@ -28767,8 +28781,13 @@ impl TiApp {
             ScheduleDisplayStatus::Paused => gpui::Hsla::from(rgb(0xd29922)),
             ScheduleDisplayStatus::Completed => theme.muted_foreground,
         };
+        let urgent_color = gpui::Hsla::from(rgb(if self.theme_mode == "light" {
+            0x7c3aed
+        } else {
+            0x8b5cf6
+        }));
         let severity_color = match task.severity {
-            InboxSeverity::Urgent => gpui::Hsla::from(rgb(0xf85149)),
+            InboxSeverity::Urgent => urgent_color,
             InboxSeverity::Warning => gpui::Hsla::from(rgb(0xd29922)),
             InboxSeverity::Info => gpui::Hsla::from(rgb(0x58a6ff)),
             InboxSeverity::Low => theme.muted_foreground,

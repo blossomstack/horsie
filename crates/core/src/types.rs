@@ -1967,14 +1967,33 @@ pub struct InboxMessage {
     pub acked_at: Option<DateTime<Utc>>,
 }
 
+/// Event types that always trigger an immediate wake-up (when un-muted and `severity > Low`),
+/// regardless of `immediate_min_severity`:
+/// - `session_finished`: Space Maintainers react right away when coding or review sessions finish.
+/// - Communication events (`space_message`, `space_message_loop_blocked`, `delegated_task`,
+///   `delegation_finished`, `delegation_failed`, `escalation`, `maintainer_report`,
+///   `user_inbox_resolved`): peer messages, delegations, escalations/reports, and user inbox
+///   resolutions are delivered immediately rather than waiting for the periodic digest.
+const IMMEDIATE_WAKE_EVENT_TYPES: &[&str] = &[
+    "session_finished",
+    "space_message",
+    "space_message_loop_blocked",
+    "delegated_task",
+    "delegation_finished",
+    "delegation_failed",
+    "escalation",
+    "maintainer_report",
+    "user_inbox_resolved",
+];
+
 /// Per-bot self-configurable inbox notification & wake-up settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotInboxSettings {
     pub bot_id: String,
     /// Un-muted events with `severity >= immediate_min_severity` trigger an immediate wake-up.
-    /// Un-muted `session_finished` events (above `Low`) also wake immediately by default unless
-    /// muted in `muted_event_types`. `Low` events never trigger a wake-up on their own (see
-    /// [`Self::can_trigger_wakeup`]).
+    /// Un-muted `session_finished` and communication events (above `Low`) also wake immediately by
+    /// default unless muted in `muted_event_types`. `Low` events never trigger a wake-up on their
+    /// own (see [`Self::can_trigger_wakeup`]).
     pub immediate_min_severity: InboxSeverity,
     /// Periodic digest interval in seconds (`0` = pull-only / no automatic digest).
     pub digest_interval_secs: u64,
@@ -2012,15 +2031,25 @@ impl BotInboxSettings {
         severity > InboxSeverity::Low && !self.is_event_muted(event_type)
     }
 
+    /// Whether `event_type` is an immediate-delivery event class (`session_finished` or a
+    /// communication event such as `space_message`, delegations, escalations, or user inbox
+    /// resolutions).
+    pub fn is_immediate_event_type(event_type: &str) -> bool {
+        IMMEDIATE_WAKE_EVENT_TYPES
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(event_type))
+    }
+
     /// Whether an event should trigger an immediate wake-up rather than waiting for the digest.
     ///
     /// Un-muted events with `severity >= immediate_min_severity` wake immediately, and un-muted
-    /// `session_finished` events (above `Low`) also wake immediately by default so Space
-    /// Maintainers react right away when coding or review sessions finish.
+    /// `session_finished` and communication events (above `Low`) also wake immediately by default
+    /// so Space Maintainers and the root bot react right away to finished sessions and peer/user
+    /// communications.
     pub fn should_wake_immediately(&self, event_type: &str, severity: InboxSeverity) -> bool {
         self.can_trigger_wakeup(event_type, severity)
             && (severity >= self.immediate_min_severity
-                || event_type.eq_ignore_ascii_case("session_finished"))
+                || Self::is_immediate_event_type(event_type))
     }
 
     /// Returns `true` when a digest wake-up is due given the oldest un-notified un-muted message
@@ -2072,6 +2101,43 @@ mod inbox_tests {
         assert!(!settings.should_wake_immediately("session_finished", InboxSeverity::Low));
         assert!(settings.should_wake_immediately("session_failed", InboxSeverity::Urgent));
         assert!(settings.should_wake_immediately("app_started", InboxSeverity::Urgent));
+
+        // All communication events (above Low) wake immediately even when immediate_min_severity is Urgent.
+        for comm_event in [
+            "space_message",
+            "space_message_loop_blocked",
+            "delegated_task",
+            "delegation_finished",
+            "delegation_failed",
+            "escalation",
+            "maintainer_report",
+            "user_inbox_resolved",
+        ] {
+            assert!(
+                settings.should_wake_immediately(comm_event, InboxSeverity::Info),
+                "{comm_event} at Info should wake immediately"
+            );
+            assert!(
+                settings.should_wake_immediately(comm_event, InboxSeverity::Warning),
+                "{comm_event} at Warning should wake immediately"
+            );
+            assert!(
+                settings.should_wake_immediately(comm_event, InboxSeverity::Urgent),
+                "{comm_event} at Urgent should wake immediately"
+            );
+            assert!(
+                !settings.should_wake_immediately(comm_event, InboxSeverity::Low),
+                "{comm_event} at Low must not wake immediately"
+            );
+        }
+
+        // Explicitly muting a communication event disables its immediate wake-up.
+        let mut muted_comm = settings.clone();
+        muted_comm
+            .muted_event_types
+            .push("space_message".to_string());
+        assert!(!muted_comm.should_wake_immediately("space_message", InboxSeverity::Info));
+        assert!(!muted_comm.should_wake_immediately("space_message", InboxSeverity::Urgent));
 
         // Explicitly muting session_finished disables its immediate wake-up.
         let mut muted_finished = settings.clone();

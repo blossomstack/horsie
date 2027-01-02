@@ -1486,7 +1486,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
           <div className="space-y-4">
             <FieldLabel
               label="Immediate Wake Minimum Severity"
-              hint="Events at or above this level wake the bot right away"
+              hint="Events at or above this level wake the bot right away (communication events and finished sessions always wake immediately)"
               htmlFor={`bot-inbox-sev-${bot.id}`}
             >
               <div className="flex flex-wrap gap-1.5">

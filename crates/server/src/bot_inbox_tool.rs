@@ -91,8 +91,8 @@ pub fn format_coalesced_wakeup(messages: &[InboxMessage], is_digest: bool) -> St
 /// - When `bot_is_idle == true`, any un-muted un-notified message qualifies for immediate wake-up
 ///   as long as `digest_interval_secs > 0` OR the event satisfies [`crate::oversight::wakes_immediately`].
 /// - When `bot_is_idle == false`, `Immediate` mode only wakes if at least one message satisfies
-///   [`crate::oversight::wakes_immediately`] (threshold breach or un-muted `session_finished`),
-///   while `Digest` mode waits for `is_digest_due`.
+///   [`crate::oversight::wakes_immediately`] (threshold breach, un-muted `session_finished`, or
+///   un-muted communication events), while `Digest` mode waits for `is_digest_due`.
 /// - `Low` and muted messages never cause a wake-up on their own; they are only delivered along
 ///   with a message that does.
 /// - Never wakes a paused bot (`bot.paused == true`) or an archived bot session.
@@ -1289,7 +1289,7 @@ impl Tool for BotInboxTool {
                     "immediate_min_severity": {
                         "type": "string",
                         "enum": ["low", "info", "warning", "urgent"],
-                        "description": "For `update_settings`: minimum severity that triggers an immediate wake-up."
+                        "description": "For `update_settings`: minimum severity that triggers an immediate wake-up (un-muted `session_finished` and communication events above `low` always wake immediately)."
                     },
                     "digest_interval_secs": {
                         "type": "integer",

@@ -607,7 +607,7 @@ impl UserInboxStatusFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrgencyTone {
-    Red,
+    Violet,
     Amber,
     Subtle,
     Muted,
@@ -891,7 +891,7 @@ pub fn should_show_urgency_pill(urgency: &UserInboxUrgency) -> bool {
 
 pub fn urgency_tone(urgency: &UserInboxUrgency) -> UrgencyTone {
     match urgency {
-        UserInboxUrgency::Urgent => UrgencyTone::Red,
+        UserInboxUrgency::Urgent => UrgencyTone::Violet,
         UserInboxUrgency::High => UrgencyTone::Amber,
         UserInboxUrgency::Normal => UrgencyTone::Subtle,
         UserInboxUrgency::Low => UrgencyTone::Muted,
@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn badge_and_label_helpers_return_expected_values() {
         assert_eq!(urgency_label(&UserInboxUrgency::Urgent), "Urgent");
-        assert_eq!(urgency_tone(&UserInboxUrgency::Urgent), UrgencyTone::Red);
+        assert_eq!(urgency_tone(&UserInboxUrgency::Urgent), UrgencyTone::Violet);
         assert_eq!(urgency_label(&UserInboxUrgency::High), "High");
         assert_eq!(urgency_tone(&UserInboxUrgency::High), UrgencyTone::Amber);
         assert_eq!(urgency_label(&UserInboxUrgency::Normal), "Normal");

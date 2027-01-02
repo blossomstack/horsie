@@ -30,14 +30,14 @@ const KIND_STYLE: Record<
 > = {
   ScheduledWakeup: { icon: AlarmClock, label: "Scheduled", color: "var(--status-warning)" },
   BotInboxDigest: { icon: Inbox, label: "Inbox digest", color: "var(--accent)" },
-  BotInboxUrgent: { icon: AlertTriangle, label: "Urgent", color: "var(--status-danger)" },
+  BotInboxUrgent: { icon: AlertTriangle, label: "Urgent", color: "var(--priority-urgent)" },
   BotInboxOther: { icon: Inbox, label: "Inbox", color: "var(--text-secondary)" },
 };
 
 export function severityColor(severity: string): string {
   switch (severity) {
     case "URGENT":
-      return "var(--status-danger)";
+      return "var(--priority-urgent)";
     case "WARNING":
       return "var(--status-warning)";
     case "INFO":

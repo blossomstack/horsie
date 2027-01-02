@@ -750,8 +750,10 @@ describe("EventCard & EventGroup", () => {
   it("renders severity badges and expands/collapses details", () => {
     const event = parseEventNotification(DIGEST)!;
     renderWithRouter(<EventCard event={event} message={msg("e1", "User", [text(DIGEST)])} />);
-    const badges = screen.getAllByTestId("severity-badge").map((b) => b.textContent);
+    const badgeEls = screen.getAllByTestId("severity-badge");
+    const badges = badgeEls.map((b) => b.textContent);
     expect(badges).toEqual(["URGENT", "INFO", "LOW"]);
+    expect(badgeEls[0]).toHaveStyle({ color: "var(--priority-urgent)" });
     expect(screen.getByText("session failed")).toBeInTheDocument();
     expect(screen.getByText("#42 → review: Fix login")).toBeInTheDocument();
     expect(screen.queryByTestId("event-details")).not.toBeInTheDocument();

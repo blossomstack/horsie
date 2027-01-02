@@ -8,10 +8,14 @@ use horsie_extensions::{
     BUILTIN_TI_SESSION_ID, MAX_INTER_SPACE_HOPS, MAX_INTER_SPACE_PAIR_HOPS, ROOT_SPACE_ID,
     prepare_bridge_context,
 };
+use horsie_server::bot_inbox_tool::{BotInboxWakeupMode, claim_bot_inbox_wakeup};
 use horsie_server::inter_space_tool::{
     SPACE_MESSAGE_EVENT_TYPE, SPACE_MESSAGE_LOOP_ALERT_EVENT_TYPE, SPACE_MESSAGE_TOOL_NAME,
 };
-use horsie_server::oversight::{ESCALATE_TOOL_NAME, TI_DELEGATE_TOOL_NAME};
+use horsie_server::oversight::{
+    DELEGATION_FINISHED_EVENT_TYPE, ESCALATE_TOOL_NAME, ESCALATION_EVENT_TYPE,
+    MAINTAINER_REPORT_EVENT_TYPE, MAINTAINER_SOURCE, TI_DELEGATE_TOOL_NAME,
+};
 use horsie_server::{ServerConfig, start_server};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -671,6 +675,216 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
         after_paused_count, before_paused_count,
         "paused maintainer send must not leave a phantom row or burn a hop"
     );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn communication_events_wake_immediately_despite_urgent_threshold_and_long_digest() {
+    let dir = TempDir::new("ti-inter-space-immediate");
+    let handle = start_server(ServerConfig::local_ephemeral(
+        dir.0.clone(),
+        Some("test-token".to_string()),
+    ))
+    .await
+    .expect("start server");
+    let state = handle.state.clone();
+    let store = state.store.clone();
+
+    let ti_bot = store
+        .ensure_builtin_ti_bot(ThinkingLevel::Medium)
+        .expect("ensure Horsie root bot");
+    let space_a = store.create_space("Alpha").expect("create Alpha");
+    let bot_a = store
+        .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
+        .expect("bot A");
+    let space_b = store.create_space("Beta").expect("create Beta");
+    let bot_b = store
+        .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
+        .expect("bot B");
+
+    // Configure strict settings: immediate_min_severity = Urgent and a long 1-hour digest interval.
+    for bot_id in [&bot_a.id, &bot_b.id, &ti_bot.id] {
+        store
+            .update_bot_inbox_settings(
+                bot_id,
+                Some(InboxSeverity::Urgent),
+                Some(3600),
+                None,
+                None,
+            )
+            .expect("update inbox settings");
+    }
+
+    let tools = state.agent.extensions.tools.clone();
+    let space_msg_tool = tools
+        .get(SPACE_MESSAGE_TOOL_NAME)
+        .expect("space_message tool");
+    let escalate_tool = tools.get(ESCALATE_TOOL_NAME).expect("escalate tool");
+    let delegate_tool = tools.get(TI_DELEGATE_TOOL_NAME).expect("delegate tool");
+
+    // 1. `space_message` with kind = "info" (default severity = Info) wakes Beta immediately.
+    let info_send = space_msg_tool
+        .execute(
+            &call_tool(
+                SPACE_MESSAGE_TOOL_NAME,
+                json!({
+                    "action": "send",
+                    "to_space_id": space_b.id,
+                    "kind": "info",
+                    "subject": "FYI deploy complete",
+                    "body": "API v2 is live."
+                }),
+            ),
+            &tool_ctx(&bot_a.session_id),
+        )
+        .await
+        .expect("send info");
+    assert!(!info_send.is_error, "info send failed: {}", result_text(&info_send));
+    let info_json: Value = serde_json::from_str(&result_text(&info_send)).expect("json");
+    assert_eq!(info_json["severity"], "info");
+    let thread_id = info_json["thread_id"].as_str().expect("thread_id").to_string();
+
+    let now = chrono::Utc::now();
+    let b_wakeup = claim_bot_inbox_wakeup(&store, &bot_b.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim Beta wakeup")
+        .expect("space_message kind=info must wake immediately");
+    assert!(!b_wakeup.is_digest, "space_message kind=info must not wait for digest");
+    assert!(b_wakeup.messages.iter().any(|m| m.event_type == SPACE_MESSAGE_EVENT_TYPE));
+
+    // 2. `space_message` with kind = "reply" (default severity = Info) wakes Alpha immediately.
+    let reply_send = space_msg_tool
+        .execute(
+            &call_tool(
+                SPACE_MESSAGE_TOOL_NAME,
+                json!({
+                    "action": "send",
+                    "to_space_id": space_a.id,
+                    "thread_id": thread_id,
+                    "kind": "reply",
+                    "body": "Thanks, noted!"
+                }),
+            ),
+            &tool_ctx(&bot_b.session_id),
+        )
+        .await
+        .expect("send reply");
+    assert!(!reply_send.is_error, "reply send failed: {}", result_text(&reply_send));
+    let reply_json: Value = serde_json::from_str(&result_text(&reply_send)).expect("json");
+    assert_eq!(reply_json["severity"], "info");
+
+    let a_wakeup = claim_bot_inbox_wakeup(&store, &bot_a.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim Alpha wakeup")
+        .expect("space_message kind=reply must wake immediately");
+    assert!(!a_wakeup.is_digest, "space_message kind=reply must not wait for digest");
+    assert!(a_wakeup.messages.iter().any(|m| m.event_type == SPACE_MESSAGE_EVENT_TYPE));
+
+    // 3. `escalate_to_horsie` with kind = "report" (Info `maintainer_report`) wakes root bot immediately.
+    let report_res = escalate_tool
+        .execute(
+            &call_tool(
+                ESCALATE_TOOL_NAME,
+                json!({
+                    "kind": "report",
+                    "summary": "Release branch cut cleanly"
+                }),
+            ),
+            &tool_ctx(&bot_a.session_id),
+        )
+        .await
+        .expect("send report");
+    assert!(!report_res.is_error, "report failed: {}", result_text(&report_res));
+
+    let ti_wakeup = claim_bot_inbox_wakeup(&store, &ti_bot.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim Ti wakeup")
+        .expect("maintainer_report must wake root bot immediately");
+    assert!(!ti_wakeup.is_digest);
+    assert!(ti_wakeup.messages.iter().any(|m| m.event_type == MAINTAINER_REPORT_EVENT_TYPE));
+
+    // 4. `horsie_delegate` with severity = "info" wakes target maintainer immediately.
+    let delegate_res = delegate_tool
+        .execute(
+            &call_tool(
+                TI_DELEGATE_TOOL_NAME,
+                json!({
+                    "space": "Beta",
+                    "task": "Verify staging metrics",
+                    "severity": "info"
+                }),
+            ),
+            &tool_ctx(BUILTIN_TI_SESSION_ID),
+        )
+        .await
+        .expect("delegate task");
+    assert!(!delegate_res.is_error, "delegate failed: {}", result_text(&delegate_res));
+
+    let b_del_wakeup = claim_bot_inbox_wakeup(&store, &bot_b.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim Beta delegation wakeup")
+        .expect("delegated_task at Info must wake immediately");
+    assert!(!b_del_wakeup.is_digest);
+
+    // 5. `delegation_finished` and `escalation` at Info wake root bot immediately.
+    store
+        .enqueue_bot_inbox_message(
+            &ti_bot.id,
+            MAINTAINER_SOURCE,
+            DELEGATION_FINISHED_EVENT_TYPE,
+            InboxSeverity::Info,
+            "[Beta] Finished task",
+            "Done.",
+            "{}",
+        )
+        .expect("enqueue delegation_finished");
+    let ti_del_done = claim_bot_inbox_wakeup(&store, &ti_bot.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim Ti delegation_finished wakeup")
+        .expect("delegation_finished at Info must wake immediately");
+    assert!(!ti_del_done.is_digest);
+
+    store
+        .enqueue_bot_inbox_message(
+            &ti_bot.id,
+            MAINTAINER_SOURCE,
+            ESCALATION_EVENT_TYPE,
+            InboxSeverity::Info,
+            "[Alpha] Info escalation",
+            "FYI.",
+            "{}",
+        )
+        .expect("enqueue info escalation");
+    let ti_esc = claim_bot_inbox_wakeup(&store, &ti_bot.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim Ti escalation wakeup")
+        .expect("escalation at Info must wake immediately");
+    assert!(!ti_esc.is_digest);
+
+    // 6. Explicitly muting `space_message` prevents immediate wake-up.
+    store
+        .update_bot_inbox_settings(
+            &bot_b.id,
+            None,
+            None,
+            Some(vec![SPACE_MESSAGE_EVENT_TYPE.to_string()]),
+            None,
+        )
+        .expect("mute space_message");
+    let muted_send = space_msg_tool
+        .execute(
+            &call_tool(
+                SPACE_MESSAGE_TOOL_NAME,
+                json!({
+                    "action": "send",
+                    "to_space_id": space_b.id,
+                    "kind": "info",
+                    "body": "Muted message"
+                }),
+            ),
+            &tool_ctx(&bot_a.session_id),
+        )
+        .await
+        .expect("send muted info");
+    assert!(!muted_send.is_error);
+    let b_muted = claim_bot_inbox_wakeup(&store, &bot_b.id, BotInboxWakeupMode::Immediate, false, now)
+        .expect("claim muted Beta wakeup");
+    assert!(b_muted.is_none(), "muted space_message must not wake immediately");
 
     handle.shutdown().await.expect("shutdown");
 }
