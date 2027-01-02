@@ -116,6 +116,13 @@ function routeView(route: AppRoute) {
     case "page":
       return <PageViewer pageId={route.pageId} spaceId={route.spaceId} />;
     case "settings":
-      return <SettingsView spaceId={route.spaceId} tab={route.tab} />;
+      return (
+        <SettingsView
+          spaceId={route.spaceId}
+          tab={route.tab}
+          secretSpaceId={route.secretSpaceId}
+          secretName={route.secretName}
+        />
+      );
   }
 }
