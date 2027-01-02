@@ -77,7 +77,8 @@ const SECRETS: McpSecret[] = [
     name: "vault.cmd",
     sourceKind: "command",
     commandArgv: ["op", "read", "op://vault/item/token"],
-    commandEnvKeys: [],
+    commandEnvKeys: ["OP_TOKEN"],
+    commandEnvRefs: { OP_TOKEN: "bootstrap.token" },
     commandTimeoutSecs: 10,
     commandTtlSecs: 300,
     state: "error",
@@ -263,12 +264,16 @@ describe("Settings → Secrets", () => {
 
     const argv = within(editor).getByLabelText("Command");
     expect(argv).toHaveValue("op\nread\nop://vault/item/token");
+    // The existing reference is prefilled from commandEnvRefs.
+    expect(within(editor).getByLabelText("Env variable 1")).toHaveValue("OP_TOKEN");
+    expect(within(editor).getByLabelText("Env secret 1")).toHaveValue("bootstrap.token");
+
     fireEvent.change(argv, { target: { value: "infisical\nsecrets\nget\nTOKEN\n--plain\n" } });
     fireEvent.click(within(editor).getByRole("button", { name: "Add env variable" }));
-    fireEvent.change(within(editor).getByLabelText("Env variable 1"), {
+    fireEvent.change(within(editor).getByLabelText("Env variable 2"), {
       target: { value: "INFISICAL_TOKEN" },
     });
-    const select = within(editor).getByLabelText("Env secret 1");
+    const select = within(editor).getByLabelText("Env secret 2");
     // Only value secrets with "Allow in stdio env" are offered.
     expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
       "Choose secret…",
@@ -284,7 +289,10 @@ describe("Settings → Secrets", () => {
         path: "/api/v1/mcp-secrets/sp-a/vault.cmd/command",
         body: {
           argv: ["infisical", "secrets", "get", "TOKEN", "--plain"],
-          env: { INFISICAL_TOKEN: "{{secret:bootstrap.token}}" },
+          env: {
+            OP_TOKEN: "{{secret:bootstrap.token}}",
+            INFISICAL_TOKEN: "{{secret:bootstrap.token}}",
+          },
           timeoutSecs: 20,
           ttlSecs: 300,
         },
