@@ -526,6 +526,16 @@ async fn changing_the_target_drops_the_kept_alive_cli() {
     )
     .await;
     wait_dead(&pid).await;
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .all(|(sid, _)| sid != &session_id),
+        "changing the target clears the in-flight marker"
+    );
 
     api.handle.shutdown().await.expect("shutdown");
 }
@@ -761,4 +771,43 @@ async fn server_restart_while_waiting_on_background_tasks_emits_session_interrup
     );
 
     api.handle.shutdown().await.expect("second shutdown");
+}
+
+#[tokio::test]
+async fn double_stop_while_waiting_on_background_tasks_emits_single_interrupted() {
+    let data = TempDir::new("ti-cc-bg-double-stop-data");
+    let bin = TempDir::new("ti-cc-bg-double-stop-bin");
+    let api = Api::start(&data.0).await;
+    api.use_fake_claude(&bin.0).await;
+    let (session_id, bot_id, pid) = parked_session(&api, &bin.0).await;
+
+    // Two synchronous Stops back-to-back before the spawned teardown task can run: the first
+    // claims the parked CLI atomically (flipping `is_parked` to false immediately) and the
+    // second is a no-op, so only a single `session_interrupted` event is emitted.
+    let (first, _) = api.handle.state.user_interrupt_session(&session_id);
+    assert!(first, "first stop claims the parked CLI");
+    assert!(
+        !api.handle.state.claude_code.is_parked(&session_id),
+        "is_parked flips to false synchronously before teardown finishes"
+    );
+    let (second, _) = api.handle.state.user_interrupt_session(&session_id);
+    assert!(!second, "second stop sees no parked CLI left to claim");
+
+    wait_dead(&pid).await;
+    assert_eq!(api.get(&format!("sessions/{session_id}")).await["state"], "idle");
+    assert!(finished_reports(&api, &bot_id, &session_id).is_empty());
+    let interrupted = wait_reports(&api, &bot_id, &session_id, "session_interrupted").await;
+    assert_eq!(interrupted.len(), 1, "expected exactly one session_interrupted: {interrupted:?}");
+    assert!(
+        api.handle
+            .state
+            .store
+            .in_flight_turns()
+            .unwrap()
+            .iter()
+            .all(|(sid, _)| sid != &session_id),
+        "double stop clears the in-flight marker"
+    );
+
+    api.handle.shutdown().await.expect("shutdown");
 }

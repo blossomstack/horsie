@@ -1495,13 +1495,25 @@ impl ServerState {
         }
     }
 
-    /// Discards any kept-alive Claude Code CLI parked for `session_id` and clears its in-flight
-    /// restart marker if no turn is currently running.
-    pub async fn discard_parked_session(&self, session_id: &str) {
-        self.claude_code.discard_parked(session_id).await;
-        if !self.shutdown.is_cancelled() && !self.is_session_running(session_id) {
+    /// Clears `session_turns_in_flight` for `session_id` only when the server is not shutting
+    /// down, no turn is active in `active_runs`, and no Claude Code CLI is parked waiting on
+    /// background tasks. Serialized under `active_runs` so it cannot race with a turn starting
+    /// or exiting.
+    fn clear_turn_in_flight_if_idle(&self, session_id: &str) {
+        let runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+        if !self.shutdown.is_cancelled()
+            && !runs.contains_key(session_id)
+            && !self.claude_code.is_parked(session_id)
+        {
             let _ = self.store.clear_turn_in_flight(session_id);
         }
+    }
+
+    /// Discards any kept-alive Claude Code CLI parked for `session_id` and clears its in-flight
+    /// restart marker if the session is now idle.
+    pub async fn discard_parked_session(&self, session_id: &str) {
+        self.claude_code.discard_parked(session_id).await;
+        self.clear_turn_in_flight_if_idle(session_id);
     }
 
     /// Interrupts a running turn (or parked background-task CLI) on `session_id`, awaits runtime
@@ -1543,9 +1555,7 @@ impl ServerState {
                     .await;
             }
         } else if was_parked {
-            if !self.shutdown.is_cancelled() {
-                let _ = self.store.clear_turn_in_flight(session_id);
-            }
+            self.clear_turn_in_flight_if_idle(session_id);
             let report =
                 self.record_session_turn_outcome(session_id, SessionTurnOutcome::Interrupted);
             if let Ok(Some(updated)) = self.store.get_session(session_id) {
@@ -1682,8 +1692,8 @@ impl ServerState {
         }
         let killed_pid = self.agy.force_reset_worker(&sid).await;
         self.runtimes.cancel_session_resources(&sid).await;
-        if !had_active_run && was_running && !self.shutdown.is_cancelled() {
-            let _ = self.store.clear_turn_in_flight(&sid);
+        if !had_active_run && was_running {
+            self.clear_turn_in_flight_if_idle(&sid);
         }
 
         let idle = self
@@ -1914,8 +1924,8 @@ impl ServerState {
         // 2. Await runtime-level resource cancellation (e.g. active/parked external CLIs).
         for sid in &all_ids {
             self.runtimes.cancel_session_resources(sid).await;
-            if !self.shutdown.is_cancelled() && !self.is_session_running(sid) {
-                let _ = self.store.clear_turn_in_flight(sid);
+            self.clear_turn_in_flight_if_idle(sid);
+            if !self.is_session_running(sid) {
                 self.unreported_cancels
                     .lock()
                     .expect("unreported_cancels mutex poisoned")
@@ -2092,13 +2102,20 @@ impl ServerState {
         &self,
         session_id: &str,
     ) -> (bool, Option<horsie_core::InboxMessage>) {
-        let token = self
-            .active_runs
-            .lock()
-            .expect("active_runs mutex poisoned")
-            .get(session_id)
-            .cloned();
-        let was_parked = token.is_none() && self.claude_code.is_parked(session_id);
+        // Check `active_runs` and claim any parked CLI synchronously under `active_runs` so
+        // concurrent Stops or a racing `watch_parked_cli` exit can never double-emit an outcome,
+        // and `is_parked(session_id)` flips to `false` before we return or deliver events.
+        let (token, taken_parked) = {
+            let runs = self.active_runs.lock().expect("active_runs mutex poisoned");
+            let token = runs.get(session_id).cloned();
+            let taken_parked = if token.is_none() {
+                self.claude_code.take_parked_for_discard(session_id)
+            } else {
+                None
+            };
+            (token, taken_parked)
+        };
+        let was_parked = taken_parked.is_some();
         self.cancel_session_interactive_prompts(session_id, "Session cancelled");
         let runtimes = self.runtimes.clone();
         let sid = session_id.to_string();
@@ -2122,6 +2139,9 @@ impl ServerState {
                     Some(guard) => guard,
                     None => lock.lock_owned().await,
                 };
+                if let Some(discard) = taken_parked {
+                    discard.kill().await;
+                }
                 runtimes.cancel_session_resources(&sid).await;
                 if was_parked {
                     let _ = event_tx.send(ServerEvent::SessionsUpdated(StateChangePayload::new(
@@ -2135,9 +2155,7 @@ impl ServerState {
             tok.cancel();
             (true, None)
         } else if was_parked {
-            if !self.shutdown.is_cancelled() {
-                let _ = self.store.clear_turn_in_flight(session_id);
-            }
+            self.clear_turn_in_flight_if_idle(session_id);
             let report =
                 self.record_session_turn_outcome(session_id, SessionTurnOutcome::Interrupted);
             (true, report)
@@ -2480,9 +2498,7 @@ impl ServerState {
                 ))
             )),
         };
-        if !self.shutdown.is_cancelled() && !self.is_session_running(session_id) {
-            let _ = self.store.clear_turn_in_flight(session_id);
-        }
+        self.clear_turn_in_flight_if_idle(session_id);
         let report = self.record_session_turn_outcome(session_id, outcome);
         if let Ok(Some(updated)) = self.store.get_session(session_id) {
             self.emit_session_updated(&updated);
@@ -2501,12 +2517,9 @@ impl ServerState {
         };
         // The session moved to another runtime: drop the CLI rather than run that runtime.
         if !matches!(sess.target, AgentTarget::ClaudeCode { .. }) {
-            if !self.is_session_running(session_id) {
-                let _ = self.store.clear_turn_in_flight(session_id);
-            }
-            let cc = self.claude_code.clone();
+            let state = self.clone();
             let sid = session_id.to_string();
-            tokio::spawn(async move { cc.discard_parked(&sid).await });
+            tokio::spawn(async move { state.discard_parked_session(&sid).await });
             return;
         }
         let unattended = matches!(self.store.get_bot_by_session_id(session_id), Ok(Some(_)));
@@ -2621,6 +2634,9 @@ impl ServerState {
             return RunTransition::Resume;
         }
         runs.remove(session_id);
+        if !self.shutdown.is_cancelled() && !self.claude_code.is_parked(session_id) {
+            let _ = self.store.clear_turn_in_flight(session_id);
+        }
         self.pause_cancels
             .lock()
             .expect("pause_cancels mutex poisoned")
@@ -2932,6 +2948,9 @@ impl ServerState {
             }
             let mut runs = self.active_runs.lock().expect("active_runs mutex poisoned");
             runs.remove(&session_id);
+            if !self.shutdown.is_cancelled() && !self.claude_code.is_parked(&session_id) {
+                let _ = self.store.clear_turn_in_flight(&session_id);
+            }
             self.pause_cancels
                 .lock()
                 .expect("pause_cancels mutex poisoned")

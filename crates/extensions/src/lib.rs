@@ -37,8 +37,8 @@ pub use agy_auth::{
 };
 pub use background_jobs::{BackgroundJobManager, JobSnapshot, JobStatus, JobSummary};
 pub use claude_code::{
-    ClaudeCodeRuntime, ExternalAgentConfigResolver, ParkedCliEvent, ParkedCliHandler,
-    map_permission_mode,
+    ClaudeCodeRuntime, ExternalAgentConfigResolver, ParkedCliDiscard, ParkedCliEvent,
+    ParkedCliHandler, map_permission_mode,
 };
 pub use claude_code_gate::{
     CLAUDE_CODE_GATE_TOOL_MATCHER, ClaudeCodeGatePluginDir, ClaudeCodePreToolUseGate,
