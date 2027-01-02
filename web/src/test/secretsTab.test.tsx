@@ -358,6 +358,41 @@ describe("Settings → Secrets", () => {
     expect(screen.queryByTestId("secret-editor-notes.key")).toBeNull();
   });
 
+  it("treats malformed or unknown settings links as inert and uses the item's space", () => {
+    // Malformed percent-escapes must not throw (URIError) during render.
+    expect(() => parseRoute("/settings/%E0%A4%A")).not.toThrow();
+    expect(parseInboxDeepLink("horsie://settings/%E0%A4%A", [])).toBeNull();
+    expect(parseSafeLinkTarget("horsie://settings/%E0%A4%A", [])).toBeNull();
+    expect(parseInboxDeepLink("horsie://settings/bogus", [])).toBeNull();
+
+    // No `space=`: fall back to the inbox item's space.
+    expect(parseInboxDeepLink("horsie://settings/secrets?name=notes.key", [], "sp-a")).toEqual({
+      type: "route",
+      route: { kind: "settings", tab: "secrets", secretSpaceId: "sp-a", secretName: "notes.key" },
+    });
+
+    // The button label agrees with routing for legacy and mixed-case links.
+    expect(linkButtonLabel("ti://settings/secrets?name=x.y")).toBe("Open Secrets");
+    expect(linkButtonLabel("HORSIE://Settings/Secrets")).toBe("Open Secrets");
+    expect(parseInboxDeepLink("ti://settings/secrets?space=sp-a", [])).toEqual({
+      type: "route",
+      route: { kind: "settings", tab: "secrets", secretSpaceId: "sp-a" },
+    });
+  });
+
+  it("refuses to add a secret whose name already exists", async () => {
+    const requests: Req[] = [];
+    renderSecrets(requests, SECRETS_ROUTE);
+    await screen.findByTestId("secret-row-github.token");
+    fireEvent.click(screen.getByRole("button", { name: "Add secret" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "github.token" } });
+    const addButtons = screen.getAllByRole("button", { name: "Add secret" });
+    fireEvent.click(addButtons[addButtons.length - 1]);
+    expect(await screen.findByText(/already exists/)).toBeInTheDocument();
+    expect(screen.getByTestId("secret-editor-github.token")).toBeInTheDocument();
+    expect(requests.some((r) => r.method === "PUT")).toBe(false);
+  });
+
   it("links an MCP server's secret issue to the Secrets settings", () => {
     let current: AppRoute = { kind: "horsie" };
     function Capture() {

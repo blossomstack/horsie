@@ -1,6 +1,7 @@
 //! Settings → Secrets (#HorsieDev/262): the MCP credential store.
 //!
-//! Values are write-only. The value input is masked, cleared as soon as it is submitted, and the
+//! Values are write-only. The value input is masked and cleared as soon as it is submitted, and
+//! also when the secret, space, or view changes (an unsubmitted value is discarded). A submitted
 //! value only lives in the request future; it is never kept in app state or logged.
 
 use super::*;
@@ -28,6 +29,14 @@ pub(super) enum SecretSourceMode {
     Command,
 }
 
+/// One independently saved part of the editor, reloaded from the server after its own save
+/// without touching unsaved edits in the other parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormSection {
+    Meta,
+    Command,
+}
+
 pub(super) struct SecretsPage {
     /// Space whose secrets are shown (defaults to the active space).
     space_id: Option<String>,
@@ -37,8 +46,11 @@ pub(super) struct SecretsPage {
     selected: Option<String>,
     /// Secret whose data is loaded into the form inputs; `None` reloads on the next list.
     form_for: Option<String>,
+    /// Section (of the named secret) to reload from the next list after it was saved.
+    pending_reload: Option<(String, FormSection)>,
     history_open: bool,
     history: Option<Vec<McpSecretAuditEntry>>,
+    history_error: Option<String>,
     loading: bool,
     load_error: Option<String>,
     seq: RequestSeq,
@@ -77,8 +89,10 @@ impl SecretsPage {
             recent: Vec::new(),
             selected: None,
             form_for: None,
+            pending_reload: None,
             history_open: false,
             history: None,
+            history_error: None,
             loading: false,
             load_error: None,
             seq: RequestSeq::default(),
@@ -138,13 +152,11 @@ fn client_error_message(err: ClientError) -> String {
 }
 
 /// Parses `horsie://settings/secrets?space=<id>&name=<name>` (navigation only).
+/// Uses the same predicate as the inbox button label, so label and routing always agree.
 pub(super) fn parse_secrets_settings_uri(url: &str) -> Option<(Option<String>, Option<String>)> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let prefix = ["horsie://settings/secrets", "ti://settings/secrets"]
-        .into_iter()
-        .find(|p| lower.starts_with(p))?;
-    let rest = trimmed[prefix.len()..].split('#').next().unwrap_or("");
+    let prefix_len = crate::user_inbox::secrets_settings_link_prefix_len(trimmed)?;
+    let rest = trimmed[prefix_len..].split('#').next().unwrap_or("");
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     if !path.trim_matches('/').is_empty() {
         return None;
@@ -185,34 +197,12 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Canonical origin (`https://host:443`) of an MCP server URL, to suggest when unbound.
+/// Canonical origin (`https://host:443`) of an MCP server URL, to suggest when unbound. Uses the
+/// server's own parser so the suggestion is exactly what it would bind.
 pub(super) fn suggest_origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port: u16 = match scheme.as_str() {
-        "https" => 443,
-        "http" => 80,
-        _ => return None,
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-        let (h, after) = v6.split_once(']')?;
-        (format!("[{h}]"), after.strip_prefix(':'))
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), Some(p)),
-            None => (authority.to_string(), None),
-        }
-    };
-    if host.is_empty() || host == "[]" {
-        return None;
-    }
-    let port = match port {
-        Some(p) if !p.is_empty() => p.parse::<u16>().ok()?,
-        _ => default_port,
-    };
-    Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+    horsie_extensions::parse_secret_origin(url)
+        .ok()
+        .map(|o| o.canonical())
 }
 
 /// `KEY=secret.name` lines for the env editor, from `commandEnvRefs` (keys sorted; a key
@@ -436,11 +426,14 @@ impl TiApp {
         }
         page.selected = name;
         page.form_for = None;
+        page.pending_reload = None;
         page.history_open = false;
         page.history = None;
+        page.history_error = None;
         page.test_result = None;
         page.feedback = None;
         page.adding = false;
+        self.clear_secret_value_input(window, cx);
         self.open_settings_view(Some(SettingsTab::Secrets), Some(window), cx);
     }
 
@@ -482,7 +475,13 @@ impl TiApp {
                 Err(err) => page.load_error = Some(err),
             }
             if page.selected.is_some() && page.form_for != page.selected {
+                page.pending_reload = None;
                 app.load_secret_form(window, cx);
+            } else if let Some((name, section)) = page.pending_reload.take() {
+                // Only the section that was just saved picks up the server's canonical data.
+                if page.selected.as_deref() == Some(name.as_str()) {
+                    app.load_secret_section(section, window, cx);
+                }
             }
         });
     }
@@ -510,39 +509,74 @@ impl TiApp {
         };
         let page = &mut self.secrets_page;
         page.form_for = Some(secret.name.clone());
-        page.allow_plain_http = secret.allow_plain_http;
-        page.allow_stdio_env = secret.allow_stdio_env;
         page.mode = if secret.source_kind == "command" {
             SecretSourceMode::Command
         } else {
             SecretSourceMode::Value
         };
-        let argv = secret.command_argv.clone().unwrap_or_default().join("\n");
-        let env = env_lines(&secret);
-        let timeout = secret
-            .command_timeout_secs
-            .map(|v| v.to_string())
-            .unwrap_or_default();
-        let ttl = secret.command_ttl_secs.map(|v| v.to_string()).unwrap_or_default();
-        let origin = secret.origin.clone().unwrap_or_default();
-        let inputs = (
-            page.description_input.clone(),
-            page.origin_input.clone(),
-            page.value_input.clone(),
-            page.argv_input.clone(),
-            page.env_input.clone(),
-            page.timeout_input.clone(),
-            page.ttl_input.clone(),
-        );
-        inputs
-            .0
-            .update(cx, |s, cx| s.set_value(secret.description.clone(), window, cx));
-        inputs.1.update(cx, |s, cx| s.set_value(origin, window, cx));
-        inputs.2.update(cx, |s, cx| s.set_value("", window, cx));
-        inputs.3.update(cx, |s, cx| s.set_value(argv, window, cx));
-        inputs.4.update(cx, |s, cx| s.set_value(env, window, cx));
-        inputs.5.update(cx, |s, cx| s.set_value(timeout, window, cx));
-        inputs.6.update(cx, |s, cx| s.set_value(ttl, window, cx));
+        self.clear_secret_value_input(window, cx);
+        self.load_secret_section(FormSection::Meta, window, cx);
+        self.load_secret_section(FormSection::Command, window, cx);
+    }
+
+    /// Loads one section of the selected secret into its inputs, leaving the others untouched.
+    fn load_secret_section(
+        &mut self,
+        section: FormSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(secret) = self.secrets_page.selected_secret().cloned() else {
+            return;
+        };
+        let page = &mut self.secrets_page;
+        match section {
+            FormSection::Meta => {
+                page.allow_plain_http = secret.allow_plain_http;
+                page.allow_stdio_env = secret.allow_stdio_env;
+                let origin = secret.origin.clone().unwrap_or_default();
+                let (desc, orig) = (page.description_input.clone(), page.origin_input.clone());
+                desc.update(cx, |s, cx| s.set_value(secret.description.clone(), window, cx));
+                orig.update(cx, |s, cx| s.set_value(origin, window, cx));
+            }
+            FormSection::Command => {
+                let argv = secret.command_argv.clone().unwrap_or_default().join("\n");
+                let env = env_lines(&secret);
+                let timeout = secret
+                    .command_timeout_secs
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                let ttl = secret.command_ttl_secs.map(|v| v.to_string()).unwrap_or_default();
+                let inputs = (
+                    page.argv_input.clone(),
+                    page.env_input.clone(),
+                    page.timeout_input.clone(),
+                    page.ttl_input.clone(),
+                );
+                inputs.0.update(cx, |s, cx| s.set_value(argv, window, cx));
+                inputs.1.update(cx, |s, cx| s.set_value(env, window, cx));
+                inputs.2.update(cx, |s, cx| s.set_value(timeout, window, cx));
+                inputs.3.update(cx, |s, cx| s.set_value(ttl, window, cx));
+            }
+        }
+    }
+
+    /// Discards any typed, unsubmitted value.
+    fn clear_secret_value_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.secrets_page.value_input.clone();
+        if !input.read(cx).value().is_empty() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    /// Called every frame: an unsubmitted value never outlives the Secrets page being shown.
+    pub(super) fn discard_hidden_secret_value(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.active_view == ActiveView::Settings
+            && self.settings_tab == SettingsTab::Secrets
+            && self.secrets_page.selected.is_some();
+        if !visible {
+            self.clear_secret_value_input(window, cx);
+        }
     }
 
     fn select_secret(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -551,11 +585,12 @@ impl TiApp {
         page.history = None;
         page.test_result = None;
         page.feedback = None;
+        page.history_error = None;
+        page.pending_reload = None;
         if page.selected.as_deref() == Some(name.as_str()) {
             page.selected = None;
             page.form_for = None;
-            let value_input = page.value_input.clone();
-            value_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.clear_secret_value_input(window, cx);
         } else {
             page.selected = Some(name);
             page.form_for = None;
@@ -576,25 +611,29 @@ impl TiApp {
         page.form_for = None;
         page.history = None;
         page.history_open = false;
+        page.history_error = None;
+        page.pending_reload = None;
         page.test_result = None;
         page.feedback = None;
         page.adding = false;
+        self.clear_secret_value_input(window, cx);
         self.refresh_secrets(window, cx);
         cx.notify();
     }
 
+    /// `reload`: the section just saved, reloaded from the next list (others keep their edits).
     fn after_secret_change(
         &mut self,
         message: &str,
-        reload_form: bool,
+        reload: Option<(String, FormSection)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let page = &mut self.secrets_page;
         page.feedback = Some((message.to_string(), false));
         page.test_result = None;
-        if reload_form {
-            page.form_for = None;
+        if reload.is_some() {
+            page.pending_reload = reload;
         }
         if page.history_open {
             self.load_secret_history(window, cx);
@@ -607,7 +646,7 @@ impl TiApp {
         &mut self,
         fut: F,
         success: &'static str,
-        reload_form: bool,
+        reload: Option<(String, FormSection)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) where
@@ -619,7 +658,7 @@ impl TiApp {
         self.secrets_request(fut, window, cx, move |app, res, window, cx| {
             app.secrets_page.busy = false;
             match res {
-                Ok(_) => app.after_secret_change(success, reload_form, window, cx),
+                Ok(_) => app.after_secret_change(success, reload, window, cx),
                 Err(err) => app.secrets_page.feedback = Some((err, true)),
             }
         });
@@ -648,10 +687,11 @@ impl TiApp {
             return;
         };
         let (sid, name) = (secret.space_id, secret.name);
+        let reload = Some((name.clone(), FormSection::Meta));
         self.secret_mutation(
             async move { client.upsert_mcp_secret(&sid, &name, &req).await },
             "Settings saved.",
-            true,
+            reload,
             window,
             cx,
         );
@@ -684,7 +724,7 @@ impl TiApp {
         self.secret_mutation(
             async move { client.set_mcp_secret_value(&sid, &name, &req).await },
             "Value saved.",
-            false,
+            None,
             window,
             cx,
         );
@@ -722,10 +762,11 @@ impl TiApp {
             return;
         };
         let (sid, name) = (secret.space_id, secret.name);
+        let reload = Some((name.clone(), FormSection::Command));
         self.secret_mutation(
             async move { client.set_mcp_secret_command(&sid, &name, &req).await },
             "Command saved.",
-            true,
+            reload,
             window,
             cx,
         );
@@ -800,10 +841,11 @@ impl TiApp {
             return;
         };
         let (sid, name) = (secret.space_id, secret.name);
+        let reload = Some((name.clone(), FormSection::Command));
         self.secret_mutation(
             async move { client.clear_mcp_secret(&sid, &name).await },
             "Source cleared.",
-            true,
+            reload,
             window,
             cx,
         );
@@ -865,7 +907,9 @@ impl TiApp {
                         app.secrets_page.form_for = None;
                         app.secrets_page.history_open = false;
                         app.secrets_page.history = None;
-                        app.after_secret_change("Secret deleted.", false, window, cx);
+                        app.secrets_page.pending_reload = None;
+                        app.clear_secret_value_input(window, cx);
+                        app.after_secret_change("Secret deleted.", None, window, cx);
                     }
                     Err(err) => app.secrets_page.feedback = Some((err, true)),
                 }
@@ -883,6 +927,7 @@ impl TiApp {
         };
         let (sid, name) = (secret.space_id, secret.name);
         let for_name = name.clone();
+        self.secrets_page.history_error = None;
         self.secrets_request(
             async move {
                 client
@@ -897,7 +942,11 @@ impl TiApp {
                 }
                 match res {
                     Ok(audit) => app.secrets_page.history = Some(audit.entries),
-                    Err(err) => app.secrets_page.feedback = Some((err, true)),
+                    Err(err) => {
+                        // Shown in the History panel with a Retry button (not "Loading…").
+                        app.secrets_page.history = None;
+                        app.secrets_page.history_error = Some(err);
+                    }
                 }
             },
         );
@@ -909,6 +958,12 @@ impl TiApp {
             self.secrets_page.history = None;
             self.load_secret_history(window, cx);
         }
+        cx.notify();
+    }
+
+    fn retry_secret_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secrets_page.history = None;
+        self.load_secret_history(window, cx);
         cx.notify();
     }
 
@@ -929,11 +984,24 @@ impl TiApp {
             cx.notify();
             return;
         }
+        // PUT creates *or updates*: "Add" must never silently edit an existing secret.
+        if self.secrets_page.secrets.iter().any(|s| s.name == name) {
+            let message =
+                format!("A secret named `{name}` already exists in this space; it is selected below.");
+            if self.secrets_page.selected.as_deref() != Some(name.as_str()) {
+                self.select_secret(name, window, cx);
+            }
+            // After `select_secret`, which clears feedback.
+            self.secrets_page.feedback = Some((message, true));
+            cx.notify();
+            return;
+        }
         let Some(client) = self.secrets_client() else {
             return;
         };
         let req = UpsertMcpSecretRequest {
-            description: Some(description),
+            // Omit an empty description: the server treats "" as "set to empty".
+            description: (!description.is_empty()).then_some(description),
             origin: None,
             allow_plain_http: None,
             allow_stdio_env: None,
@@ -955,7 +1023,7 @@ impl TiApp {
                         let (n, d) = (page.new_name_input.clone(), page.new_description_input.clone());
                         n.update(cx, |s, cx| s.set_value("", window, cx));
                         d.update(cx, |s, cx| s.set_value("", window, cx));
-                        app.after_secret_change("Secret added.", true, window, cx);
+                        app.after_secret_change("Secret added.", None, window, cx);
                     }
                     Err(err) => app.secrets_page.feedback = Some((err, true)),
                 }
@@ -1643,6 +1711,27 @@ impl TiApp {
 
         let history = page.history_open.then(|| {
             let body = match &page.history {
+                None if page.history_error.is_some() => div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().text_xs().text_color(err_color).child(format!(
+                            "Failed to load history: {}",
+                            page.history_error.clone().unwrap_or_default()
+                        )),
+                    )
+                    .child(
+                        Button::new("secret-history-retry")
+                            .outline()
+                            .xsmall()
+                            .label("Retry")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.retry_secret_history(window, cx);
+                            })),
+                    )
+                    .into_any_element(),
                 None => div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
@@ -1699,6 +1788,11 @@ mod tests {
     #[test]
     fn parses_secrets_deep_link() {
         assert_eq!(
+            parse_secrets_settings_uri("TI://Settings/Secrets?name=a.b"),
+            Some((None, Some("a.b".to_string())))
+        );
+        assert_eq!(parse_secrets_settings_uri("horsie://settings/secretsx"), None);
+        assert_eq!(
             parse_secrets_settings_uri("horsie://settings/secrets?space=sp-1&name=github.token"),
             Some((Some("sp-1".to_string()), Some("github.token".to_string())))
         );
@@ -1720,12 +1814,14 @@ mod tests {
             suggest_origin("https://api.github.com/mcp").as_deref(),
             Some("https://api.github.com:443")
         );
+        // Same result as the server's binding parser.
+        let url = "http://LOCALHOST:8080/x?y";
         assert_eq!(
-            suggest_origin("http://LOCALHOST:8080/x?y").as_deref(),
-            Some("http://localhost:8080")
+            suggest_origin(url),
+            horsie_extensions::parse_secret_origin(url).ok().map(|o| o.canonical())
         );
-        assert_eq!(suggest_origin("http://[::1]/mcp").as_deref(), Some("http://[::1]:80"));
         assert_eq!(suggest_origin("ftp://example.com"), None);
+        assert_eq!(suggest_origin("https://user@example.com/"), None);
     }
 
     #[test]

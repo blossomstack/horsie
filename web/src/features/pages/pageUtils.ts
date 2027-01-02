@@ -441,7 +441,8 @@ export function parseSafeLinkTarget(
   }
 
   if (kind === "settings") {
-    return { kind: "route", route: parseSettingsDeepLink(schemeMatch[2].split("#")[0]) };
+    const route = parseSettingsDeepLink(schemeMatch[2], fallbackSpaceId);
+    return route ? { kind: "route", route } : null;
   }
 
   if (kind === "space") {
