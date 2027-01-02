@@ -1,0 +1,55 @@
+package horsie.voice_lexicon;
+
+/// A single ranked vocabulary term learned from Horsie history (#HorsieDev/265).
+struct VoiceLexiconTerm {
+    /// Display surface form (e.g. `TinyASR`, `#HorsieDev/265`, `voice_lexicon`).
+    term: String,
+    /// Composite relevance score (TF-IDF * recency decay * shape/PMI boosts).
+    score: f64,
+    /// Scope where this term was ranked (`"session"`, `"space"`, or `"global"`).
+    scope: String,
+}
+
+/// A user-corrected speech-to-text confusion pair (`heard -> intended`).
+struct VoiceConfusion {
+    heard: String,
+    intended: String,
+    count: u64,
+}
+
+/// Response from `GET /api/v1/voice/lexicon`.
+struct VoiceLexiconResponse {
+    enabled: bool,
+    #[skip_if_none]
+    updated_at: Option<String>,
+    term_count: u64,
+    confusion_count: u64,
+    /// Dynamic top-N hotwords (default 32) blended from session + space + global terms.
+    hotwords: Vec<String>,
+    /// Ranked vocabulary terms for phonetic post-correction.
+    terms: Vec<VoiceLexiconTerm>,
+    /// User edit confusion pairs (`heard -> intended`).
+    confusions: Vec<VoiceConfusion>,
+}
+
+/// Request body for `POST /api/v1/voice/confusions`.
+struct RecordVoiceConfusionRequest {
+    heard: String,
+    intended: String,
+    #[skip_if_none]
+    space_id: Option<String>,
+}
+
+/// Request body for `PATCH /api/v1/voice/lexicon/settings`.
+struct UpdateVoiceLexiconSettingsRequest {
+    enabled: bool,
+}
+
+/// Response from `PATCH /api/v1/voice/lexicon/settings`.
+struct VoiceLexiconSettingsResponse {
+    enabled: bool,
+    #[skip_if_none]
+    updated_at: Option<String>,
+    term_count: u64,
+    confusion_count: u64,
+}
