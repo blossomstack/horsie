@@ -39,6 +39,9 @@ pub mod horsie {
     pub mod user_inbox {
         include!(concat!(env!("OUT_DIR"), "/horsie/user_inbox/mod.rs"));
     }
+    pub mod voice_lexicon {
+        include!(concat!(env!("OUT_DIR"), "/horsie/voice_lexicon/mod.rs"));
+    }
 }
 
 pub use horsie::bots;
@@ -53,6 +56,7 @@ pub use horsie::sessions;
 pub use horsie::settings;
 pub use horsie::spaces;
 pub use horsie::user_inbox;
+pub use horsie::voice_lexicon;
 
 #[cfg(test)]
 mod tests {
@@ -579,5 +583,48 @@ mod tests {
         let decoded_min: pages::PageBlock =
             serde_json::from_value(min_json).expect("deserialize minimal ImageBlock");
         assert_eq!(decoded_min, minimal);
+    }
+
+    #[test]
+    fn camel_case_json_roundtrip_for_voice_lexicon() {
+        let resp = voice_lexicon::VoiceLexiconResponse::new(
+            true,
+            Some("2027-01-02T14:00:00Z".to_string()),
+            42,
+            3,
+            vec!["TinyASR".to_string(), "#HorsieDev/265".to_string()],
+            vec![voice_lexicon::VoiceLexiconTerm::new(
+                "TinyASR".to_string(),
+                9.5,
+                "space".to_string(),
+            )],
+            vec![voice_lexicon::VoiceConfusion::new(
+                "tiny acer".to_string(),
+                "TinyASR".to_string(),
+                4,
+            )],
+        );
+        let json = serde_json::to_value(&resp).expect("serialize VoiceLexiconResponse");
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["updatedAt"], "2027-01-02T14:00:00Z");
+        assert_eq!(json["termCount"], 42);
+        assert_eq!(json["confusionCount"], 3);
+        assert_eq!(json["hotwords"][0], "TinyASR");
+        assert_eq!(json["terms"][0]["scope"], "space");
+        assert_eq!(json["confusions"][0]["intended"], "TinyASR");
+        let decoded: voice_lexicon::VoiceLexiconResponse =
+            serde_json::from_value(json).expect("deserialize VoiceLexiconResponse");
+        assert_eq!(decoded, resp);
+
+        let req = voice_lexicon::RecordVoiceConfusionRequest::new(
+            "horse dev".to_string(),
+            "HorsieDev".to_string(),
+            Some("space-1".to_string()),
+        );
+        let req_json = serde_json::to_value(&req).expect("serialize RecordVoiceConfusionRequest");
+        assert_eq!(req_json["spaceId"], "space-1");
+        let decoded_req: voice_lexicon::RecordVoiceConfusionRequest =
+            serde_json::from_value(req_json).expect("deserialize RecordVoiceConfusionRequest");
+        assert_eq!(decoded_req, req);
     }
 }

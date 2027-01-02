@@ -12,6 +12,7 @@ pub mod sessions;
 pub mod settings;
 pub mod spaces;
 pub mod user_inbox;
+pub mod voice_lexicon;
 
 use crate::auth::{AuthConfig, bearer_auth_middleware};
 use crate::error::ServerError;
@@ -398,11 +399,40 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/mcp-secrets/{space_id}/{name}/source",
             axum::routing::delete(secrets::clear_mcp_secret),
         )
+        .route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            bearer_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // 11. Opt-in decoupled Voice Lexicon (#HorsieDev/265)
+    let voice_lexicon_service = match crate::voice_lexicon::VoiceLexiconService::open(
+        &state.data_dir,
+        state.store.clone(),
+        state.shutdown.clone(),
+    ) {
+        Ok(svc) => Some(svc),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize voice_lexicon service");
+            None
+        }
+    };
+    let protected_voice_v1 = Router::new()
+        .route(
+            "/voice/lexicon",
+            get(voice_lexicon::get_lexicon).delete(voice_lexicon::delete_lexicon),
+        )
+        .route(
+            "/voice/lexicon/settings",
+            axum::routing::patch(voice_lexicon::update_settings),
+        )
+        .route("/voice/confusions", post(voice_lexicon::record_confusion))
         .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware))
-        .with_state(state);
+        .with_state(voice_lexicon_service);
 
     let api_v1 = public_api_v1
         .merge(protected_api_v1)
+        .merge(protected_voice_v1)
         .fallback(api_not_found);
 
     Router::new()
