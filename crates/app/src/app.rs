@@ -11399,13 +11399,22 @@ impl TiApp {
         };
         if let Some(url) = link {
             let label = link_button_label(&url);
+            let item_space_id = item.space_id.clone();
             extras.push(
                 Button::new(SharedString::from(format!("user-inbox-link-{item_id}")))
                     .outline()
                     .small()
                     .label(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.handle_ti_link_url(&url, window, cx);
+                        // A Secrets link without `space=` refers to the inbox item's space.
+                        if let Some((space, name)) =
+                            secrets_page::parse_secrets_settings_uri(&url)
+                        {
+                            let space = space.or_else(|| Some(item_space_id.clone()));
+                            this.open_secrets_settings(space, name, window, cx);
+                        } else {
+                            this.handle_ti_link_url(&url, window, cx);
+                        }
                     }))
                     .into_any_element(),
             );
@@ -35094,6 +35103,8 @@ impl Render for TiApp {
             self.last_tray_running_count = running_count;
             update_running_sessions(running_count);
         }
+        // An unsubmitted secret value never outlives the Secrets editor being on screen.
+        self.discard_hidden_secret_value(window, cx);
         if matches!(self.active_view, ActiveView::Chat | ActiveView::Bot) {
             self.ensure_timeline_fresh();
         }

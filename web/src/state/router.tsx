@@ -64,7 +64,7 @@ export function parseRoute(rawPath: string, rawSearch = ""): AppRoute {
   const pathname = queryIdx >= 0 ? rawPath.slice(0, queryIdx) : rawPath;
   const search = rawSearch || (queryIdx >= 0 ? rawPath.slice(queryIdx) : "");
   const clean = pathname.replace(/\/+$/, "") || "/";
-  const parts = clean.split("/").filter(Boolean).map(decodeURIComponent);
+  const parts = clean.split("/").filter(Boolean).map(safeDecode);
 
   if (parts.length === 0 || parts[0] === "hq") {
     return { kind: "horsie" };
@@ -109,12 +109,37 @@ export function parseRoute(rawPath: string, rawSearch = ""): AppRoute {
   return { kind: "horsie" };
 }
 
+/** `decodeURIComponent` that returns the input instead of throwing on malformed escapes. */
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** True for `horsie://settings/secrets…` (and legacy `ti://`, any case): the Secrets deep link. */
+export function isSecretsSettingsLink(link: string): boolean {
+  return /^(?:horsie|ti):\/\/settings\/secrets(?:[/?#]|$)/i.test(link.trim());
+}
+
 /**
  * Resolves the part after `horsie://settings/` (e.g. `secrets?space=sp-1&name=github.token`) to a
- * settings route. Navigation only.
+ * settings route. Navigation only. Returns `null` (an inert link) unless it names a known settings
+ * tab. A Secrets link without `space=` uses `fallbackSpaceId` (e.g. the inbox item's space).
  */
-export function parseSettingsDeepLink(rest: string): AppRoute {
-  return parseRoute(`/settings/${rest.replace(/^\/+/, "")}`);
+export function parseSettingsDeepLink(rest: string, fallbackSpaceId?: string): AppRoute | null {
+  const link = rest.split("#")[0].replace(/^\/+/, "");
+  const queryIdx = link.indexOf("?");
+  // Tab names are case-insensitive in links (like the scheme); query values are kept as-is.
+  const path = (queryIdx >= 0 ? link.slice(0, queryIdx) : link).toLowerCase();
+  const query = queryIdx >= 0 ? link.slice(queryIdx) : "";
+  const route = parseRoute(`/settings/${path}`, query);
+  if (route.kind !== "settings" || !route.tab) return null;
+  if (route.tab === "secrets" && !route.secretSpaceId && fallbackSpaceId) {
+    return { ...route, secretSpaceId: fallbackSpaceId };
+  }
+  return route;
 }
 
 export function formatRoute(route: AppRoute): string {

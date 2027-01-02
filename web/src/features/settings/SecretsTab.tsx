@@ -294,6 +294,7 @@ function SecretEditor({
   const [confirm, setConfirm] = useState<"clear" | "delete" | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<McpSecretAuditEntry[] | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   const metaReq = buildMetaUpdate(meta, metaDraft);
   const cmdDirty = JSON.stringify(cmdDraft) !== cmdKey;
@@ -304,15 +305,21 @@ function SecretEditor({
     : (secret.referencedBy.map((r) => suggestOrigin(r.url)).find(Boolean) ?? null);
 
   const loadHistory = useCallback(async () => {
+    setHistoryError(null);
     try {
       const res = await listMcpSecretAudit(api, { spaceId, name, limit: 50 });
       setHistory(res.entries);
     } catch (e) {
-      setError(errorMessage(e, "Failed to load history."));
+      setHistory(null);
+      setHistoryError(errorMessage(e, "Failed to load history."));
     }
   }, [api, spaceId, name]);
 
+  // Synchronous in-flight guard: `busy` state lags a render, so Enter + click could both fire.
+  const busyRef = useRef(false);
   const run = async (label: string, action: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(label);
     setError(null);
     setNotice(null);
@@ -321,6 +328,7 @@ function SecretEditor({
     } catch (e) {
       setError(errorMessage(e, "Request failed."));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
@@ -340,6 +348,7 @@ function SecretEditor({
     });
 
   const saveValue = () => {
+    if (busyRef.current || !valueInput) return;
     const value = valueInput;
     setValueInput("");
     if (value.length < MIN_VALUE_LEN) {
@@ -382,7 +391,10 @@ function SecretEditor({
   const toggleHistory = () => {
     const next = !historyOpen;
     setHistoryOpen(next);
-    if (next) void loadHistory();
+    if (next) {
+      setHistory(null);
+      void loadHistory();
+    }
   };
 
   const updateEnvRow = (idx: number, patch: Partial<EnvRow>) =>
@@ -529,7 +541,7 @@ function SecretEditor({
                 value={valueInput}
                 onChange={(e) => setValueInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && valueInput) saveValue();
+                  if (e.key === "Enter" && valueInput && busy === null) saveValue();
                 }}
               />
             </FieldLabel>
@@ -708,6 +720,13 @@ function SecretEditor({
           <div className="mb-1 text-[0.75rem] font-medium text-[var(--text-primary)]">History</div>
           {history ? (
             <AuditList entries={history} />
+          ) : historyError ? (
+            <div className="flex flex-wrap items-center gap-2 text-[0.75rem] text-[var(--status-danger-text)]">
+              <span role="alert">{historyError}</span>
+              <button type="button" className={BTN_SECONDARY} onClick={() => void loadHistory()}>
+                Retry
+              </button>
+            </div>
           ) : (
             <p className="text-[0.75rem] text-[var(--text-muted)]">Loading…</p>
           )}
@@ -863,26 +882,36 @@ export function SecretsTab({
   const loadSeq = useRef(0);
   const refetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // The space currently shown; responses for any other space are dropped.
+  const currentSpaceRef = useRef(spaceId);
+  currentSpaceRef.current = spaceId;
+
   const load = useCallback(async () => {
     if (!spaceId) return;
     const seq = ++loadSeq.current;
+    const stale = () => seq !== loadSeq.current || currentSpaceRef.current !== spaceId;
     try {
       const [list, audit] = await Promise.all([
         listMcpSecrets(api, spaceId),
         listMcpSecretAudit(api, { spaceId, limit: 20 }).catch(() => ({ entries: [] })),
       ]);
-      if (seq !== loadSeq.current) return;
+      if (stale()) return;
       setSecrets(list.secrets);
       setValueStore(list.valueStore);
       setRecent(audit.entries);
       setError(null);
     } catch (e) {
-      if (seq !== loadSeq.current) return;
+      if (stale()) return;
       setError(errorMessage(e, "Failed to load secrets."));
     }
   }, [api, spaceId]);
 
   useEffect(() => {
+    // A pending delayed refetch belongs to the previous space's `load`.
+    if (refetchTimer.current) {
+      clearTimeout(refetchTimer.current);
+      refetchTimer.current = null;
+    }
     setSecrets(null);
     void load();
   }, [load]);
@@ -905,7 +934,13 @@ export function SecretsTab({
   }, [load]);
 
   const addSecret = async (name: string, description: string) => {
-    await upsertMcpSecret(api, spaceId, name, { description });
+    // PUT creates *or updates*: never let "Add" silently edit an existing secret.
+    if (secrets?.some((s) => s.name === name)) {
+      setSelectedName(name);
+      throw new Error(`A secret named “${name}” already exists in this space; it is selected below.`);
+    }
+    // Omit an empty description: the server treats "" as "set to empty".
+    await upsertMcpSecret(api, spaceId, name, description ? { description } : {});
     setAdding(false);
     setSelectedName(name);
     await load();
