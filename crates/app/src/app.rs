@@ -87,6 +87,8 @@ use crate::state_guards::{
     SEND_REQUEST_TIMEOUT, with_send_timeout,
 };
 use crate::stats_view::{StatsViewCallbacks, render_stats_view};
+
+mod secrets_page;
 use crate::system_tray::{
     GlobalHotkeyPreset, TrayCommand, activate_app_only, allow_quit, hide_main_windows,
     mark_allow_quit, show_main_windows, update_global_hotkey, update_running_sessions,
@@ -929,11 +931,12 @@ enum SettingsTab {
     Spaces,
     Bots,
     Stats,
+    Secrets,
 }
 
 impl SettingsTab {
     #[cfg(test)]
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::ServerConnection,
         Self::NativeAgent,
@@ -942,6 +945,7 @@ impl SettingsTab {
         Self::Spaces,
         Self::Bots,
         Self::Stats,
+        Self::Secrets,
     ];
 
     fn index(self) -> usize {
@@ -954,6 +958,7 @@ impl SettingsTab {
             Self::Spaces => 5,
             Self::Bots => 6,
             Self::Stats => 7,
+            Self::Secrets => 8,
         }
     }
 
@@ -974,6 +979,7 @@ impl SettingsTab {
             4 => Self::ClassifierAndUtility,
             5 => Self::Spaces,
             6 => Self::Bots,
+            8 => Self::Secrets,
             _ => Self::Stats,
         }
     }
@@ -988,6 +994,7 @@ impl SettingsTab {
             Self::Spaces => "Spaces",
             Self::Bots => "Bots",
             Self::Stats => "Stats",
+            Self::Secrets => "Secrets",
         }
     }
 
@@ -1001,6 +1008,7 @@ impl SettingsTab {
             Self::Spaces => "Space defaults, workspace, memory, Computer Control, and plugins",
             Self::Bots => "Configure bots across all spaces",
             Self::Stats => "Token usage, cost, and session metrics",
+            Self::Secrets => "Credentials for MCP servers ({{secret:<name>}} handles)",
         }
     }
 }
@@ -1160,6 +1168,8 @@ enum UiCommand {
     /// The active session or bot was deleted; select a valid one instead of showing its
     /// stale timeline.
     RecoverFromRemovedActiveSession,
+    /// Settings → Secrets was opened without a window; load its list.
+    RefreshSecrets,
 }
 
 #[derive(Default, Clone)]
@@ -2138,6 +2148,8 @@ pub struct TiApp {
     /// Sequences async MCP status loads so a slow, superseded response can't overwrite a newer one.
     space_mcp_seq: RequestSeq,
     bot_mcp_seq: RequestSeq,
+    /// Settings → Secrets (#HorsieDev/262).
+    secrets_page: secrets_page::SecretsPage,
     server_remote_url_input: Entity<InputState>,
     server_remote_token_input: Entity<InputState>,
     server_local_addr_input: Entity<InputState>,
@@ -3370,6 +3382,7 @@ impl TiApp {
             }
             s
         });
+        let secrets_page = secrets_page::SecretsPage::new(window, cx);
 
         let server_local_addr_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
@@ -4284,6 +4297,7 @@ impl TiApp {
             in_flight_sends: InFlightSends::default(),
             space_mcp_seq: RequestSeq::default(),
             bot_mcp_seq: RequestSeq::default(),
+            secrets_page,
             server_remote_url_input,
             server_remote_token_input,
             server_local_addr_input,
@@ -14946,6 +14960,10 @@ impl TiApp {
             self.open_page_viewer(page_id, window, cx);
             return;
         }
+        if let Some((space_id, name)) = secrets_page::parse_secrets_settings_uri(url) {
+            self.open_secrets_settings(space_id, name, window, cx);
+            return;
+        }
         match TiLink::parse(url) {
             Ok(link) => self.navigate_ti_link(link, window, cx),
             Err(err) => {
@@ -18224,6 +18242,9 @@ impl TiApp {
             UiCommand::RecoverFromRemovedActiveSession => {
                 self.recover_from_removed_active_session(window, cx);
             }
+            UiCommand::RefreshSecrets => {
+                self.refresh_secrets(window, cx);
+            }
         }
     }
 
@@ -18766,6 +18787,7 @@ impl TiApp {
                 }
                 SettingsTab::Bots => self.ensure_settings_bot_selected(window, cx),
                 SettingsTab::ExternalAgents => self.probe_external_agents(window, cx),
+                SettingsTab::Secrets => self.refresh_secrets(window, cx),
                 SettingsTab::General
                 | SettingsTab::ServerConnection
                 | SettingsTab::NativeAgent
@@ -18776,6 +18798,8 @@ impl TiApp {
         } else if self.settings_tab == SettingsTab::Bots {
             // No window here to load the form; do it on the next UI tick.
             let _ = self.ui_cmd_tx.unbounded_send(UiCommand::ReloadBotSettingsForm { notice: None });
+        } else if self.settings_tab == SettingsTab::Secrets {
+            let _ = self.ui_cmd_tx.unbounded_send(UiCommand::RefreshSecrets);
         }
         cx.notify();
     }
@@ -19985,6 +20009,9 @@ impl TiApp {
             SettingsTab::ExternalAgents => {
                 self.probe_external_agents(window, cx);
             }
+            SettingsTab::Secrets => {
+                self.refresh_secrets(window, cx);
+            }
             SettingsTab::General
             | SettingsTab::ServerConnection
             | SettingsTab::NativeAgent
@@ -20175,6 +20202,19 @@ impl TiApp {
                             nav_icon(IconName::Bot, active_tab == SettingsTab::Bots),
                             None,
                         ),
+                        make_item(
+                            SettingsTab::Secrets,
+                            Icon::default()
+                                .path("icons/key-round.svg")
+                                .xsmall()
+                                .text_color(if active_tab == SettingsTab::Secrets {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .into_any_element(),
+                            None,
+                        ),
                     ],
                     &theme,
                 ),
@@ -20198,6 +20238,8 @@ impl TiApp {
             self.render_spaces_page(cx)
         } else if active_tab == SettingsTab::Bots {
             self.render_bots_page(cx)
+        } else if active_tab == SettingsTab::Secrets {
+            self.render_secrets_page(cx)
         } else {
             let save_btn = Button::new("save-all-settings-btn")
                 .primary()
@@ -20263,7 +20305,10 @@ impl TiApp {
                 SettingsTab::ClassifierAndUtility => self
                     .render_classifier_and_utility_settings(cx)
                     .into_any_element(),
-                SettingsTab::Spaces | SettingsTab::Bots | SettingsTab::Stats => unreachable!(),
+                SettingsTab::Spaces
+                | SettingsTab::Bots
+                | SettingsTab::Stats
+                | SettingsTab::Secrets => unreachable!(),
             };
             page_children.push(body);
 
@@ -27359,6 +27404,13 @@ impl TiApp {
                                                 .text_color(err_color)
                                                 .child(err_msg),
                                         )
+                                    })
+                                    .when_some(srv.secret_issue.clone(), |card, issue| {
+                                        card.child(self.render_mcp_secret_issue(
+                                            &format!("{scope_key}-{}", srv.name),
+                                            issue,
+                                            cx,
+                                        ))
                                     })
                             }))
                             .into_any_element()
@@ -36764,6 +36816,7 @@ fn main() {
             (SettingsTab::Spaces, "Spaces"),
             (SettingsTab::Bots, "Bots"),
             (SettingsTab::Stats, "Stats"),
+            (SettingsTab::Secrets, "Secrets"),
         ];
         assert_eq!(SettingsTab::ALL.len(), expected.len());
         assert_eq!(SettingsTab::default(), SettingsTab::General);
