@@ -9,8 +9,9 @@ use horsie_extensions::{
     BUILTIN_TI_BOT_ID, CustomMcpServerConfig,
     MAX_FLEET_MAINTAINER_INSTRUCTIONS_BYTES, McpManager,
     McpServerSnapshot, McpServerStatus, McpTransportConfig, ROOT_SPACE_ID, RootBotAutonomy,
-    SessionStore, mcp_bot_scope_id, mcp_space_scope_id, remove_custom_mcp_server,
-    set_custom_mcp_server_enabled, upsert_custom_mcp_server, validate_mcp_http_url,
+    SessionStore, discover_mcp_servers_from_store, extract_secret_handles, mcp_bot_scope_id,
+    mcp_space_scope_id, remove_custom_mcp_server, set_custom_mcp_server_enabled,
+    upsert_custom_mcp_server, validate_mcp_http_url,
 };
 use horsie_providers::detect_adc_status;
 use serde_json::{Value, json};
@@ -2838,6 +2839,51 @@ fn mcp_snapshot_to_json(snap: &McpServerSnapshot) -> Value {
     obj
 }
 
+/// Credential *shape* of an MCP server config: header/env names and `{{secret:}}` aliases.
+/// Never includes values, so a missing `Authorization` header (or a handle that differs
+/// between scopes) is diagnosable without exposing credentials.
+fn mcp_credential_shape(transport: &McpTransportConfig) -> Value {
+    let (field, map) = match transport {
+        McpTransportConfig::Http { headers, .. } => ("header_names", headers),
+        McpTransportConfig::Stdio { env, .. } => ("env_names", env),
+    };
+    let mut handles: Vec<String> = Vec::new();
+    for v in map.values() {
+        for alias in extract_secret_handles(v) {
+            if !handles.contains(&alias) {
+                handles.push(alias);
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    out.insert(field.to_string(), json!(map.keys().collect::<Vec<_>>()));
+    out.insert("secret_handles".to_string(), json!(handles));
+    Value::Object(out)
+}
+
+fn mcp_list_servers_json(
+    store: &SessionStore,
+    scope_id: &str,
+    plugins_dir: &std::path::Path,
+    snapshots: &[McpServerSnapshot],
+) -> Vec<Value> {
+    let configs: BTreeMap<String, McpTransportConfig> =
+        discover_mcp_servers_from_store(store, scope_id, plugins_dir, true)
+            .into_iter()
+            .map(|s| (s.name, s.transport))
+            .collect();
+    snapshots
+        .iter()
+        .map(|snap| {
+            let mut obj = mcp_snapshot_to_json(snap);
+            if let Some(transport) = configs.get(&snap.name) {
+                obj["credentials"] = mcp_credential_shape(transport);
+            }
+            obj
+        })
+        .collect()
+}
+
 struct TiMcpServersTool {
     admin: Arc<TiAdminContext>,
 }
@@ -2953,7 +2999,12 @@ impl Tool for TiMcpServersTool {
                 let snapshots = mcp_manager
                     .scope_snapshots(target.scope_id(), target.plugins_dir())
                     .await;
-                let servers: Vec<Value> = snapshots.iter().map(mcp_snapshot_to_json).collect();
+                let servers = mcp_list_servers_json(
+                    &self.admin.store,
+                    target.scope_id(),
+                    target.plugins_dir(),
+                    &snapshots,
+                );
                 let out = json!({
                     "scope": target.summary_json(),
                     "servers": servers,
@@ -3295,6 +3346,33 @@ mod tests {
     use horsie_core::{ExtensionHost, ProviderRegistry, QuestionBroker, ToolRegistry};
     use horsie_extensions::BUILTIN_TI_SESSION_ID;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn mcp_credential_shape_lists_names_and_handles_never_values() {
+        let http = McpTransportConfig::Http {
+            url: "https://x.example.com/mcp".to_string(),
+            headers: BTreeMap::from([
+                ("Authorization".to_string(), "Bearer {{secret:browserd.token}}".to_string()),
+                ("X-Raw".to_string(), "raw-value-123456".to_string()),
+            ]),
+        };
+        let shape = mcp_credential_shape(&http);
+        assert_eq!(
+            shape,
+            json!({ "header_names": ["Authorization", "X-Raw"], "secret_handles": ["browserd.token"] })
+        );
+        assert!(!shape.to_string().contains("raw-value-123456"));
+
+        let stdio = McpTransportConfig::Stdio {
+            command: "x".to_string(),
+            args: vec![],
+            env: BTreeMap::from([("TOKEN".to_string(), "{{secret:a.b}}{{secret:a.b}}".to_string())]),
+        };
+        assert_eq!(
+            mcp_credential_shape(&stdio),
+            json!({ "env_names": ["TOKEN"], "secret_handles": ["a.b"] })
+        );
+    }
 
     fn ti_call(name: &str, arguments: Value) -> ToolCall {
         ToolCall {
@@ -4246,6 +4324,12 @@ for raw in sys.stdin:
         assert_eq!(body["scope"]["kind"], "bot");
         assert_eq!(body["servers"].as_array().unwrap().len(), 1);
         assert_eq!(body["servers"][0]["name"], "bot-mcp");
+        // Header names (never values) are listed so a dropped Authorization is diagnosable.
+        assert_eq!(
+            body["servers"][0]["credentials"],
+            json!({ "header_names": ["X-Bot-Secret"], "secret_handles": [] })
+        );
+        assert!(!res.text_summary().contains("bot-secret-777"));
 
         let res = tool
             .execute(
