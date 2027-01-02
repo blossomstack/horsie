@@ -38,7 +38,10 @@ use horsie_api::pages::{
     Page, PageListResponse, PageResponseEntry, PageSummary, SavePageResponsesRequest,
     SubmitPageRequest, SubmitPageResponse,
 };
-use horsie_api::secrets::{SecretPolicy, SecretPolicyListResponse, UpsertSecretPolicyRequest};
+use horsie_api::secrets::{
+    McpSecret, McpSecretAuditResponse, McpSecretListResponse, SetMcpSecretCommandRequest,
+    SetMcpSecretValueRequest, TestMcpSecretResponse, UpsertMcpSecretRequest,
+};
 use horsie_api::user_inbox::{
     AcknowledgeUserInboxItemRequest, AnswerUserInboxItemRequest, ResolveUserInboxItemRequest,
     UserInboxItem, UserInboxListResponse,
@@ -1427,31 +1430,68 @@ impl TiClient {
     }
 
     // -------------------------------------------------------------------------
-    // 10. Secret Policies (metadata only; values never traverse the API)
+    // 10. MCP secrets (#HorsieDev/262). Values are write-only: no endpoint returns them.
     // -------------------------------------------------------------------------
 
-    pub async fn list_secret_policies(
-        &self,
-        space_id: Option<&str>,
-    ) -> ClientResult<Vec<SecretPolicy>> {
+    pub async fn list_mcp_secrets(&self, space_id: Option<&str>) -> ClientResult<McpSecretListResponse> {
         let mut query = Vec::new();
         if let Some(sid) = space_id {
             query.push(("space_id", sid));
         }
-        let resp: SecretPolicyListResponse =
-            self.get_json(&["secrets", "policies"], &query).await?;
-        Ok(resp.policies)
+        self.get_json(&["mcp-secrets"], &query).await
     }
 
-    pub async fn upsert_secret_policy(
+    pub async fn upsert_mcp_secret(
         &self,
-        alias: &str,
-        req: &UpsertSecretPolicyRequest,
-    ) -> ClientResult<SecretPolicy> {
-        self.put_json(&["secrets", "policies", alias], req).await
+        space_id: &str,
+        name: &str,
+        req: &UpsertMcpSecretRequest,
+    ) -> ClientResult<McpSecret> {
+        self.put_json(&["mcp-secrets", space_id, name], req).await
     }
 
-    pub async fn delete_secret_policy(&self, alias: &str) -> ClientResult<OkResponse> {
-        self.delete_json(&["secrets", "policies", alias]).await
+    pub async fn set_mcp_secret_value(
+        &self,
+        space_id: &str,
+        name: &str,
+        req: &SetMcpSecretValueRequest,
+    ) -> ClientResult<McpSecret> {
+        self.put_json(&["mcp-secrets", space_id, name, "value"], req).await
+    }
+
+    pub async fn set_mcp_secret_command(
+        &self,
+        space_id: &str,
+        name: &str,
+        req: &SetMcpSecretCommandRequest,
+    ) -> ClientResult<McpSecret> {
+        self.put_json(&["mcp-secrets", space_id, name, "command"], req).await
+    }
+
+    pub async fn test_mcp_secret(&self, space_id: &str, name: &str) -> ClientResult<TestMcpSecretResponse> {
+        self.post_empty(&["mcp-secrets", space_id, name, "test"]).await
+    }
+
+    pub async fn clear_mcp_secret(&self, space_id: &str, name: &str) -> ClientResult<McpSecret> {
+        self.delete_json(&["mcp-secrets", space_id, name, "source"]).await
+    }
+
+    pub async fn delete_mcp_secret(&self, space_id: &str, name: &str) -> ClientResult<OkResponse> {
+        self.delete_json(&["mcp-secrets", space_id, name]).await
+    }
+
+    pub async fn list_mcp_secret_audit(
+        &self,
+        space_id: Option<&str>,
+        name: Option<&str>,
+    ) -> ClientResult<McpSecretAuditResponse> {
+        let mut query = Vec::new();
+        if let Some(sid) = space_id {
+            query.push(("space_id", sid));
+        }
+        if let Some(n) = name {
+            query.push(("name", n));
+        }
+        self.get_json(&["mcp-secrets", "audit"], &query).await
     }
 }

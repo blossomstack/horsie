@@ -734,10 +734,8 @@ fn build_local_engine(
             .drain_pending_messages(session_id)
             .unwrap_or_default()
     }));
-    let mcp_manager = McpManager::with_secret_resolver(
-        store,
-        Some(horsie_server::runtime::build_secret_resolver()),
-    );
+    // The desktop app keeps MCP secret values in the OS keyring (#HorsieDev/262).
+    let mcp_manager = horsie_server::runtime::build_mcp_manager(store, true);
     agent.set_session_tool_provider(mcp_manager.clone());
     LocalEngine {
         extensions,

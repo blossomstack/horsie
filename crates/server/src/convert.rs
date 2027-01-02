@@ -1460,6 +1460,11 @@ pub fn to_api_mcp_snapshot(v: &McpServerSnapshot) -> settings::McpServerSnapshot
         status,
         v.tool_count as u64,
         v.tool_names.clone(),
+        v.secret_issue.as_ref().map(|i| settings::McpSecretIssue {
+            space_id: i.space_id.clone(),
+            name: i.name.clone(),
+            code: i.code.clone(),
+        }),
     )
 }
 

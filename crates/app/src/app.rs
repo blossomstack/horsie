@@ -25048,7 +25048,7 @@ impl TiApp {
                             .text_color(theme.muted_foreground)
                             .child(
                                 "Full Control lets the Horsie root bot execute routine admin changes \
-                                 (horsie_secrets, horsie_bots updates, horsie_mcp_servers, \
+                                 (horsie_secrets command sources, horsie_bots updates, horsie_mcp_servers, \
                                  non-autonomy settings, and hooks) without blocking for confirmation, \
                                  with an audit entry logged to Comms.",
                             )

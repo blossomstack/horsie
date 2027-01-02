@@ -221,25 +221,6 @@ export interface StatsSummary {
 
 export type StatsRange = "24h" | "7d" | "30d" | "all";
 
-// ---- Secrets (metadata only) ----
-
-export type SecretBackend = "Broker" | "Local";
-
-export interface SecretPolicy {
-  alias: string;
-  description: string;
-  allowedSpaces: string[];
-  allowedHosts: string[];
-  allowStdioEnv: boolean;
-  backend: SecretBackend;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface SecretPolicyListResponse {
-  policies: SecretPolicy[];
-}
-
 // ---- API Helpers ----
 
 export function getSettings(api: HorsieApiClient): Promise<FullSettings> {
@@ -475,10 +456,4 @@ export function getGlobalStats(
   if (params.spaceId) qs.set("space_id", params.spaceId);
   const query = qs.toString();
   return api.request<StatsSummary>(`/api/v1/stats${query ? `?${query}` : ""}`);
-}
-
-export function listSecretPolicies(
-  api: HorsieApiClient,
-): Promise<SecretPolicyListResponse> {
-  return api.request<SecretPolicyListResponse>("/api/v1/secrets/policies");
 }

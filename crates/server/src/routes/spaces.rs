@@ -147,6 +147,12 @@ pub async fn delete_space(
     Path(space_id): Path<String>,
 ) -> ApiResult<Json<OkResponse>> {
     state.cancel_space_sessions_and_wait(&space_id).await;
+    // Remove the space's MCP secrets first so keyring items don't outlive it (#HorsieDev/262).
+    if let Some(secrets) = state.mcp_manager.secrets()
+        && let Err(err) = secrets.purge_space(&space_id)
+    {
+        tracing::warn!(space_id = %space_id, error = %err, "failed to purge space MCP secrets");
+    }
     state.store.delete_space(&space_id)?;
     state.emit_spaces_updated(Some(space_id));
     Ok(Json(OkResponse::new(true)))

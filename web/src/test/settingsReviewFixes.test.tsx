@@ -76,7 +76,6 @@ function makeFetch(calls: Calls) {
     if (url.includes("/pages")) return json({ pages: [] });
     if (url.endsWith("/api/v1/settings")) return json(SETTINGS);
     if (url.endsWith("/api/v1/providers")) return json({ providers: [] });
-    if (url.includes("/api/v1/secrets/policies")) return json({ policies: [] });
     if (url.includes("/external-agents/claude-code/auth")) {
       if (method === "DELETE") {
         calls.deletes.push(url);

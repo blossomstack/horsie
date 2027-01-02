@@ -99,6 +99,14 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .filter(|s| !s.trim().is_empty())
     });
+    // The server token is the user credential; agent subprocesses inherit this process's env, so
+    // drop it once read (#HorsieDev/262).
+    // SAFETY: called before the server starts any task or subprocess; the runtime's worker
+    // threads are idle and nothing reads the environment concurrently.
+    unsafe {
+        std::env::remove_var("HORSIE_SERVER_TOKEN");
+        std::env::remove_var("TI_SERVER_TOKEN");
+    }
 
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
     horsie_core::set_data_dir(data_dir.clone());

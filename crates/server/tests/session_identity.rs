@@ -301,12 +301,25 @@ async fn caller_scope_gate_matrix_across_hooks_and_bridge() {
             hook_allows(
                 &state,
                 sid,
-                call("horsie_secrets", json!({ "action": "delete_policy", "alias": "x" }))
+                call("horsie_secrets", json!({ "action": "declare", "name": "x.y" }))
             )
             .await,
-            matches!(kind, Kind::Root),
-            "{label}: horsie_secrets delete_policy"
+            secrets,
+            "{label}: horsie_secrets declare"
         );
+        // Writes are root-only (Horsie-recorded root subagents are not root).
+        for action in ["upsert", "set_command", "clear", "delete", "audit"] {
+            assert_eq!(
+                hook_allows(
+                    &state,
+                    sid,
+                    call("horsie_secrets", json!({ "action": action, "name": "x.y" }))
+                )
+                .await,
+                matches!(kind, Kind::Root),
+                "{label}: horsie_secrets {action}"
+            );
+        }
         // Space memory writes: coding sessions (and their/maintainer/root subagents) only.
         assert_eq!(
             hook_allows(

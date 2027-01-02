@@ -295,10 +295,14 @@ impl TiAdminContext {
             .write()
             .expect("mcp_manager rwlock poisoned");
         guard
+            // Isolated unit tests: the DB value store, never the OS keyring.
             .get_or_insert_with(|| {
-                McpManager::with_secret_resolver(
+                McpManager::with_secrets(
                     self.store.clone(),
-                    Some(crate::runtime::build_secret_resolver()),
+                    Some(horsie_extensions::SecretManager::new(
+                        self.store.clone(),
+                        Arc::new(horsie_extensions::DbValueStore::new(self.store.clone())),
+                    )),
                 )
             })
             .clone()
@@ -1246,6 +1250,12 @@ impl Tool for TiSpacesTool {
                 };
                 if !session_ids.is_empty() {
                     self.admin.cancel_sessions(session_ids.clone()).await;
+                }
+                // Remove the space's MCP secrets first so keyring items don't outlive it.
+                if let Some(secrets) = self.admin.mcp_manager().secrets()
+                    && let Err(err) = secrets.purge_space(&space_id)
+                {
+                    tracing::warn!(space_id = %space_id, error = %err, "failed to purge space MCP secrets");
                 }
                 match self.admin.store.delete_space(&space_id) {
                     Ok(()) => {

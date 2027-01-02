@@ -38,8 +38,8 @@ use horsie_core::{
 };
 use horsie_extensions::{
     AgyRuntime, AgySignIn, ClaudeCodeRuntime, ClaudeCodeSignIn, CoreToolsExtension,
-    HttpBrokerResolver, LocalSecretStore, McpManager, MetricsExtension, ParkedCliEvent,
-    PiAgentRuntime, PluginHooksExtension, ScheduleExtension, ScheduledTask, SecretResolver,
+    McpManager, MetricsExtension, ParkedCliEvent,
+    PiAgentRuntime, PluginHooksExtension, ScheduleExtension, ScheduledTask,
     SessionContextExtension, SessionStore, SessionStoreExtension, SqliteMetricsStore,
     backfill_metrics_from_session_store, resolve_session_subagent_profile,
 };
@@ -82,12 +82,13 @@ pub fn format_root_autonomy_audit_brief(call: &horsie_core::ToolCall) -> String 
     let mut details: Vec<String> = Vec::new();
 
     match call.name.as_str() {
+        // Only the target: never argv, env, or any other argument (#HorsieDev/262).
         "horsie_secrets" => {
-            if let Some(alias) = str_arg("alias") {
-                details.push(format!("alias={alias}"));
+            if let Some(space_id) = str_arg("space_id") {
+                details.push(format!("space_id={space_id}"));
             }
-            if let Some(backend) = str_arg("backend") {
-                details.push(format!("backend={backend}"));
+            if let Some(name) = str_arg("name") {
+                details.push(format!("name={name}"));
             }
         }
         "horsie_bots" => {
@@ -395,7 +396,7 @@ pub fn register_engine_extensions(
         crate::horsie_message_user_tool::HorsieMessageUserExtension::new(admin_ctx.clone()),
     ))?;
     extensions.register_extension(Arc::new(crate::ti_secrets_tool::TiSecretsExtension::new(
-        store.clone(),
+        admin_ctx.clone(),
     )))?;
     extensions.register_extension(Arc::new(OversightExtension::new(admin_ctx.clone())))?;
     extensions.register_extension(Arc::new(ServerControlExtension::new(admin_ctx)))?;
@@ -413,27 +414,16 @@ pub fn register_engine_extensions(
     Ok(())
 }
 
-/// Builds the runtime [`SecretResolver`]: uses [`HttpBrokerResolver::from_env()`] when
-/// `TI_SECRET_BROKER_URL` and `TI_SECRET_BROKER_TOKEN` are configured, falling back to
-/// [`LocalSecretStore`] when unset or invalid.
-pub fn build_secret_resolver() -> Arc<dyn SecretResolver> {
-    match HttpBrokerResolver::from_env() {
-        Ok(Some(broker)) => {
-            tracing::info!("secret handles: using external HTTP secret broker resolver");
-            Arc::new(broker)
-        }
-        Ok(None) => {
-            tracing::debug!("secret handles: broker env unset, using local secret store fallback");
-            Arc::new(LocalSecretStore::new())
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "secret handles: invalid broker env configuration; falling back to local secret store"
-            );
-            Arc::new(LocalSecretStore::new())
-        }
-    }
+/// Builds the [`McpManager`] with the MCP credential store (#HorsieDev/262). `prefer_keyring`
+/// selects the OS keyring for values (the desktop app); headless servers use the DB store.
+/// `HORSIE_SECRETS_STORE=db|keyring` overrides either.
+pub fn build_mcp_manager(store: Arc<SessionStore>, prefer_keyring: bool) -> Arc<McpManager> {
+    let secrets = horsie_extensions::SecretManager::with_default_store(store.clone(), prefer_keyring);
+    tracing::info!(
+        value_store = secrets.value_store_kind().as_str(),
+        "mcp secrets: credential store ready"
+    );
+    McpManager::with_secrets(store, Some(secrets))
 }
 
 /// Result of [`ServerState::reset_bot_worker`].
@@ -572,8 +562,7 @@ impl ServerState {
             embedder_extensions(&store),
         )?;
 
-        let secret_resolver = build_secret_resolver();
-        let mcp_manager = McpManager::with_secret_resolver(store.clone(), Some(secret_resolver));
+        let mcp_manager = build_mcp_manager(store.clone(), false);
 
         let agent = Agent::new(extensions.clone());
         {
@@ -881,6 +870,21 @@ impl ServerState {
                     "failed to dismiss stale open approval/question user inbox items on startup"
                 );
             }
+        }
+
+        // "Secret not set" inbox items raised/resolved by the credential store (#HorsieDev/262).
+        if let Some(secrets) = state.mcp_manager.secrets() {
+            let weak = Arc::downgrade(&state);
+            secrets.set_notifier(Arc::new(move |notice| {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                match notice {
+                    horsie_extensions::SecretNotice::InboxUpdated { item_id, space_id } => {
+                        state.emit_user_inbox_updated(item_id, Some(space_id));
+                    }
+                }
+            }));
         }
 
         state.spawn_agent_event_bridge();

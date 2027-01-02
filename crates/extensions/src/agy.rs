@@ -214,6 +214,16 @@ pub fn build_acp_mcp_servers(
         if !srv.enabled || srv.name == TI_MCP_SERVER {
             continue;
         }
+        // agy is its own MCP client: filling `{{secret:}}` handles here would hand plaintext to
+        // it, outside Horsie's per-connection scrubber, redirect guard, and origin check
+        // (#HorsieDev/262). Such servers are unsupported in this runtime.
+        if crate::mcp::config_has_secret_handles(&srv.transport) {
+            tracing::warn!(
+                server = %srv.name,
+                "MCP server uses secret handles, which are unsupported in the agy runtime; skipping it"
+            );
+            continue;
+        }
         match &srv.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 let env_list: Vec<Value> = env
@@ -2163,6 +2173,28 @@ mod tests {
     use crate::session_store::SessionStoreExtension;
     use std::path::Path;
     use horsie_core::{AgentTarget, ContentBlock, ProviderRegistry, Role, ToolRegistry};
+    use crate::mcp::parse_mcp_json;
+
+    #[test]
+    fn servers_with_secret_handles_are_not_handed_to_agy() {
+        let servers = parse_mcp_json(
+            r#"{"mcpServers":{
+                "plain":{"url":"https://a.example/mcp","headers":{"X-Api":"literal"}},
+                "hdr":{"url":"https://b.example/mcp","headers":{"Authorization":"Bearer {{secret:b.token}}"}},
+                "env":{"command":"srv","env":{"TOKEN":"{{secret:c.token}}"}},
+                "arg":{"command":"srv","args":["--t={{secret:d.token}}"]}
+            }}"#,
+            Path::new("/tmp"),
+            Path::new("/tmp/.mcp.json"),
+            "direct",
+            true,
+        )
+        .unwrap();
+        let out = build_acp_mcp_servers(None, &servers);
+        let names: Vec<&str> = out.iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(names, vec!["plain"]);
+        assert!(!serde_json::to_string(&out).unwrap().contains("{{secret:"));
+    }
 
     #[test]
     fn ti_bridge_tools_are_always_allowed() {

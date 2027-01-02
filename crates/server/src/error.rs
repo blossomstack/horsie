@@ -146,21 +146,23 @@ impl From<horsie_extensions::UserInboxError> for ServerError {
 impl From<horsie_extensions::SecretError> for ServerError {
     fn from(err: horsie_extensions::SecretError) -> Self {
         use horsie_extensions::SecretError as E;
+        // None of these messages contain secret material (see `SecretError`).
         match err {
-            E::InvalidAlias(_)
-            | E::MalformedHandle(_)
-            | E::InvalidHost(_)
-            | E::InvalidPolicy(_)
-            | E::InvalidConfig(_) => Self::bad_request(err.to_string()),
+            E::InvalidAlias(_) | E::MalformedHandle(_) | E::InvalidOrigin(_) | E::Invalid(_) => {
+                Self::bad_request(err.to_string())
+            }
             E::NotFound(_) => Self::not_found(err.to_string()),
-            E::AccessDenied { .. } => Self {
-                status: StatusCode::FORBIDDEN,
-                code: "forbidden",
+            E::Resolve {
+                code: horsie_extensions::SecretErrorCode::KeyringUnavailable,
+                ..
+            } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "keyring_unavailable",
                 message: err.to_string(),
             },
-            E::BrokerRejected { .. } | E::BrokerError(_) => Self {
-                status: StatusCode::BAD_GATEWAY,
-                code: "broker_error",
+            E::Resolve { .. } => Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "secret_error",
                 message: err.to_string(),
             },
             E::Storage(e) => Self::from(e),

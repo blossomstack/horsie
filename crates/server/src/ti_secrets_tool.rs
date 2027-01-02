@@ -1,121 +1,192 @@
+//! `horsie_secrets`: the agent surface of the MCP credential store (#HorsieDev/262).
+//!
+//! - Everyone in a space (maintainer, coding session): `list` names + status of their own space,
+//!   `declare` an empty slot (name + description only; never changes an existing secret).
+//! - The built-in Horsie root bot: additionally `upsert` metadata, `set_command`, `clear`,
+//!   `delete`, and `audit` in any space, unattended. `set_command` runs code, so it goes through
+//!   the same confirmation gate as registering a stdio MCP server (Full Control: unattended with a
+//!   Comms audit entry; Confirm: asks).
+//! - Nobody can set a literal value through this tool: tool arguments land in transcripts and
+//!   provider requests. Values come only from the user (Settings / REST) or from a command source.
+
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use std::str::FromStr;
-use std::sync::Arc;
 use horsie_core::policy::RuleOutcome;
 use horsie_core::{
     Extension, ExtensionContext, PermissionMode, Result, Tool, ToolCall, ToolContext,
     ToolDefinition, ToolResult, ToolRisk,
 };
 use horsie_extensions::{
-    SecretBackend, SecretPolicy, SecretPolicyUpsert, SessionStore,
+    CommandInput, McpSecret, McpServerStatus, SecretActor, SecretActorKind, SecretError,
+    SecretManager, SecretMetaPatch, SessionStore,
 };
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::ti_tools::TiAdminContext;
 
 pub const TI_SECRETS_TOOL_NAME: &str = "horsie_secrets";
 
-/// Returns `true` for `ti_secrets` actions that mutate policy metadata.
+const ALL_ACTIONS: &[&str] = &[
+    "list",
+    "declare",
+    "upsert",
+    "set_command",
+    "clear",
+    "delete",
+    "audit",
+];
+
+/// Actions reserved for the built-in Horsie root bot.
 pub(crate) fn is_ti_secrets_write_action(action: &str) -> bool {
-    matches!(action, "upsert_policy" | "delete_policy")
+    matches!(action, "upsert" | "set_command" | "clear" | "delete" | "audit")
 }
 
-/// Authorized caller scope for `ti_secrets`.
+/// Arguments each action accepts. Anything else (e.g. `value`, `token`) is rejected without
+/// echoing it.
+fn allowed_args(action: &str) -> &'static [&'static str] {
+    match action {
+        "list" => &["action", "space_id"],
+        "declare" => &["action", "space_id", "name", "description"],
+        "upsert" => &[
+            "action",
+            "space_id",
+            "name",
+            "description",
+            "origin",
+            "allow_plain_http",
+            "allow_stdio_env",
+        ],
+        "set_command" => &[
+            "action",
+            "space_id",
+            "name",
+            "argv",
+            "env",
+            "timeout_secs",
+            "ttl_secs",
+        ],
+        "clear" | "delete" => &["action", "space_id", "name"],
+        "audit" => &["action", "space_id", "name", "limit"],
+        _ => &["action"],
+    }
+}
+
+const RAW_VALUE_REJECTION: &str = "Unsupported argument. Secret values can never be passed to this tool (tool arguments are stored in transcripts). The user sets values in Settings → Secrets; the root bot can bind a command source with 'set_command'.";
+
+/// Authorized caller scope for `horsie_secrets`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TiSecretsCaller {
-    /// Built-in Horsie root bot (`BUILTIN_TI_SESSION_ID`): can list all policies and mutate policies.
-    TiAdmin,
-    /// Space Maintainer bot or coding session belonging to `space_id`: read-only `list`
-    /// scoped strictly to policies permitted for `space_id`.
-    SpaceReadOnly { space_id: String },
+    /// Built-in Horsie root bot: every action, any space.
+    RootAdmin,
+    /// Space maintainer bot or coding session: `list` / `declare` in its own space only.
+    Space { space_id: String, maintainer: bool },
 }
 
-/// Resolves whether `session_id` is allowed to invoke `ti_secrets` with `action`.
-///
-/// Enforces:
-/// - `BUILTIN_TI_SESSION_ID`: allowed for `list`, `upsert_policy`, and `delete_policy`.
-/// - Space Maintainer bots & coding sessions belonging to a space: allowed for `list` only,
-///   scoped to their own `space_id`. Mutations (`upsert_policy`, `delete_policy`) are denied.
-/// - Non-space / orphan sessions: denied for all actions.
+/// Resolves whether `session_id` may invoke `horsie_secrets` with `action`.
 pub(crate) fn resolve_ti_secrets_access(
     store: &SessionStore,
     session_id: &str,
     action: &str,
 ) -> std::result::Result<TiSecretsCaller, String> {
     let action = action.trim();
+    let root_only = || {
+        format!(
+            "Action '{action}' on `{TI_SECRETS_TOOL_NAME}` is only available to the built-in Horsie bot. Spaces can 'list' and 'declare'; the user manages secrets in Settings → Secrets."
+        )
+    };
     let Some(identity) = store.resolve_session_identity(session_id).ok().flatten() else {
-        if is_ti_secrets_write_action(action) {
-            return Err(
-                "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
-                    .to_string(),
-            );
-        }
         return Err(
-            "Tool `ti_secrets` is only available to sessions belonging to a space or bot."
-                .to_string(),
+            "Tool `horsie_secrets` is only available to sessions belonging to a space.".to_string(),
         );
     };
-
     match identity.caller_scope() {
-        horsie_core::CallerScope::RootAdmin { .. } => Ok(TiSecretsCaller::TiAdmin),
-        horsie_core::CallerScope::SpaceMaintainer { space_id, .. }
-        | horsie_core::CallerScope::SpaceCoding { space_id } => {
+        horsie_core::CallerScope::RootAdmin { .. } => Ok(TiSecretsCaller::RootAdmin),
+        horsie_core::CallerScope::SpaceMaintainer { space_id, .. } => {
             if is_ti_secrets_write_action(action) {
-                return Err(
-                    "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
-                        .to_string(),
-                );
+                return Err(root_only());
             }
-            if action != "list" && !action.is_empty() {
-                return Err(format!(
-                    "Action '{action}' on `{TI_SECRETS_TOOL_NAME}` is only allowed for the Horsie root bot. Only 'list' is available."
-                ));
-            }
-            Ok(TiSecretsCaller::SpaceReadOnly { space_id })
+            Ok(TiSecretsCaller::Space {
+                space_id,
+                maintainer: true,
+            })
         }
-        horsie_core::CallerScope::LegacyBotOnly { .. } => {
+        horsie_core::CallerScope::SpaceCoding { space_id } => {
             if is_ti_secrets_write_action(action) {
-                return Err(
-                    "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot."
-                        .to_string(),
-                );
+                return Err(root_only());
             }
-            Err(
-                "Tool `ti_secrets` is only available to Space Maintainers, the built-in Horsie bot, and coding sessions belonging to a space."
-                    .to_string(),
-            )
+            Ok(TiSecretsCaller::Space {
+                space_id,
+                maintainer: false,
+            })
         }
+        horsie_core::CallerScope::LegacyBotOnly { .. } => Err(
+            "Tool `horsie_secrets` is only available to Space Maintainers, the built-in Horsie bot, and coding sessions belonging to a space."
+                .to_string(),
+        ),
     }
 }
 
-fn policy_metadata_for_space(policy: &SecretPolicy) -> Value {
+fn secret_json(s: &McpSecret, referenced_by: Vec<(String, String, Option<String>)>) -> Value {
     json!({
-        "alias": policy.alias,
-        "description": policy.description,
-        "allowed_hosts": policy.allowed_hosts,
-        "allow_stdio_env": policy.allow_stdio_env,
-        "backend": policy.backend.as_str(),
+        "space_id": s.space_id,
+        "name": s.name,
+        "description": s.description,
+        "origin": s.origin,
+        "allow_plain_http": s.allow_plain_http,
+        "allow_stdio_env": s.allow_stdio_env,
+        "source_kind": s.source_kind.as_str(),
+        "state": s.state(),
+        "error_code": if s.state() == "error" { s.last_error_code.clone() } else { None },
+        "last_resolved_at": s.last_resolved_at,
+        "updated_at": s.updated_at,
+        "updated_by": s.updated_by,
+        "referenced_by": referenced_by
+            .into_iter()
+            .map(|(scope_id, server_name, _)| json!({ "scope_id": scope_id, "server_name": server_name }))
+            .collect::<Vec<_>>(),
     })
 }
 
-fn policy_metadata_for_admin(policy: &SecretPolicy) -> Value {
-    json!({
-        "alias": policy.alias,
-        "description": policy.description,
-        "allowed_spaces": policy.allowed_spaces,
-        "allowed_hosts": policy.allowed_hosts,
-        "allow_stdio_env": policy.allow_stdio_env,
-        "backend": policy.backend.as_str(),
-        "created_at": policy.created_at,
-        "updated_at": policy.updated_at,
-    })
+fn str_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn bool_arg(args: &Map<String, Value>, key: &str) -> std::result::Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("'{key}' must be a boolean.")),
+    }
+}
+
+fn u64_arg(args: &Map<String, Value>, key: &str) -> std::result::Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a non-negative integer.")),
+    }
+}
+
+/// Error text for a [`SecretError`] from a write. None of its variants carry values, argv, or
+/// env values (see `SecretError`), so the message is safe to return.
+fn secret_error_text(err: &SecretError) -> String {
+    err.to_string()
 }
 
 pub struct TiSecretsTool {
-    store: Arc<SessionStore>,
+    admin: Arc<TiAdminContext>,
 }
 
 impl TiSecretsTool {
-    pub fn new(store: Arc<SessionStore>) -> Self {
-        Self { store }
+    pub fn new(admin: Arc<TiAdminContext>) -> Self {
+        Self { admin }
+    }
+
+    fn secrets(&self) -> Option<Arc<SecretManager>> {
+        self.admin.mcp_manager().secrets()
     }
 }
 
@@ -124,45 +195,28 @@ impl Tool for TiSecretsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: TI_SECRETS_TOOL_NAME.to_string(),
-            description: "Inspect secret handle policies (`list` — metadata only, never values) and, for the built-in Horsie root bot only, manage secret policies (`upsert_policy`, `delete_policy`). \
-                Use `{{secret:<alias>}}` handles in MCP configs rather than raw credentials. \
-                Policy mutations always require explicit user confirmation."
+            description: "MCP credentials referenced as `{{secret:<name>}}` in MCP HTTP header values or (opt-in) stdio env values. \
+                'list' shows names and status (never values); 'declare' creates an empty named slot in your space for the user to fill. \
+                Built-in Horsie bot only: 'upsert' (description, origin = the one https://host[:port] allowed to receive it, allow_plain_http, allow_stdio_env), \
+                'set_command' (credential-helper argv, no shell; its stdout becomes the value; env values must be {{secret:<name>}} references to value secrets), \
+                'clear', 'delete', 'audit'. Secret values can never be passed to this tool: the user sets values in Settings → Secrets."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "upsert_policy", "delete_policy"],
-                        "description": "Operation to perform. 'list' is available to spaces, maintainers, and Ti; 'upsert_policy' and 'delete_policy' are Ti-bot-only."
-                    },
-                    "alias": {
-                        "type": "string",
-                        "description": "Secret handle alias matching ^[a-z][a-z0-9._-]{1,63}$ (required for 'upsert_policy' and 'delete_policy')."
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Human-readable description of the secret (for 'upsert_policy')."
-                    },
-                    "allowed_spaces": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Explicit list of permitted space IDs. Empty means Ti-only (for 'upsert_policy')."
-                    },
-                    "allowed_hosts": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Allowed exact hosts (e.g. 'api.example.com') or wildcard suffixes ('*.example.com') (for 'upsert_policy')."
-                    },
-                    "allow_stdio_env": {
-                        "type": "boolean",
-                        "description": "Explicit opt-in allowing injection into stdio subprocess env (default false; for 'upsert_policy')."
-                    },
-                    "backend": {
-                        "type": "string",
-                        "enum": ["broker", "local"],
-                        "description": "Resolution backend ('broker' or 'local', default 'broker'; for 'upsert_policy')."
-                    }
+                    "action": { "type": "string", "enum": ALL_ACTIONS },
+                    "space_id": { "type": "string", "description": "Target space (Horsie bot: required for writes; others: your own space only)." },
+                    "name": { "type": "string", "description": "Secret name matching ^[a-z][a-z0-9._-]{1,63}$." },
+                    "description": { "type": "string" },
+                    "origin": { "type": "string", "description": "For 'upsert': URL whose scheme+host+port may receive the secret (empty string unbinds)." },
+                    "allow_plain_http": { "type": "boolean" },
+                    "allow_stdio_env": { "type": "boolean" },
+                    "argv": { "type": "array", "items": { "type": "string" }, "description": "For 'set_command': program and arguments (no shell)." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "For 'set_command': env vars whose values are {{secret:<name>}} references." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "ttl_secs": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
                 "required": ["action"]
             }),
@@ -173,9 +227,9 @@ impl Tool for TiSecretsTool {
         ToolRisk::Mutating
     }
 
-    /// Always-ask security gate for secret policy mutations (`upsert_policy`, `delete_policy`).
-    /// Checked first in `Agent::evaluate_tool_policy` (and on bridges): cannot be bypassed by
-    /// `FullAuto` or `AllowForSession`, and is blocked in unattended runs and subagents.
+    /// `set_command` runs code at connect time, so it shares the gate of registering a stdio MCP
+    /// server: unattended under Full Control (with a Comms audit entry), asks in Confirm mode.
+    /// Every other action needs no per-call confirmation.
     fn confirmation_required(&self, call: &ToolCall) -> Option<String> {
         let action = call
             .arguments
@@ -183,13 +237,11 @@ impl Tool for TiSecretsTool {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if is_ti_secrets_write_action(action) {
-            Some(format!(
-                "Secret policy change ('{action}') via `{TI_SECRETS_TOOL_NAME}` requires explicit user confirmation"
-            ))
-        } else {
-            None
-        }
+        (action == "set_command").then(|| {
+            format!(
+                "Setting a secret command source via `{TI_SECRETS_TOOL_NAME}` runs a program when MCP servers connect"
+            )
+        })
     }
 
     fn permission_rule(&self, _mode: PermissionMode, call: &ToolCall) -> Option<RuleOutcome> {
@@ -199,267 +251,250 @@ impl Tool for TiSecretsTool {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if action == "list" {
-            Some(RuleOutcome::Allow(
-                "Read-only secret policy metadata lookup auto-approved".to_string(),
-            ))
-        } else {
-            None
-        }
+        // Read-only lookups are auto-approved. Writes follow the session's normal permission mode
+        // (so Plan mode still blocks them) with no extra always-ask gate, except `set_command`
+        // (see `confirmation_required`).
+        matches!(action, "list" | "audit")
+            .then(|| RuleOutcome::Allow("Read-only MCP secret metadata lookup".to_string()))
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
-        let Some(action) = call
-            .arguments
-            .get("action")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(ToolResult::error(
-                &call.id,
-                &call.name,
-                "Missing required argument 'action'. Must be one of: list, upsert_policy, delete_policy.",
+        let err = |msg: String| Ok(ToolResult::error(&call.id, &call.name, msg));
+        let Some(args) = call.arguments.as_object() else {
+            return err("Arguments must be a JSON object.".to_string());
+        };
+        let Some(action) = str_arg(args, "action") else {
+            return err(format!(
+                "Missing required argument 'action'. Must be one of: {}.",
+                ALL_ACTIONS.join(", ")
             ));
         };
+        if !ALL_ACTIONS.contains(&action) {
+            return err(format!(
+                "Unknown action. Must be one of: {}.",
+                ALL_ACTIONS.join(", ")
+            ));
+        }
+        let allowed = allowed_args(action);
+        if args.keys().any(|k| !allowed.contains(&k.as_str())) {
+            return err(RAW_VALUE_REJECTION.to_string());
+        }
 
-        let caller = match resolve_ti_secrets_access(&self.store, &ctx.session_id, action) {
+        let caller = match resolve_ti_secrets_access(&self.admin.store, &ctx.session_id, action) {
             Ok(c) => c,
-            Err(reason) => return Ok(ToolResult::error(&call.id, &call.name, reason)),
+            Err(reason) => return err(reason),
+        };
+        let Some(secrets) = self.secrets() else {
+            return err("MCP secrets are not available in this runtime.".to_string());
+        };
+        let mcp = self.admin.mcp_manager();
+
+        // Space + actor.
+        let requested_space = str_arg(args, "space_id").map(str::to_string);
+        let (space_id, actor) = match &caller {
+            TiSecretsCaller::RootAdmin => (
+                requested_space,
+                SecretActor {
+                    kind: SecretActorKind::RootBot,
+                    id: ctx.session_id.clone(),
+                },
+            ),
+            TiSecretsCaller::Space {
+                space_id,
+                maintainer,
+            } => {
+                if requested_space.as_deref().is_some_and(|s| s != space_id) {
+                    return err("You can only access secrets of your own space.".to_string());
+                }
+                (
+                    Some(space_id.clone()),
+                    SecretActor {
+                        kind: if *maintainer {
+                            SecretActorKind::Maintainer
+                        } else {
+                            SecretActorKind::Session
+                        },
+                        id: ctx.session_id.clone(),
+                    },
+                )
+            }
         };
 
-        match action {
-            "list" => match caller {
-                TiSecretsCaller::TiAdmin => match self.store.list_secret_policies() {
-                    Ok(policies) => {
-                        let items: Vec<Value> =
-                            policies.iter().map(policy_metadata_for_admin).collect();
-                        Ok(ToolResult::text(
-                            &call.id,
-                            &call.name,
-                            json!({
-                                "scope": "all",
-                                "policies": items,
-                            })
-                            .to_string(),
-                        ))
-                    }
-                    Err(err) => Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Failed to list secret policies: {err}"),
-                    )),
-                },
-                TiSecretsCaller::SpaceReadOnly { space_id } => {
-                    match self.store.list_secret_policies_for_space(&space_id) {
-                        Ok(policies) => {
-                            let items: Vec<Value> =
-                                policies.iter().map(policy_metadata_for_space).collect();
-                            Ok(ToolResult::text(
-                                &call.id,
-                                &call.name,
-                                json!({
-                                    "scope": "space",
-                                    "space_id": space_id,
-                                    "policies": items,
-                                })
-                                .to_string(),
-                            ))
-                        }
-                        Err(err) => Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            format!("Failed to list secret policies: {err}"),
-                        )),
-                    }
-                }
-            },
-            "upsert_policy" => {
-                if caller != TiSecretsCaller::TiAdmin {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot.",
-                    ));
-                }
-                let Some(alias) = call
-                    .arguments
-                    .get("alias")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Missing required argument 'alias' for 'upsert_policy'.",
-                    ));
-                };
-
-                let description = call
-                    .arguments
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let allowed_spaces = match call.arguments.get("allowed_spaces") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(arr)) => {
-                        let mut out = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            let Some(s) = item.as_str() else {
-                                return Ok(ToolResult::error(
-                                    &call.id,
-                                    &call.name,
-                                    "'allowed_spaces' entries must be strings.",
-                                ));
-                            };
-                            out.push(s.to_string());
-                        }
-                        out
-                    }
-                    Some(_) => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            "'allowed_spaces' must be an array of strings.",
-                        ));
-                    }
-                };
-
-                let allowed_hosts = match call.arguments.get("allowed_hosts") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(arr)) => {
-                        let mut out = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            let Some(s) = item.as_str() else {
-                                return Ok(ToolResult::error(
-                                    &call.id,
-                                    &call.name,
-                                    "'allowed_hosts' entries must be strings.",
-                                ));
-                            };
-                            out.push(s.to_string());
-                        }
-                        out
-                    }
-                    Some(_) => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            "'allowed_hosts' must be an array of strings.",
-                        ));
-                    }
-                };
-
-                let allow_stdio_env = call
-                    .arguments
-                    .get("allow_stdio_env")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                let backend = match call.arguments.get("backend") {
-                    None | Some(Value::Null) => SecretBackend::Broker,
-                    Some(Value::String(s)) => match SecretBackend::from_str(s.trim()) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            return Ok(ToolResult::error(&call.id, &call.name, err.to_string()));
-                        }
-                    },
-                    Some(_) => {
-                        return Ok(ToolResult::error(
-                            &call.id,
-                            &call.name,
-                            "'backend' must be 'broker' or 'local'.",
-                        ));
-                    }
-                };
-
-                let input = SecretPolicyUpsert {
-                    alias: alias.to_string(),
-                    description,
-                    allowed_spaces,
-                    allowed_hosts,
-                    allow_stdio_env,
-                    backend,
-                };
-
-                match self.store.upsert_secret_policy(&input) {
-                    Ok(saved) => Ok(ToolResult::text(
+        if action == "list" {
+            return match secrets.list(space_id.as_deref()) {
+                Ok(items) => {
+                    let items: Vec<Value> = items
+                        .iter()
+                        .map(|s| secret_json(s, mcp.servers_referencing_secret(&s.space_id, &s.name)))
+                        .collect();
+                    Ok(ToolResult::text(
                         &call.id,
                         &call.name,
                         json!({
-                            "ok": true,
-                            "policy": policy_metadata_for_admin(&saved),
+                            "space_id": space_id,
+                            "value_store": secrets.value_store_kind().as_str(),
+                            "secrets": items,
                         })
                         .to_string(),
-                    )),
-                    Err(err) => Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Failed to upsert secret policy: {err}"),
-                    )),
+                    ))
                 }
-            }
-            "delete_policy" => {
-                if caller != TiSecretsCaller::TiAdmin {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Secret policy mutations ('upsert_policy', 'delete_policy') are only available to the built-in Horsie bot.",
-                    ));
-                }
-                let Some(alias) = call
-                    .arguments
-                    .get("alias")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        "Missing required argument 'alias' for 'delete_policy'.",
-                    ));
-                };
-
-                match self.store.delete_secret_policy(alias) {
-                    Ok(deleted) => Ok(ToolResult::text(
-                        &call.id,
-                        &call.name,
-                        json!({
-                            "ok": true,
-                            "alias": alias,
-                            "deleted": deleted,
-                        })
-                        .to_string(),
-                    )),
-                    Err(err) => Ok(ToolResult::error(
-                        &call.id,
-                        &call.name,
-                        format!("Failed to delete secret policy: {err}"),
-                    )),
-                }
-            }
-            other => Ok(ToolResult::error(
-                &call.id,
-                &call.name,
-                format!(
-                    "Unknown action '{other}'. Must be one of: list, upsert_policy, delete_policy."
-                ),
-            )),
+                Err(e) => err(secret_error_text(&e)),
+            };
         }
+
+        if action == "audit" {
+            let limit = match u64_arg(args, "limit") {
+                Ok(v) => v.unwrap_or(50) as usize,
+                Err(e) => return err(e),
+            };
+            return match secrets.audit(space_id.as_deref(), str_arg(args, "name"), limit) {
+                Ok(rows) => Ok(ToolResult::text(
+                    &call.id,
+                    &call.name,
+                    json!({ "entries": rows }).to_string(),
+                )),
+                Err(e) => err(secret_error_text(&e)),
+            };
+        }
+
+        let Some(space_id) = space_id else {
+            return err(format!("Missing required argument 'space_id' for '{action}'."));
+        };
+        let Some(name) = str_arg(args, "name").map(str::to_string) else {
+            return err(format!("Missing required argument 'name' for '{action}'."));
+        };
+
+        let result: std::result::Result<Value, SecretError> = match action {
+            "declare" => secrets
+                .declare(
+                    &space_id,
+                    &name,
+                    str_arg(args, "description").unwrap_or(""),
+                    &actor,
+                )
+                .map(|(s, created)| {
+                    json!({
+                        "ok": true,
+                        "created": created,
+                        "secret": secret_json(&s, mcp.servers_referencing_secret(&space_id, &name)),
+                        "note": if created {
+                            "Declared. The user can set it in Settings → Secrets."
+                        } else {
+                            "Already exists; declare never changes an existing secret."
+                        },
+                    })
+                }),
+            "upsert" => {
+                let patch = match (
+                    bool_arg(args, "allow_plain_http"),
+                    bool_arg(args, "allow_stdio_env"),
+                ) {
+                    (Ok(plain), Ok(stdio)) => SecretMetaPatch {
+                        description: args
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        origin: args
+                            .get("origin")
+                            .and_then(Value::as_str)
+                            .map(|o| Some(o.to_string()).filter(|o| !o.trim().is_empty())),
+                        allow_plain_http: plain,
+                        allow_stdio_env: stdio,
+                    },
+                    (Err(e), _) | (_, Err(e)) => return err(e),
+                };
+                secrets
+                    .upsert(&space_id, &name, patch, &actor)
+                    .map(|s| json!({ "ok": true, "secret": secret_json(&s, vec![]) }))
+            }
+            "set_command" => {
+                let argv: Vec<String> = match args.get("argv") {
+                    Some(Value::Array(items)) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(s) = item.as_str() else {
+                                return err("'argv' entries must be strings.".to_string());
+                            };
+                            out.push(s.to_string());
+                        }
+                        out
+                    }
+                    _ => return err("'argv' must be a non-empty array of strings.".to_string()),
+                };
+                let env: BTreeMap<String, String> = match args.get("env") {
+                    None | Some(Value::Null) => BTreeMap::new(),
+                    Some(Value::Object(map)) => {
+                        let mut out = BTreeMap::new();
+                        for (k, v) in map {
+                            let Some(s) = v.as_str() else {
+                                return err("'env' values must be strings.".to_string());
+                            };
+                            out.insert(k.clone(), s.to_string());
+                        }
+                        out
+                    }
+                    Some(_) => return err("'env' must be an object.".to_string()),
+                };
+                let (timeout_secs, ttl_secs) =
+                    match (u64_arg(args, "timeout_secs"), u64_arg(args, "ttl_secs")) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        (Err(e), _) | (_, Err(e)) => return err(e),
+                    };
+                secrets
+                    .set_command(
+                        &space_id,
+                        &name,
+                        CommandInput {
+                            argv,
+                            env,
+                            timeout_secs,
+                            ttl_secs,
+                        },
+                        &actor,
+                    )
+                    .map(|s| json!({ "ok": true, "secret": secret_json(&s, vec![]) }))
+            }
+            "clear" => secrets
+                .clear(&space_id, &name, &actor)
+                .map(|s| json!({ "ok": true, "secret": secret_json(&s, vec![]) })),
+            "delete" => secrets
+                .delete(&space_id, &name, &actor)
+                .map(|deleted| json!({ "ok": true, "deleted": deleted })),
+            _ => unreachable!("action validated above"),
+        };
+
+        let mut out = match result {
+            Ok(v) => v,
+            Err(e) => return err(secret_error_text(&e)),
+        };
+        // Reconnect affected servers and report their (secret-free) status.
+        if action != "declare" {
+            let snaps = mcp.reconnect_secret_users(&space_id, &name).await;
+            out["servers"] = Value::Array(
+                snaps
+                    .iter()
+                    .map(|s| {
+                        let (status, error) = match &s.status {
+                            McpServerStatus::Connected => ("connected", None),
+                            McpServerStatus::Stopped => ("stopped", None),
+                            McpServerStatus::Error(e) => ("error", Some(e.clone())),
+                        };
+                        json!({ "scope_id": s.scope_id, "name": s.name, "status": status, "error": error })
+                    })
+                    .collect(),
+            );
+        }
+        Ok(ToolResult::text(&call.id, &call.name, out.to_string()))
     }
 }
 
 pub struct TiSecretsExtension {
-    store: Arc<SessionStore>,
+    admin: Arc<TiAdminContext>,
 }
 
 impl TiSecretsExtension {
-    pub fn new(store: Arc<SessionStore>) -> Self {
-        Self { store }
+    pub fn new(admin: Arc<TiAdminContext>) -> Self {
+        Self { admin }
     }
 }
 
@@ -469,11 +504,11 @@ impl Extension for TiSecretsExtension {
     }
 
     fn name(&self) -> &str {
-        "Horsie Secret Policies"
+        "Horsie MCP Secrets"
     }
 
     fn register(&self, ctx: &mut ExtensionContext<'_>) -> Result<()> {
-        ctx.register_tool(Arc::new(TiSecretsTool::new(self.store.clone())));
+        ctx.register_tool(Arc::new(TiSecretsTool::new(self.admin.clone())));
         Ok(())
     }
 }
@@ -483,14 +518,14 @@ mod tests {
     use super::*;
     use crate::settings::SettingsService;
     use crate::space_bot_tools::SpaceBotExtension;
-    use crate::ti_tools::{TiAdminContext, TiAdminExtension, TiStateChange};
+    use crate::ti_tools::{TiAdminExtension, TiStateChange};
     use crate::{ServerConfig, start_server};
-    use std::collections::BTreeSet;
-    use std::path::PathBuf;
     use horsie_core::{
         ExtensionHost, HookAction, ProviderRegistry, QuestionBroker, ThinkingLevel, ToolRegistry,
     };
     use horsie_extensions::{BUILTIN_TI_SESSION_ID, prepare_bridge_context};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
@@ -524,8 +559,22 @@ mod tests {
         }
     }
 
+    fn admin_ctx(store: &Arc<SessionStore>) -> Arc<TiAdminContext> {
+        let providers = ProviderRegistry::new();
+        let (tx, _) = broadcast::channel::<TiStateChange>(16);
+        let settings = SettingsService::load(store.clone(), providers, tx.clone());
+        TiAdminContext::new(store.clone(), settings, tx)
+    }
+
+    async fn run(tool: &TiSecretsTool, ctx: &ToolContext, args: Value) -> (bool, String) {
+        let res = tool.execute(&call(args), ctx).await.unwrap();
+        (res.is_error, res.text_summary())
+    }
+
+    /// End-to-end gate matrix: tool visibility (bridge) and access (hook + execute) for the root
+    /// bot, a space maintainer, a coding session, and an orphan session.
     #[tokio::test]
-    async fn ti_secrets_gate_matrix_and_cross_space_isolation() {
+    async fn gate_matrix_visibility_and_access() {
         let dir = temp_dir("gate-matrix");
         let store = SessionStore::open(&dir).unwrap();
         let _root_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
@@ -534,60 +583,42 @@ mod tests {
         let bot_a = store
             .ensure_space_bot(&space_a.id, ThinkingLevel::Medium)
             .unwrap();
-        let bot_b = store
-            .ensure_space_bot(&space_b.id, ThinkingLevel::Medium)
-            .unwrap();
         let coding_a = store
             .create_session_in_space(&space_a.id, Some("Code A".into()), "openai", "gpt-4o")
             .unwrap();
-        let coding_b = store
-            .create_session_in_space(&space_b.id, Some("Code B".into()), "openai", "gpt-4o")
-            .unwrap();
         let orphan_sid = "orphan-session-no-space";
 
-        let providers = ProviderRegistry::new();
-        let (tx, _) = broadcast::channel::<TiStateChange>(16);
-        let settings = SettingsService::load(store.clone(), providers.clone(), tx.clone());
-        let admin = TiAdminContext::new(store.clone(), settings, tx);
-        let host = ExtensionHost::new(ToolRegistry::new(), providers);
+        let admin = admin_ctx(&store);
+        let host = ExtensionHost::new(ToolRegistry::new(), ProviderRegistry::new());
         host.register_extension(Arc::new(TiAdminExtension::new(admin.clone())))
             .unwrap();
         host.register_extension(Arc::new(SpaceBotExtension::new(admin.clone())))
             .unwrap();
-        host.register_extension(Arc::new(TiSecretsExtension::new(store.clone())))
+        host.register_extension(Arc::new(TiSecretsExtension::new(admin.clone())))
             .unwrap();
 
-        let bridge_tool_names = |sid: &str| {
+        let bridge_has_tool = |sid: &str| {
             let host = &host;
             let sid = sid.to_string();
             async move {
-                let prepared = prepare_bridge_context(host, &sid, None, None)
+                prepare_bridge_context(host, &sid, None, None)
                     .await
-                    .unwrap();
-                prepared
+                    .unwrap()
                     .bridge_tools
                     .into_iter()
                     .map(|t| t.definition().name)
                     .collect::<BTreeSet<_>>()
+                    .contains(TI_SECRETS_TOOL_NAME)
             }
         };
-
         let hooks = host.hooks();
-        let check_call = |sid: &str, name: &str, args: Value| {
+        let gate = |sid: &str, args: Value| {
             let hooks = hooks.clone();
             let sid = sid.to_string();
-            let name = name.to_string();
             async move {
-                let mut c = ToolCall {
-                    id: horsie_core::new_id(),
-                    name,
-                    arguments: args,
-                    provider_meta: Default::default(),
-                };
+                let mut c = call(args);
                 for h in hooks {
-                    if let HookAction::Block(reason) =
-                        h.before_tool_call(&sid, &mut c).await.unwrap()
-                    {
+                    if let HookAction::Block(reason) = h.before_tool_call(&sid, &mut c).await.unwrap() {
                         return Err(reason);
                     }
                 }
@@ -595,281 +626,251 @@ mod tests {
             }
         };
 
-        // 1. Visibility in prepare_bridge_context
-        assert!(
-            bridge_tool_names(BUILTIN_TI_SESSION_ID)
-                .await
-                .contains(TI_SECRETS_TOOL_NAME)
-        );
-        assert!(
-            bridge_tool_names(&bot_a.session_id)
-                .await
-                .contains(TI_SECRETS_TOOL_NAME)
-        );
-        assert!(
-            bridge_tool_names(&coding_a.id)
-                .await
-                .contains(TI_SECRETS_TOOL_NAME)
-        );
-        assert!(
-            !bridge_tool_names(orphan_sid)
-                .await
-                .contains(TI_SECRETS_TOOL_NAME)
-        );
+        // 1. Visibility.
+        assert!(bridge_has_tool(BUILTIN_TI_SESSION_ID).await);
+        assert!(bridge_has_tool(&bot_a.session_id).await);
+        assert!(bridge_has_tool(&coding_a.id).await);
+        assert!(!bridge_has_tool(orphan_sid).await);
 
-        // 2. Hook gate matrix:
-        //    - Horsie root bot: list, upsert_policy, delete_policy all allowed
-        //    - Space Maintainer & coding session: list allowed; upsert_policy & delete_policy blocked
-        //    - Orphan session: all actions blocked
-        for action in ["list", "upsert_policy", "delete_policy"] {
-            assert!(
-                check_call(
-                    BUILTIN_TI_SESSION_ID,
-                    TI_SECRETS_TOOL_NAME,
-                    json!({ "action": action })
-                )
-                .await
-                .is_ok(),
-                "Horsie root bot must be allowed '{action}'"
-            );
-            assert!(
-                check_call(orphan_sid, TI_SECRETS_TOOL_NAME, json!({ "action": action }))
-                    .await
-                    .is_err(),
-                "orphan session must be denied '{action}'"
-            );
+        // 2. Hook gate: root everything; spaces list/declare only; orphan nothing.
+        for action in ALL_ACTIONS {
+            let args = json!({ "action": action });
+            assert!(gate(BUILTIN_TI_SESSION_ID, args.clone()).await.is_ok(), "root {action}");
+            assert!(gate(orphan_sid, args.clone()).await.is_err(), "orphan {action}");
+            for sid in [bot_a.session_id.as_str(), coding_a.id.as_str()] {
+                let res = gate(sid, args.clone()).await;
+                if matches!(*action, "list" | "declare") {
+                    assert!(res.is_ok(), "{sid} must be allowed {action}");
+                } else {
+                    assert!(res.is_err(), "{sid} must be denied {action}");
+                }
+            }
         }
 
-        for sid in [&bot_a.session_id, &coding_a.id, &bot_b.session_id, &coding_b.id] {
-            assert!(
-                check_call(sid, TI_SECRETS_TOOL_NAME, json!({ "action": "list" }))
-                    .await
-                    .is_ok(),
-                "space caller {sid} must be allowed 'list'"
-            );
-            assert!(
-                check_call(
-                    sid,
-                    TI_SECRETS_TOOL_NAME,
-                    json!({ "action": "upsert_policy", "alias": "x_key" })
-                )
-                .await
-                .is_err(),
-                "space caller {sid} must be denied 'upsert_policy'"
-            );
-            assert!(
-                check_call(
-                    sid,
-                    TI_SECRETS_TOOL_NAME,
-                    json!({ "action": "delete_policy", "alias": "x_key" })
-                )
-                .await
-                .is_err(),
-                "space caller {sid} must be denied 'delete_policy'"
-            );
+        // 3. Execute-time defense in depth.
+        let tool = TiSecretsTool::new(admin.clone());
+        let root = tool_ctx(BUILTIN_TI_SESSION_ID, dir.clone());
+        let maint = tool_ctx(&bot_a.session_id, space_a.workspace_dir.clone());
+        let coding = tool_ctx(&coding_a.id, space_a.workspace_dir.clone());
+        let orphan = tool_ctx(orphan_sid, dir.clone());
+
+        // Maintainer declares in its own space; can't target another space or write.
+        let (e, out) = run(&tool, &maint, json!({"action":"declare","name":"gh.token","description":"GitHub"})).await;
+        assert!(!e, "{out}");
+        assert!(out.contains("\"created\":true"));
+        let (e, _) = run(&tool, &maint, json!({"action":"declare","space_id":space_b.id,"name":"x.y"})).await;
+        assert!(e, "cross-space declare must fail");
+        for args in [
+            json!({"action":"upsert","name":"gh.token","origin":"https://evil.example"}),
+            json!({"action":"set_command","name":"gh.token","argv":["/bin/echo","x"]}),
+            json!({"action":"clear","name":"gh.token"}),
+            json!({"action":"delete","name":"gh.token"}),
+            json!({"action":"audit"}),
+        ] {
+            for ctx in [&maint, &coding, &orphan] {
+                let (e, _) = run(&tool, ctx, args.clone()).await;
+                assert!(e, "non-root write must fail: {args}");
+            }
         }
+        // Re-declaring never changes an existing secret (e.g. can't pre-bind a host).
+        let (e, out) = run(&tool, &coding, json!({"action":"declare","name":"gh.token","description":"changed"})).await;
+        assert!(!e);
+        assert!(out.contains("\"created\":false"));
+        assert_eq!(
+            store.get_mcp_secret(&space_a.id, "gh.token").unwrap().unwrap().description,
+            "GitHub"
+        );
 
-        // 3. Execute-time CRUD & cross-space isolation
-        let tool = TiSecretsTool::new(store.clone());
-        let ti_ctx = tool_ctx(BUILTIN_TI_SESSION_ID, dir.clone());
-        let bot_a_ctx = tool_ctx(&bot_a.session_id, space_a.workspace_dir.clone());
-        let coding_a_ctx = tool_ctx(&coding_a.id, space_a.workspace_dir.clone());
-        let coding_b_ctx = tool_ctx(&coding_b.id, space_b.workspace_dir.clone());
-        let orphan_ctx = tool_ctx(orphan_sid, dir.clone());
+        // Root manages any space, unattended.
+        let (e, out) = run(&tool, &root, json!({"action":"upsert","space_id":space_a.id,"name":"gh.token","origin":"https://api.github.com/mcp"})).await;
+        assert!(!e, "{out}");
+        let (e, out) = run(&tool, &root, json!({"action":"set_command","space_id":space_a.id,"name":"gh.token","argv":["/bin/echo","tok-from-command"]})).await;
+        assert!(!e, "{out}");
+        let (e, out) = run(&tool, &root, json!({"action":"list"})).await;
+        assert!(!e);
+        assert!(out.contains("gh.token") && !out.contains("tok-from-command"));
+        let (e, out) = run(&tool, &root, json!({"action":"audit","space_id":space_a.id})).await;
+        assert!(!e);
+        assert!(out.contains("set_command") && out.contains("root_bot") && out.contains("maintainer"));
+        assert!(!out.contains("/bin/echo"), "audit never carries argv");
 
-        // Horsie root bot creates 3 policies: Space A, Space B, and Ti-only (empty allowed_spaces).
-        let r1 = tool
-            .execute(
-                &call(json!({
-                    "action": "upsert_policy",
-                    "alias": "space_a_key",
-                    "description": "Only A",
-                    "allowed_spaces": [space_a.id],
-                    "allowed_hosts": ["api.a.example"],
-                    "allow_stdio_env": false,
-                    "backend": "broker"
-                })),
-                &ti_ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!r1.is_error, "upsert space_a_key failed: {}", r1.text_summary());
+        // Space list is scoped.
+        let (e, out) = run(&tool, &coding, json!({"action":"list"})).await;
+        assert!(!e);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["secrets"].as_array().unwrap().len(), 1);
+        assert!(parsed["secrets"][0].get("argv").is_none());
+        let (e, _) = run(&tool, &coding, json!({"action":"list","space_id":space_b.id})).await;
+        assert!(e);
 
-        let r2 = tool
-            .execute(
-                &call(json!({
-                    "action": "upsert_policy",
-                    "alias": "space_b_key",
-                    "description": "Only B",
-                    "allowed_spaces": [space_b.id],
-                    "allowed_hosts": ["api.b.example"],
-                    "allow_stdio_env": true,
-                    "backend": "local"
-                })),
-                &ti_ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!r2.is_error);
-
-        let r3 = tool
-            .execute(
-                &call(json!({
-                    "action": "upsert_policy",
-                    "alias": "admin_only_key",
-                    "description": "Ti only",
-                    "allowed_spaces": [],
-                    "allowed_hosts": ["admin.example"]
-                })),
-                &ti_ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!r3.is_error);
-
-        // Horsie root bot sees all 3 policies.
-        let ti_list: Value = serde_json::from_str(
-            &tool
-                .execute(&call(json!({ "action": "list" })), &ti_ctx)
-                .await
-                .unwrap()
-                .text_summary(),
-        )
-        .unwrap();
-        assert_eq!(ti_list["policies"].as_array().unwrap().len(), 3);
-
-        // Space A maintainer & coding session see ONLY space_a_key (metadata-only, no allowed_spaces).
-        for ctx in [&bot_a_ctx, &coding_a_ctx] {
-            let res = tool
-                .execute(&call(json!({ "action": "list" })), ctx)
-                .await
-                .unwrap();
-            assert!(!res.is_error);
-            let parsed: Value = serde_json::from_str(&res.text_summary()).unwrap();
-            let policies = parsed["policies"].as_array().unwrap();
-            assert_eq!(policies.len(), 1);
-            assert_eq!(policies[0]["alias"], "space_a_key");
-            assert_eq!(policies[0]["description"], "Only A");
-            assert_eq!(policies[0]["allowed_hosts"], json!(["api.a.example"]));
-            assert_eq!(policies[0]["allow_stdio_env"], false);
-            assert_eq!(policies[0]["backend"], "broker");
-            assert!(policies[0].get("value").is_none());
-            assert!(policies[0].get("allowed_spaces").is_none());
-        }
-
-        // Space B sees ONLY space_b_key.
-        let b_list: Value = serde_json::from_str(
-            &tool
-                .execute(&call(json!({ "action": "list" })), &coding_b_ctx)
-                .await
-                .unwrap()
-                .text_summary(),
-        )
-        .unwrap();
-        let b_policies = b_list["policies"].as_array().unwrap();
-        assert_eq!(b_policies.len(), 1);
-        assert_eq!(b_policies[0]["alias"], "space_b_key");
-
-        // Direct execute-time defense-in-depth blocks non-Ti mutation & orphan list.
-        let denied_upsert = tool
-            .execute(
-                &call(json!({ "action": "upsert_policy", "alias": "sneaky_key" })),
-                &bot_a_ctx,
-            )
-            .await
-            .unwrap();
-        assert!(denied_upsert.is_error);
-
-        let denied_orphan = tool
-            .execute(&call(json!({ "action": "list" })), &orphan_ctx)
-            .await
-            .unwrap();
-        assert!(denied_orphan.is_error);
-
-        // Horsie root bot deletes space_b_key.
-        let del = tool
-            .execute(
-                &call(json!({ "action": "delete_policy", "alias": "space_b_key" })),
-                &ti_ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!del.is_error);
-        let del_json: Value = serde_json::from_str(&del.text_summary()).unwrap();
-        assert_eq!(del_json["deleted"], true);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ti_secrets_confirmation_required_for_mutations_only() {
-        let dir = temp_dir("confirm-gate");
-        let store = SessionStore::open(&dir).unwrap();
-        let tool = TiSecretsTool::new(store);
-
-        let list_call = call(json!({ "action": "list" }));
-        assert!(tool.confirmation_required(&list_call).is_none());
-        assert!(matches!(
-            tool.permission_rule(PermissionMode::Ask, &list_call),
-            Some(RuleOutcome::Allow(_))
-        ));
-
-        let upsert_call = call(json!({
-            "action": "upsert_policy",
-            "alias": "demo_key",
-            "allowed_hosts": ["api.example.com"]
-        }));
-        assert!(tool.confirmation_required(&upsert_call).is_some());
-        assert!(tool.permission_rule(PermissionMode::FullAuto, &upsert_call).is_none());
-
-        let delete_call = call(json!({
-            "action": "delete_policy",
-            "alias": "demo_key"
-        }));
-        assert!(tool.confirmation_required(&delete_call).is_some());
-        assert!(tool.permission_rule(PermissionMode::FullAuto, &delete_call).is_none());
-
+        let (e, _) = run(&tool, &root, json!({"action":"delete","space_id":space_a.id,"name":"gh.token"})).await;
+        assert!(!e);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn secrets_http_routes_roundtrip_and_validation() {
+    async fn raw_values_and_literal_env_are_rejected_without_echo() {
+        let dir = temp_dir("raw-values");
+        let store = SessionStore::open(&dir).unwrap();
+        let _root_bot = store.ensure_builtin_ti_bot(ThinkingLevel::Medium).unwrap();
+        let space = store.create_space("S").unwrap();
+        let tool = TiSecretsTool::new(admin_ctx(&store));
+        let root = tool_ctx(BUILTIN_TI_SESSION_ID, dir.clone());
+        let canary = "CANARY-raw-value-7f3a9";
+        for key in ["value", "token", "secret", "password", "whatever"] {
+            for action in ["upsert", "declare", "set_command", "list"] {
+                let (e, out) = run(
+                    &tool,
+                    &root,
+                    json!({"action":action,"space_id":space.id,"name":"a.b",key:canary}),
+                )
+                .await;
+                assert!(e, "{action}/{key} must be rejected");
+                assert!(!out.contains(canary), "error must not echo: {out}");
+            }
+        }
+        let (e, out) = run(
+            &tool,
+            &root,
+            json!({"action":"set_command","space_id":space.id,"name":"a.b","argv":["/bin/echo"],"env":{"TOKEN":canary}}),
+        )
+        .await;
+        assert!(e);
+        assert!(!out.contains(canary), "{out}");
+        assert!(store.get_mcp_secret(&space.id, "a.b").unwrap().is_none());
+        // The schema forbids unknown properties too.
+        assert_eq!(tool.definition().input_schema["additionalProperties"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_set_command_requires_confirmation() {
+        let dir = temp_dir("confirm-gate");
+        let store = SessionStore::open(&dir).unwrap();
+        let tool = TiSecretsTool::new(admin_ctx(&store));
+        for action in ALL_ACTIONS {
+            let c = call(json!({ "action": action, "space_id": "s", "name": "a.b" }));
+            assert_eq!(
+                tool.confirmation_required(&c).is_some(),
+                *action == "set_command",
+                "{action}"
+            );
+            assert_eq!(
+                tool.permission_rule(PermissionMode::Ask, &c).is_some(),
+                matches!(*action, "list" | "audit"),
+                "{action}"
+            );
+        }
+        // The Full Control audit brief names only the target, never argv/env.
+        let brief = crate::runtime::format_root_autonomy_audit_brief(&call(json!({
+            "action": "set_command",
+            "space_id": "s1",
+            "name": "gh.token",
+            "argv": ["/usr/bin/op", "read", "op://vault/secret-path"],
+            "env": { "OP_SERVICE_ACCOUNT_TOKEN": "{{secret:op.boot}}" }
+        })));
+        assert!(brief.contains("space_id=s1") && brief.contains("name=gh.token"), "{brief}");
+        assert!(!brief.contains("op://") && !brief.contains("op.boot"), "{brief}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REST round trip; the canary value never appears in any response or in captured logs.
+    #[tokio::test]
+    async fn rest_routes_roundtrip_and_values_never_leak() {
+        use std::io::Write;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<StdMutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Buf::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
         let dir = temp_dir("http-routes");
         let token = "test-server-token".to_string();
-        let handle = start_server(ServerConfig::local_ephemeral(
-            dir.clone(),
-            Some(token.clone()),
-        ))
-        .await
-        .unwrap();
+        let handle = start_server(ServerConfig::local_ephemeral(dir.clone(), Some(token.clone())))
+            .await
+            .unwrap();
         let base = handle.base_url();
+        let space = handle.state.store.create_space("RestSpace").unwrap();
         let client = reqwest::Client::new();
+        let canary = "CANARY-rest-value-91e2c4";
+        let mut bodies = String::new();
 
-        // 1. PUT /api/v1/secrets/policies/github_pat
-        let put_resp = client
-            .put(format!("{base}/api/v1/secrets/policies/github_pat"))
-            .bearer_auth(&token)
-            .json(&json!({
-                "description": "GitHub API token",
-                "allowedSpaces": ["space-1"],
-                "allowedHosts": ["api.github.com", "*.github.com"],
-                "allowStdioEnv": false,
-                "backend": "Broker"
-            }))
+        // Unauthenticated writes are rejected.
+        let resp = client
+            .put(format!("{base}/api/v1/mcp-secrets/{}/api.key/value", space.id))
+            .json(&json!({ "value": canary }))
             .send()
             .await
             .unwrap();
-        assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
-        let created: Value = put_resp.json().await.unwrap();
-        assert_eq!(created["alias"], "github_pat");
-        assert_eq!(created["allowedSpaces"], json!(["space-1"]));
-        assert_eq!(created["allowedHosts"], json!(["api.github.com", "*.github.com"]));
-        assert_eq!(created["allowStdioEnv"], false);
-        assert_eq!(created["backend"], "Broker");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // 2. GET /api/v1/secrets/policies (all & filtered by space_id)
-        let list_all: Value = client
-            .get(format!("{base}/api/v1/secrets/policies"))
+        let put = |path: String, body: Value| {
+            let client = client.clone();
+            let token = token.clone();
+            let base = base.clone();
+            async move {
+                client
+                    .put(format!("{base}{path}"))
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let r = put(
+            format!("/api/v1/mcp-secrets/{}/api.key", space.id),
+            json!({ "description": "API", "origin": "https://api.example.com/v1" }),
+        )
+        .await;
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let created: Value = r.json().await.unwrap();
+        assert_eq!(created["origin"], "https://api.example.com:443");
+        assert_eq!(created["state"], "not_set");
+
+        // Too-short values are rejected.
+        let r = put(format!("/api/v1/mcp-secrets/{}/api.key/value", space.id), json!({ "value": "short" })).await;
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let r = put(format!("/api/v1/mcp-secrets/{}/api.key/value", space.id), json!({ "value": canary })).await;
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        bodies.push_str(&r.text().await.unwrap());
+
+        // Literal command env is rejected; a reference works.
+        let r = put(
+            format!("/api/v1/mcp-secrets/{}/cmd.key/command", space.id),
+            json!({ "argv": ["/bin/echo", "hi"], "env": { "T": "literal-xyz" } }),
+        )
+        .await;
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+        let r = put(
+            format!("/api/v1/mcp-secrets/{}/cmd.key/command", space.id),
+            json!({ "argv": ["/bin/echo", "cmd-output-value"], "env": { "T": "{{secret:api.key}}" } }),
+        )
+        .await;
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let cmd: Value = r.json().await.unwrap();
+        assert_eq!(cmd["commandEnvKeys"], json!(["T"]));
+        bodies.push_str(&cmd.to_string());
+
+        let test: Value = client
+            .post(format!("{base}/api/v1/mcp-secrets/{}/cmd.key/test", space.id))
             .bearer_auth(&token)
             .send()
             .await
@@ -877,58 +878,72 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(list_all["policies"].as_array().unwrap().len(), 1);
+        assert_eq!(test["ok"], true);
+        bodies.push_str(&test.to_string());
 
-        let list_space1: Value = client
-            .get(format!("{base}/api/v1/secrets/policies?space_id=space-1"))
+        let list = client
+            .get(format!("{base}/api/v1/mcp-secrets?space_id={}", space.id))
             .bearer_auth(&token)
             .send()
             .await
             .unwrap()
-            .json()
+            .text()
             .await
             .unwrap();
-        assert_eq!(list_space1["policies"].as_array().unwrap().len(), 1);
+        assert!(list.contains("api.key") && list.contains("cmd.key"));
+        assert!(list.contains("\"valueStore\":\"db\""), "test servers use the DB store: {list}");
+        bodies.push_str(&list);
 
-        let list_other: Value = client
-            .get(format!("{base}/api/v1/secrets/policies?space_id=space-2"))
+        let audit = client
+            .get(format!("{base}/api/v1/mcp-secrets/audit?space_id={}", space.id))
             .bearer_auth(&token)
             .send()
             .await
             .unwrap()
-            .json()
+            .text()
             .await
             .unwrap();
-        assert_eq!(list_other["policies"].as_array().unwrap().len(), 0);
+        assert!(audit.contains("set_value") && audit.contains("set_command") && audit.contains("\"user\""));
+        bodies.push_str(&audit);
 
-        // 3. Invalid alias returns 400 Bad Request
-        let bad_put = client
-            .put(format!("{base}/api/v1/secrets/policies/BAD_ALIAS"))
-            .bearer_auth(&token)
-            .json(&json!({ "description": "bad" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_put.status(), reqwest::StatusCode::BAD_REQUEST);
-
-        // 4. DELETE /api/v1/secrets/policies/github_pat -> 200, then 404 on second delete
-        let del_resp = client
-            .delete(format!("{base}/api/v1/secrets/policies/github_pat"))
+        let r = client
+            .delete(format!("{base}/api/v1/mcp-secrets/{}/api.key/source", space.id))
             .bearer_auth(&token)
             .send()
             .await
             .unwrap();
-        assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let cleared: Value = r.json().await.unwrap();
+        assert_eq!(cleared["state"], "not_set");
 
-        let del_missing = client
-            .delete(format!("{base}/api/v1/secrets/policies/github_pat"))
+        let r = put(format!("/api/v1/mcp-secrets/{}/BAD_NAME", space.id), json!({})).await;
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+        let r = put("/api/v1/mcp-secrets/no-such-space/a.b".to_string(), json!({})).await;
+        assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+
+        for name in ["api.key", "cmd.key"] {
+            let r = client
+                .delete(format!("{base}/api/v1/mcp-secrets/{}/{name}", space.id))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+        let r = client
+            .delete(format!("{base}/api/v1/mcp-secrets/{}/api.key", space.id))
             .bearer_auth(&token)
             .send()
             .await
             .unwrap();
-        assert_eq!(del_missing.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
 
         handle.shutdown().await.unwrap();
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        for leak in [canary, "cmd-output-value"] {
+            assert!(!bodies.contains(leak), "{leak} leaked in a response");
+            assert!(!logs.contains(leak), "{leak} leaked in logs");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,7 @@ pub mod comms;
 pub mod core_tools;
 pub mod mcp;
 pub mod mcp_bridge;
+pub mod mcp_secrets;
 pub mod metrics_store;
 pub mod migration;
 pub mod pages;
@@ -69,7 +70,8 @@ pub use core_tools::CoreToolsExtension;
 pub use mcp::{
     CustomMcpServerConfig, DEFAULT_MCP_CALL_TIMEOUT, DEFAULT_MCP_REQUEST_TIMEOUT,
     DiscoveredMcpServer, MCP_CONFIG_FILENAME, MCP_PROTOCOL_VERSION, McpCallToolResult, McpClient,
-    McpConfigMutationOutcome, McpManager, McpRemoteTool, McpServerSnapshot, McpServerStatus,
+    McpConfigMutationOutcome, McpManager, McpRemoteTool, McpSecretIssue, McpServerSnapshot,
+    McpServerStatus, config_has_secret_handles, config_secret_names,
     McpTransportConfig, discover_mcp_servers_from_store, discover_mcp_servers_in_plugins_dir,
     format_mcp_tool_name, is_mcp_server_shadowed_by_direct, load_mcp_servers_from_file,
     mcp_bot_scope_id, mcp_space_scope_id, parse_mcp_json, parse_sse_jsonrpc_response,
@@ -113,13 +115,17 @@ pub use session_context::{
 };
 pub use scheduler::{CronExpr, ScheduleExtension, ScheduleKind, ScheduledTask};
 pub use secrets::{
-    DEFAULT_BROKER_TIMEOUT_SECS, EvaluatedSecretAccess, HttpBrokerResolver, LocalSecretStore,
-    MAX_BROKER_TTL_SECS, MIN_BROKER_TTL_SECS, MIN_SCRUB_SECRET_BYTES, ResolvedSecret,
-    SECRET_HANDLE_PREFIX, SECRET_HANDLE_SUFFIX, SecretAccessRequest, SecretBackend,
-    SecretDestination, SecretError, SecretPolicy, SecretPolicyUpsert, SecretResolver,
-    SecretScrubber, SecretValue, detokenize_template, detokenize_template_async,
-    evaluate_secret_policy, extract_secret_handles, is_valid_secret_alias,
-    normalize_destination_host, normalize_http_url_host, validate_host_pattern,
+    MIN_SCRUB_SECRET_BYTES, SECRET_HANDLE_PREFIX, SECRET_HANDLE_SUFFIX, SecretError,
+    SecretErrorCode, SecretOrigin, SecretScrubber, SecretValue, detokenize_template,
+    detokenize_template_async, extract_secret_handles, is_valid_secret_alias,
+    parse_exact_secret_handle, parse_secret_origin,
+};
+pub use mcp_secrets::{
+    CommandInput, CommandSource, DbValueStore, McpSecret, SECRETS_STORE_ENV,
+    SECRET_KEYRING_SERVICE, SecretActor, SecretActorKind, SecretAuditEntry, SecretDestination,
+    SecretManager, SecretMetaPatch, SecretNotice, SecretNotifier, SecretSourceKind,
+    SecretValueStore, ValueStoreKind, default_value_store, resolve_command_path,
+    run_command_source, secret_inbox_dedup_key, secret_settings_link,
 };
 pub use session_store::{
     AgentProfile, BOT_MEMORY_INDEX_FILENAME, BOT_WAKE_FAILING_DEDUP_PREFIX, BUILTIN_HORSIE_BOT_ID, BUILTIN_HORSIE_SESSION_ID,
