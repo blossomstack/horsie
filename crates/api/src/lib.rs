@@ -356,18 +356,10 @@ mod tests {
         assert!(out_dir.join("horsie/comms/SendCommsMessageRequest.swift").exists());
         assert!(out_dir.join("horsie/comms/CommsSendDelivery.swift").exists());
         assert!(out_dir.join("horsie/comms/SendCommsMessageResponse.swift").exists());
-        assert!(out_dir.join("horsie/secrets/SecretBackend.swift").exists());
-        assert!(out_dir.join("horsie/secrets/SecretPolicy.swift").exists());
-        assert!(
-            out_dir
-                .join("horsie/secrets/SecretPolicyListResponse.swift")
-                .exists()
-        );
-        assert!(
-            out_dir
-                .join("horsie/secrets/UpsertSecretPolicyRequest.swift")
-                .exists()
-        );
+        assert!(out_dir.join("horsie/secrets/McpSecret.swift").exists());
+        assert!(out_dir.join("horsie/secrets/McpSecretListResponse.swift").exists());
+        assert!(out_dir.join("horsie/secrets/UpsertMcpSecretRequest.swift").exists());
+        assert!(out_dir.join("horsie/secrets/McpSecretAuditEntry.swift").exists());
         assert!(out_dir.join("horsie/user_inbox/UserInboxKind.swift").exists());
         assert!(out_dir.join("horsie/user_inbox/UserInboxUrgency.swift").exists());
         assert!(out_dir.join("horsie/user_inbox/UserInboxStatus.swift").exists());
@@ -392,46 +384,61 @@ mod tests {
     }
 
     #[test]
-    fn camel_case_json_roundtrip_for_secret_policy_types() {
-        let policy = secrets::SecretPolicy::new(
-            "github_pat".to_string(),
-            "GitHub API token".to_string(),
-            vec!["space-1".to_string()],
-            vec!["api.github.com".to_string(), "*.github.com".to_string()],
-            false,
-            secrets::SecretBackend::Broker,
-            "2026-12-29T00:00:00Z".to_string(),
-            "2026-12-29T00:00:00Z".to_string(),
-        );
-        let list = secrets::SecretPolicyListResponse::new(vec![policy.clone()]);
-        let json = serde_json::to_value(&list).expect("serialize SecretPolicyListResponse");
-        assert_eq!(json["policies"][0]["alias"], "github_pat");
-        assert_eq!(json["policies"][0]["allowedSpaces"][0], "space-1");
-        assert_eq!(json["policies"][0]["allowedHosts"][0], "api.github.com");
-        assert_eq!(json["policies"][0]["allowStdioEnv"], false);
-        assert_eq!(json["policies"][0]["backend"], "Broker");
-        assert_eq!(json["policies"][0]["createdAt"], "2026-12-29T00:00:00Z");
-        assert_eq!(json["policies"][0]["updatedAt"], "2026-12-29T00:00:00Z");
-
-        let decoded: secrets::SecretPolicyListResponse =
-            serde_json::from_value(json).expect("deserialize SecretPolicyListResponse");
+    fn camel_case_json_roundtrip_for_mcp_secret_types() {
+        let secret = secrets::McpSecret {
+            space_id: "space-1".to_string(),
+            name: "github.pat".to_string(),
+            description: "GitHub API token".to_string(),
+            origin: Some("https://api.github.com:443".to_string()),
+            allow_plain_http: false,
+            allow_stdio_env: false,
+            source_kind: "command".to_string(),
+            value_store: None,
+            command_argv: Some(vec!["/usr/bin/op".to_string(), "read".to_string()]),
+            command_env_keys: Some(vec!["OP_TOKEN".to_string()]),
+            command_env_refs: Some(
+                [("OP_TOKEN".to_string(), "op.bootstrap".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            source_set_at: Some("2027-01-02T00:00:00Z".to_string()),
+            command_timeout_secs: Some(10),
+            command_ttl_secs: Some(300),
+            state: "ok".to_string(),
+            error_code: None,
+            last_resolved_at: None,
+            referenced_by: vec![secrets::McpSecretReference {
+                scope_id: "space:space-1".to_string(),
+                server_name: "github".to_string(),
+                url: Some("https://api.github.com/mcp".to_string()),
+            }],
+            created_at: "2027-01-02T00:00:00Z".to_string(),
+            updated_at: "2027-01-02T00:00:00Z".to_string(),
+            updated_by: "user:ui".to_string(),
+        };
+        let list = secrets::McpSecretListResponse {
+            secrets: vec![secret],
+            value_store: "keyring".to_string(),
+        };
+        let json = serde_json::to_value(&list).expect("serialize McpSecretListResponse");
+        assert_eq!(json["secrets"][0]["spaceId"], "space-1");
+        assert_eq!(json["secrets"][0]["allowStdioEnv"], false);
+        assert_eq!(json["secrets"][0]["commandEnvKeys"][0], "OP_TOKEN");
+        assert_eq!(json["secrets"][0]["referencedBy"][0]["serverName"], "github");
+        assert!(json["secrets"][0].get("errorCode").is_none());
+        assert_eq!(json["valueStore"], "keyring");
+        let decoded: secrets::McpSecretListResponse =
+            serde_json::from_value(json).expect("deserialize McpSecretListResponse");
         assert_eq!(decoded, list);
 
-        let req = secrets::UpsertSecretPolicyRequest::new(
-            Some("desc".to_string()),
-            Some(vec!["space-1".to_string()]),
-            Some(vec!["api.example.com".to_string()]),
-            Some(true),
-            Some(secrets::SecretBackend::Local),
-        );
-        let req_json = serde_json::to_value(&req).expect("serialize UpsertSecretPolicyRequest");
-        assert_eq!(req_json["allowedSpaces"][0], "space-1");
-        assert_eq!(req_json["allowedHosts"][0], "api.example.com");
-        assert_eq!(req_json["allowStdioEnv"], true);
-        assert_eq!(req_json["backend"], "Local");
-        let decoded_req: secrets::UpsertSecretPolicyRequest =
-            serde_json::from_value(req_json).expect("deserialize UpsertSecretPolicyRequest");
-        assert_eq!(decoded_req, req);
+        let req: secrets::SetMcpSecretCommandRequest = serde_json::from_value(serde_json::json!({
+            "argv": ["op", "read", "op://vault/item/token"],
+            "env": { "OP_SERVICE_ACCOUNT_TOKEN": "{{secret:op.bootstrap}}" },
+            "timeoutSecs": 15
+        }))
+        .expect("deserialize SetMcpSecretCommandRequest");
+        assert_eq!(req.timeout_secs, Some(15));
+        assert_eq!(req.ttl_secs, None);
     }
 
     #[test]

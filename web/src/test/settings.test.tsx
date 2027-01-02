@@ -276,7 +276,6 @@ function makeFetch(calls: MockCalls, initialSpaces: MockSpace[] = []) {
       }
       return json(SETTINGS);
     }
-    if (url.includes("/api/v1/secrets/policies")) return json({ policies: [] });
     if (url.includes("/api/v1/stats")) {
       return json({
         totalTurns: 42,

@@ -14,12 +14,13 @@ use crate::plugins::{
     CUSTOM_PLUGIN_ID, DIRECT_PLUGIN_ID, is_reserved_plugin_entry, load_plugin_state,
     load_plugin_state_from_store,
 };
+use crate::mcp_secrets::{SecretDestination, SecretManager};
 use crate::secrets::{
-    SECRET_HANDLE_PREFIX, SecretAccessRequest, SecretDestination, SecretError, SecretResolver,
-    SecretScrubber, SecretValue, detokenize_template_async, evaluate_secret_policy,
+    SECRET_HANDLE_PREFIX, SecretError, SecretErrorCode, SecretScrubber, SecretValue,
+    detokenize_template_async, extract_secret_handles,
 };
 use crate::session_store::{
-    BUILTIN_TI_BOT_ID, PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
+    PLUGIN_KIND_CUSTOM, PLUGIN_KIND_DIRECT, PLUGIN_KIND_INSTALLED, SessionStore,
 };
 use crate::skills::sorted_subdirs;
 use async_trait::async_trait;
@@ -1260,11 +1261,22 @@ fn scrub_content_blocks(scrubber: &SecretScrubber, blocks: Vec<ContentBlock>) ->
     }
     blocks
         .into_iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => ContentBlock::Text {
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(ContentBlock::Text {
                 text: scrubber.scrub_str(&text),
-            },
-            other => other,
+            }),
+            // Text-bearing resources are scrubbed; their raw bytes can't be, so they're dropped.
+            ContentBlock::File(mut file) => {
+                file.text_content = file.text_content.map(|t| scrubber.scrub_str(&t));
+                file.filename = scrubber.scrub_str(&file.filename);
+                file.data_base64 = None;
+                if file.text_content.is_none() && file.source_path.is_none() {
+                    None
+                } else {
+                    Some(ContentBlock::File(file))
+                }
+            }
+            other => Some(other),
         })
         .collect()
 }
@@ -1649,6 +1661,17 @@ pub struct McpServerSnapshot {
     pub status: McpServerStatus,
     pub tool_count: usize,
     pub tool_names: Vec<String>,
+    /// Set when the server failed because of a `{{secret:<name>}}` handle (e.g. not set), so UIs
+    /// can link to Settings → Secrets.
+    pub secret_issue: Option<McpSecretIssue>,
+}
+
+/// A secret-related connect failure: which secret, in which space, and the error code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSecretIssue {
+    pub space_id: String,
+    pub name: String,
+    pub code: String,
 }
 
 struct ManagedMcpServer {
@@ -1656,42 +1679,196 @@ struct ManagedMcpServer {
     client: Option<Arc<McpClient>>,
     tools: Vec<McpRemoteTool>,
     status: McpServerStatus,
+    secret_issue: Option<McpSecretIssue>,
+}
+
+/// Connect failure from [`McpManager::resolve_transport_for_connect`].
+struct TransportError {
+    message: String,
+    secret_issue: Option<McpSecretIssue>,
+}
+
+impl TransportError {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            secret_issue: None,
+        }
+    }
+}
+
+/// Fills one header/env template, registering every resolved value with `scrubber`. Failures
+/// become a secret-free message plus a structured issue.
+async fn fill_secret_template(
+    secrets: &SecretManager,
+    scrubber: &SecretScrubber,
+    space_id: &str,
+    template: &str,
+    destination: SecretDestination<'_>,
+) -> std::result::Result<SecretValue, TransportError> {
+    let result = detokenize_template_async(template, |name| async move {
+        let value = secrets.resolve(space_id, &name, destination).await?;
+        scrubber.register(&name, &value);
+        Ok(value)
+    })
+    .await;
+    result.map_err(|err| secret_transport_error(space_id, &err, scrubber))
+}
+
+fn secret_transport_error(
+    space_id: &str,
+    err: &SecretError,
+    scrubber: &SecretScrubber,
+) -> TransportError {
+    match err.resolve_parts() {
+        Some((name, code)) => TransportError {
+            message: err.to_string(),
+            secret_issue: Some(McpSecretIssue {
+                space_id: space_id.to_string(),
+                name: name.to_string(),
+                code: code.as_code(),
+            }),
+        },
+        None => TransportError::plain(scrubber.scrub_str(&err.to_string())),
+    }
+}
+
+/// Upstream HTTP status from a connect error like `MCP HTTP 401 Unauthorized: …`.
+fn upstream_auth_status(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("MCP HTTP ")?;
+    let status: u16 = rest.get(..3)?.parse().ok()?;
+    matches!(status, 401 | 403).then_some(status)
+}
+
+/// Returns the names of all `{{secret:}}` handles in a config's headers / env.
+pub fn config_secret_names(transport: &McpTransportConfig) -> Vec<String> {
+    let values: Vec<&String> = match transport {
+        McpTransportConfig::Http { headers, .. } => headers.values().collect(),
+        McpTransportConfig::Stdio { env, .. } => env.values().collect(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for v in values {
+        for name in extract_secret_handles(v) {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Handle names found anywhere in a config (all fields, including unsupported ones).
+fn all_config_handle_names(transport: &McpTransportConfig) -> Vec<String> {
+    let mut texts: Vec<&str> = Vec::new();
+    match transport {
+        McpTransportConfig::Http { url, headers } => {
+            texts.push(url);
+            for (k, v) in headers {
+                texts.push(k);
+                texts.push(v);
+            }
+        }
+        McpTransportConfig::Stdio { command, args, env } => {
+            texts.push(command);
+            texts.extend(args.iter().map(String::as_str));
+            for (k, v) in env {
+                texts.push(k);
+                texts.push(v);
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for t in texts {
+        for n in extract_secret_handles(t) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// `true` if any field of the config (including ones that are never detokenized) contains a
+/// `{{secret:` handle.
+pub fn config_has_secret_handles(transport: &McpTransportConfig) -> bool {
+    match transport {
+        McpTransportConfig::Http { url, headers } => {
+            url.contains(SECRET_HANDLE_PREFIX)
+                || headers
+                    .iter()
+                    .any(|(k, v)| k.contains(SECRET_HANDLE_PREFIX) || v.contains(SECRET_HANDLE_PREFIX))
+        }
+        McpTransportConfig::Stdio { command, args, env } => {
+            command.contains(SECRET_HANDLE_PREFIX)
+                || args.iter().any(|a| a.contains(SECRET_HANDLE_PREFIX))
+                || env
+                    .iter()
+                    .any(|(k, v)| k.contains(SECRET_HANDLE_PREFIX) || v.contains(SECRET_HANDLE_PREFIX))
+        }
+    }
+}
+
+/// Handles in fields that are never detokenized (`url`, header/env *names*, `command`, `args`)
+/// fail closed instead of being sent literally.
+fn unsupported_secret_field(transport: &McpTransportConfig) -> Option<&'static str> {
+    match transport {
+        McpTransportConfig::Http { url, headers } => {
+            if url.contains(SECRET_HANDLE_PREFIX) {
+                Some("url")
+            } else if headers.keys().any(|k| k.contains(SECRET_HANDLE_PREFIX)) {
+                Some("header name")
+            } else {
+                None
+            }
+        }
+        McpTransportConfig::Stdio { command, args, env } => {
+            if command.contains(SECRET_HANDLE_PREFIX) {
+                Some("command")
+            } else if args.iter().any(|a| a.contains(SECRET_HANDLE_PREFIX)) {
+                Some("args")
+            } else if env.keys().any(|k| k.contains(SECRET_HANDLE_PREFIX)) {
+                Some("env name")
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Pooled MCP server lifecycle manager strictly isolated by `(scope_id, server_name)`.
 pub struct McpManager {
     store: Arc<SessionStore>,
-    secret_resolver: Option<Arc<dyn SecretResolver>>,
+    secrets: Option<Arc<SecretManager>>,
     pool: Mutex<BTreeMap<(String, String), ManagedMcpServer>>,
 }
 
 impl McpManager {
     pub fn new(store: Arc<SessionStore>) -> Arc<Self> {
-        Self::with_secret_resolver(store, None)
+        Self::with_secrets(store, None)
     }
 
-    /// Creates an [`McpManager`] wired with an optional [`SecretResolver`] for in-memory
-    /// `{{secret:<alias>}}` detokenization and automatic [`SecretScrubber`] output redaction.
-    pub fn with_secret_resolver(
-        store: Arc<SessionStore>,
-        secret_resolver: Option<Arc<dyn SecretResolver>>,
-    ) -> Arc<Self> {
+    /// Creates an [`McpManager`] wired with the [`SecretManager`] that fills `{{secret:<name>}}`
+    /// handles at connect time (with automatic [`SecretScrubber`] output redaction).
+    pub fn with_secrets(store: Arc<SessionStore>, secrets: Option<Arc<SecretManager>>) -> Arc<Self> {
         Arc::new(Self {
             store,
-            secret_resolver,
+            secrets,
             pool: Mutex::new(BTreeMap::new()),
         })
     }
 
-    fn resolve_scope_secret_identity(
-        &self,
-        scope_id: &str,
-    ) -> std::result::Result<(String, bool), String> {
+    /// The secret manager, if configured.
+    pub fn secrets(&self) -> Option<Arc<SecretManager>> {
+        self.secrets.clone()
+    }
+
+    /// The space whose secrets a scope uses: `space:<id>` → `<id>`, `bot:<id>` → the bot's space.
+    pub fn scope_secret_space(&self, scope_id: &str) -> std::result::Result<String, String> {
         if let Some(space_id) = scope_id.strip_prefix("space:") {
             if space_id.is_empty() {
                 return Err("MCP space scope has empty space_id".to_string());
             }
-            return Ok((space_id.to_string(), false));
+            return Ok(space_id.to_string());
         }
         if let Some(bot_id) = scope_id.strip_prefix("bot:") {
             if bot_id.is_empty() {
@@ -1700,151 +1877,235 @@ impl McpManager {
             let bot = self
                 .store
                 .get_bot(bot_id)
-                .map_err(|err| format!("failed to look up bot for secret policy check: {err}"))?
-                .ok_or_else(|| format!("MCP bot '{bot_id}' not found for secret policy check"))?;
-            return Ok((bot.space_id, bot.id == BUILTIN_TI_BOT_ID));
+                .map_err(|err| format!("failed to look up bot for secret resolution: {err}"))?
+                .ok_or_else(|| format!("MCP bot '{bot_id}' not found for secret resolution"))?;
+            return Ok(bot.space_id);
         }
         Err(format!(
             "unsupported MCP scope '{scope_id}' for secret resolution"
         ))
     }
 
+    /// All MCP scopes (`space:<id>` and `bot:<id>` for each bot in the space) with their plugin
+    /// dirs.
+    fn scopes_for_space(&self, space_id: &str) -> Vec<(String, PathBuf)> {
+        let mut out = vec![(
+            mcp_space_scope_id(space_id),
+            self.store.space_plugins_dir(space_id),
+        )];
+        if let Ok(bots) = self.store.list_bots_in_space(space_id) {
+            for bot in bots {
+                out.push((mcp_bot_scope_id(&bot.id), self.store.bot_plugins_dir(&bot.id)));
+            }
+        }
+        out
+    }
+
+    /// Every `{{secret:}}` reference in the space and its bots, discovered once:
+    /// secret name → `(scope_id, server_name, url_if_http)`.
+    pub fn secret_references_for_space(
+        &self,
+        space_id: &str,
+    ) -> BTreeMap<String, Vec<(String, String, Option<String>)>> {
+        let mut out: BTreeMap<String, Vec<(String, String, Option<String>)>> = BTreeMap::new();
+        for (scope_id, plugins_dir) in self.scopes_for_space(space_id) {
+            for srv in discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true) {
+                let url = match &srv.transport {
+                    McpTransportConfig::Http { url, .. } => Some(url.clone()),
+                    McpTransportConfig::Stdio { .. } => None,
+                };
+                for name in config_secret_names(&srv.transport) {
+                    out.entry(name)
+                        .or_default()
+                        .push((scope_id.clone(), srv.name.clone(), url.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Servers (in the space and its bots) whose config references `{{secret:<name>}}`:
+    /// `(scope_id, server_name, url_if_http)`.
+    pub fn servers_referencing_secret(
+        &self,
+        space_id: &str,
+        name: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        self.secret_references_for_space(space_id)
+            .remove(name)
+            .unwrap_or_default()
+    }
+
+    /// After a secret changes: drops its cache (and that of command secrets whose env references
+    /// it) and reconnects the affected servers that are already running or failed, in the space
+    /// and its bots. Servers that were never started (e.g. an idle bot's) are left alone; they pick
+    /// up the change on their next connect. Returns the affected snapshots.
+    ///
+    /// Reconnects are only triggered by explicit secret writes (user / root bot), and failing
+    /// command sources have their own 30 s backoff, so there is no extra rate limit: a skipped
+    /// reconnect would leave a connected server on a stale credential.
+    pub async fn reconnect_secret_users(&self, space_id: &str, name: &str) -> Vec<McpServerSnapshot> {
+        let mut names = vec![name.to_string()];
+        if let Some(secrets) = &self.secrets {
+            secrets.invalidate(space_id, name);
+            names.extend(secrets.dependents(space_id, name));
+        }
+        let mut snapshots = Vec::new();
+        for (scope_id, plugins_dir) in self.scopes_for_space(space_id) {
+            let discovered = discover_mcp_servers_from_store(&self.store, &scope_id, &plugins_dir, true);
+            let affected: Vec<DiscoveredMcpServer> = discovered
+                .iter()
+                .filter(|s| s.enabled)
+                .filter(|s| config_secret_names(&s.transport).iter().any(|n| names.contains(n)))
+                .cloned()
+                .collect();
+            if affected.is_empty() {
+                continue;
+            }
+            let (to_connect, clients): (Vec<DiscoveredMcpServer>, Vec<Arc<McpClient>>) = {
+                let mut pool = self.pool.lock().await;
+                let mut to_connect = Vec::new();
+                let mut clients = Vec::new();
+                for cfg in &affected {
+                    if let Some(prev) = pool.remove(&(scope_id.clone(), cfg.name.clone())) {
+                        if let Some(client) = prev.client {
+                            clients.push(client);
+                        }
+                        to_connect.push(cfg.clone());
+                    }
+                }
+                (to_connect, clients)
+            };
+            for client in clients {
+                client.shutdown().await;
+            }
+            let mut managed = Vec::new();
+            for cfg in to_connect {
+                managed.push(self.connect_server(&scope_id, cfg).await);
+            }
+            let mut pool = self.pool.lock().await;
+            for m in managed {
+                pool.insert((scope_id.clone(), m.config.name.clone()), m);
+            }
+            let affected_names: Vec<&str> = affected.iter().map(|s| s.name.as_str()).collect();
+            snapshots.extend(
+                build_snapshots(&scope_id, &discovered, &pool)
+                    .into_iter()
+                    .filter(|s| affected_names.contains(&s.name.as_str())),
+            );
+        }
+        snapshots
+    }
+
     async fn resolve_transport_for_connect(
         &self,
         scope_id: &str,
         cfg: &DiscoveredMcpServer,
-    ) -> std::result::Result<(ResolvedMcpTransport, Arc<SecretScrubber>), String> {
+    ) -> std::result::Result<(ResolvedMcpTransport, Arc<SecretScrubber>), TransportError> {
         let scrubber = Arc::new(SecretScrubber::new());
+        let has_handles = config_has_secret_handles(&cfg.transport);
+
+        // Handles in fields that are never filled fail closed instead of being sent literally.
+        if let Some(field) = unsupported_secret_field(&cfg.transport) {
+            let space_id = self.scope_secret_space(scope_id).ok();
+            let first_name = all_config_handle_names(&cfg.transport).into_iter().next();
+            return Err(TransportError {
+                message: format!(
+                    "secret handles are only supported in HTTP header values and stdio env values (found one in {field})"
+                ),
+                secret_issue: space_id.zip(first_name).map(|(space_id, name)| {
+                    McpSecretIssue {
+                        space_id,
+                        name,
+                        code: SecretErrorCode::UnsupportedField.as_code(),
+                    }
+                }),
+            });
+        }
+
+        if !has_handles {
+            let resolved = match &cfg.transport {
+                McpTransportConfig::Http { url, headers } => ResolvedMcpTransport::Http {
+                    url: url.clone(),
+                    headers: build_plain_header_map(headers).map_err(TransportError::plain)?,
+                    disable_redirects: false,
+                },
+                McpTransportConfig::Stdio { command, args, env } => ResolvedMcpTransport::Stdio {
+                    command: command.clone(),
+                    args: args.clone(),
+                    plain_env: env.clone(),
+                    secret_env: BTreeMap::new(),
+                },
+            };
+            return Ok((resolved, scrubber));
+        }
+
+        let secrets = self.secrets.as_ref().ok_or_else(|| {
+            TransportError::plain(
+                "MCP config contains a secret handle, but secrets are not available here".to_string(),
+            )
+        })?;
+        let space_id = self.scope_secret_space(scope_id).map_err(TransportError::plain)?;
+
         match &cfg.transport {
             McpTransportConfig::Http { url, headers } => {
-                // Always check `contains(SECRET_HANDLE_PREFIX)` before skipping detokenization so
-                // malformed `{{secret:...}}` handles fail closed.
-                let has_secret_headers = headers.values().any(|v| v.contains(SECRET_HANDLE_PREFIX));
-                if !has_secret_headers {
-                    return Ok((
-                        ResolvedMcpTransport::Http {
-                            url: url.clone(),
-                            headers: build_plain_header_map(headers)?,
-                            disable_redirects: false,
-                        },
-                        scrubber,
-                    ));
-                }
-
-                let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
-                    "MCP HTTP headers contain a secret handle, but no secret resolver is configured"
-                        .to_string()
-                })?;
-                let (space_id, is_admin) = self.resolve_scope_secret_identity(scope_id)?;
                 let mut header_map = HeaderMap::new();
-
                 for (k, v) in headers {
-                    let name = HeaderName::from_bytes(k.trim().as_bytes())
-                        .map_err(|err| format!("invalid MCP HTTP header name '{k}': {err}"))?;
-                    if v.contains(SECRET_HANDLE_PREFIX) {
-                        let store = &self.store;
-                        let scrubber_ref = &scrubber;
-                        let space_id_ref = space_id.as_str();
-                        let url_ref = url.as_str();
-                        let detokenized = detokenize_template_async(v, |alias| async move {
-                            let policy = store
-                                .get_secret_policy(&alias)?
-                                .ok_or_else(|| SecretError::NotFound(alias.clone()))?;
-                            let eval = evaluate_secret_policy(
-                                &policy,
-                                &SecretAccessRequest {
-                                    space_id: space_id_ref,
-                                    is_admin,
-                                    destination: SecretDestination::HttpUrl(url_ref),
-                                },
-                            )?;
-                            let resolved = resolver
-                                .resolve(&alias, space_id_ref, eval.normalized_host.as_deref())
-                                .await?;
-                            scrubber_ref.register(&alias, &resolved.value);
-                            Ok(resolved.value)
-                        })
-                        .await
-                        .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
-
-                        let value = HeaderValue::from_str(detokenized.expose()).map_err(|err| {
-                            scrubber.scrub_str(&format!(
+                    let name = HeaderName::from_bytes(k.trim().as_bytes()).map_err(|err| {
+                        TransportError::plain(format!("invalid MCP HTTP header name '{k}': {err}"))
+                    })?;
+                    let value = if v.contains(SECRET_HANDLE_PREFIX) {
+                        let filled = fill_secret_template(
+                            secrets,
+                            &scrubber,
+                            &space_id,
+                            v,
+                            SecretDestination::Http { url },
+                        )
+                        .await?;
+                        HeaderValue::from_str(filled.expose()).map_err(|_| {
+                            TransportError::plain(format!(
+                                "invalid MCP HTTP header value for '{k}' after filling secrets"
+                            ))
+                        })?
+                    } else {
+                        HeaderValue::from_str(v).map_err(|err| {
+                            TransportError::plain(format!(
                                 "invalid MCP HTTP header value for '{k}': {err}"
                             ))
-                        })?;
-                        header_map.insert(name, value);
-                    } else {
-                        let value = HeaderValue::from_str(v).map_err(|err| {
-                            format!("invalid MCP HTTP header value for '{k}': {err}")
-                        })?;
-                        header_map.insert(name, value);
-                    }
+                        })?
+                    };
+                    header_map.insert(name, value);
                 }
-
                 Ok((
                     ResolvedMcpTransport::Http {
                         url: url.clone(),
                         headers: header_map,
-                        // Prevent cross-host 3xx redirect header leaks whenever detokenized
-                        // secret headers are attached.
+                        // Prevent cross-host 3xx redirect header leaks whenever secret headers
+                        // are attached.
                         disable_redirects: true,
                     },
                     scrubber,
                 ))
             }
             McpTransportConfig::Stdio { command, args, env } => {
-                // Always check `contains(SECRET_HANDLE_PREFIX)` before skipping detokenization so
-                // malformed `{{secret:...}}` handles fail closed.
-                let has_secret_env = env.values().any(|v| v.contains(SECRET_HANDLE_PREFIX));
-                if !has_secret_env {
-                    return Ok((
-                        ResolvedMcpTransport::Stdio {
-                            command: command.clone(),
-                            args: args.clone(),
-                            plain_env: env.clone(),
-                            secret_env: BTreeMap::new(),
-                        },
-                        scrubber,
-                    ));
-                }
-
-                let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
-                    "MCP stdio env contains a secret handle, but no secret resolver is configured"
-                        .to_string()
-                })?;
-                let (space_id, is_admin) = self.resolve_scope_secret_identity(scope_id)?;
                 let mut plain_env = BTreeMap::new();
                 let mut secret_env = BTreeMap::new();
-
                 for (k, v) in env {
                     if v.contains(SECRET_HANDLE_PREFIX) {
-                        let store = &self.store;
-                        let scrubber_ref = &scrubber;
-                        let space_id_ref = space_id.as_str();
-                        let detokenized = detokenize_template_async(v, |alias| async move {
-                            let policy = store
-                                .get_secret_policy(&alias)?
-                                .ok_or_else(|| SecretError::NotFound(alias.clone()))?;
-                            let _eval = evaluate_secret_policy(
-                                &policy,
-                                &SecretAccessRequest {
-                                    space_id: space_id_ref,
-                                    is_admin,
-                                    destination: SecretDestination::StdioEnv,
-                                },
-                            )?;
-                            let resolved = resolver.resolve(&alias, space_id_ref, None).await?;
-                            scrubber_ref.register(&alias, &resolved.value);
-                            Ok(resolved.value)
-                        })
-                        .await
-                        .map_err(|err| scrubber.scrub_str(&err.to_string()))?;
-                        secret_env.insert(k.clone(), detokenized);
+                        let filled = fill_secret_template(
+                            secrets,
+                            &scrubber,
+                            &space_id,
+                            v,
+                            SecretDestination::StdioEnv,
+                        )
+                        .await?;
+                        secret_env.insert(k.clone(), filled);
                     } else {
                         plain_env.insert(k.clone(), v.clone());
                     }
                 }
-
                 Ok((
                     ResolvedMcpTransport::Stdio {
                         command: command.clone(),
@@ -1940,45 +2201,7 @@ impl McpManager {
         // Connect needed servers outside the pool lock.
         let mut newly_managed = Vec::new();
         for cfg in to_connect {
-            let managed = match self.resolve_transport_for_connect(scope_id, &cfg).await {
-                Ok((resolved_transport, scrubber)) => {
-                    match McpClient::connect_resolved(&cfg, resolved_transport, scrubber).await {
-                        Ok(client) => {
-                            let client = Arc::new(client);
-                            match client.list_tools().await {
-                                Ok(tools) => ManagedMcpServer {
-                                    config: cfg,
-                                    client: Some(client),
-                                    tools,
-                                    status: McpServerStatus::Connected,
-                                },
-                                Err(err) => {
-                                    client.shutdown().await;
-                                    ManagedMcpServer {
-                                        config: cfg,
-                                        client: None,
-                                        tools: Vec::new(),
-                                        status: McpServerStatus::Error(err),
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => ManagedMcpServer {
-                            config: cfg,
-                            client: None,
-                            tools: Vec::new(),
-                            status: McpServerStatus::Error(err),
-                        },
-                    }
-                }
-                Err(err) => ManagedMcpServer {
-                    config: cfg,
-                    client: None,
-                    tools: Vec::new(),
-                    status: McpServerStatus::Error(err),
-                },
-            };
-            newly_managed.push(managed);
+            newly_managed.push(self.connect_server(scope_id, cfg).await);
         }
 
         // Store newly connected/errored servers back in pool and build snapshots.
@@ -1989,6 +2212,77 @@ impl McpManager {
         }
 
         build_snapshots(scope_id, &all_discovered, &pool)
+    }
+
+    /// Connects one server. If it used secrets and the upstream answers 401/403, the secrets'
+    /// caches are dropped (so command sources re-run) and the connect is retried once.
+    async fn connect_server(&self, scope_id: &str, cfg: DiscoveredMcpServer) -> ManagedMcpServer {
+        let names = config_secret_names(&cfg.transport);
+        let mut retried = false;
+        loop {
+            let (status, client, tools, issue) = self.try_connect(scope_id, &cfg).await;
+            if let McpServerStatus::Error(ref message) = status
+                && issue.is_none()
+                && !names.is_empty()
+                && let Some(http_status) = upstream_auth_status(message)
+                && let Some(secrets) = &self.secrets
+                && let Ok(space_id) = self.scope_secret_space(scope_id)
+            {
+                secrets.record_upstream_rejection(&space_id, &names, http_status);
+                if !retried {
+                    retried = true;
+                    continue;
+                }
+                let issue = McpSecretIssue {
+                    space_id,
+                    name: names[0].clone(),
+                    code: SecretErrorCode::Upstream(http_status).as_code(),
+                };
+                return ManagedMcpServer {
+                    config: cfg,
+                    client: None,
+                    tools: Vec::new(),
+                    status,
+                    secret_issue: Some(issue),
+                };
+            }
+            return ManagedMcpServer {
+                config: cfg,
+                client,
+                tools,
+                status,
+                secret_issue: issue,
+            };
+        }
+    }
+
+    async fn try_connect(
+        &self,
+        scope_id: &str,
+        cfg: &DiscoveredMcpServer,
+    ) -> (
+        McpServerStatus,
+        Option<Arc<McpClient>>,
+        Vec<McpRemoteTool>,
+        Option<McpSecretIssue>,
+    ) {
+        let (resolved_transport, scrubber) = match self.resolve_transport_for_connect(scope_id, cfg).await {
+            Ok(v) => v,
+            Err(err) => {
+                return (McpServerStatus::Error(err.message), None, Vec::new(), err.secret_issue);
+            }
+        };
+        let client = match McpClient::connect_resolved(cfg, resolved_transport, scrubber).await {
+            Ok(client) => Arc::new(client),
+            Err(err) => return (McpServerStatus::Error(err), None, Vec::new(), None),
+        };
+        match client.list_tools().await {
+            Ok(tools) => (McpServerStatus::Connected, Some(client), tools, None),
+            Err(err) => {
+                client.shutdown().await;
+                (McpServerStatus::Error(err), None, Vec::new(), None)
+            }
+        }
     }
 
     /// Returns current snapshots for `scope_id` without spawning new servers.
@@ -2117,17 +2411,17 @@ fn build_snapshots(
         .iter()
         .map(|cfg| {
             let key = (scope_id.to_string(), cfg.name.clone());
-            let (status, tool_names) = if !cfg.enabled {
-                (McpServerStatus::Stopped, Vec::new())
+            let (status, tool_names, secret_issue) = if !cfg.enabled {
+                (McpServerStatus::Stopped, Vec::new(), None)
             } else if let Some(managed) = pool.get(&key) {
                 let names = managed
                     .tools
                     .iter()
                     .map(|t| format_mcp_tool_name(&cfg.name, &t.name))
                     .collect();
-                (managed.status.clone(), names)
+                (managed.status.clone(), names, managed.secret_issue.clone())
             } else {
-                (McpServerStatus::Stopped, Vec::new())
+                (McpServerStatus::Stopped, Vec::new(), None)
             };
             McpServerSnapshot {
                 scope_id: scope_id.to_string(),
@@ -2139,6 +2433,7 @@ fn build_snapshots(
                 status,
                 tool_count: tool_names.len(),
                 tool_names,
+                secret_issue,
             }
         })
         .collect()
@@ -2849,8 +3144,8 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
-    async fn http_mcp_secret_detokenization_host_allowlist_redirect_guard_and_scrubbing() {
-        use crate::secrets::{HttpBrokerResolver, SecretBackend, SecretPolicyUpsert};
+    async fn http_mcp_secret_origin_binding_redirect_guard_and_scrubbing() {
+        use crate::mcp_secrets::{DbValueStore, SecretActor, SecretMetaPatch};
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
         use std::sync::atomic::AtomicUsize;
@@ -2858,44 +3153,8 @@ for raw in sys.stdin:
         let raw_secret = "sk_live+a/b=c?d e_998877";
         let secret_b64 = STANDARD.encode(raw_secret.as_bytes());
         let secret_url_enc = "sk_live%2Ba%2Fb%3Dc%3Fd%20e_998877";
-        let broker_token = "test-broker-bearer-token";
 
-        // 1. Local mock secret broker (`POST /v1/resolve`).
-        let broker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let broker_addr = broker_listener.local_addr().unwrap();
-        let broker_calls = Arc::new(AtomicUsize::new(0));
-        let broker_calls_srv = broker_calls.clone();
-        let broker_secret = raw_secret.to_string();
-        let broker_expected_auth = format!("Bearer {broker_token}");
-        let broker_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = broker_listener.accept().await else {
-                    break;
-                };
-                broker_calls_srv.fetch_add(1, Ordering::SeqCst);
-                let (_req_line, headers, _body) = read_http_request(&mut stream).await;
-                if headers.get("authorization").map(String::as_str)
-                    != Some(broker_expected_auth.as_str())
-                {
-                    write_http_response(&mut stream, "401 Unauthorized", &[], "{}").await;
-                    continue;
-                }
-                let resp_body = json!({
-                    "value": broker_secret,
-                    "ttl_secs": 60,
-                })
-                .to_string();
-                write_http_response(
-                    &mut stream,
-                    "200 OK",
-                    &[("Content-Type", "application/json")],
-                    &resp_body,
-                )
-                .await;
-            }
-        });
-
-        // 2. Local mock HTTP MCP server that records Authorization header and echoes secret
+        // Local mock HTTP MCP server that records Authorization header and echoes secret
         //    variants in tool output and JSON-RPC error strings.
         let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mcp_addr = mcp_listener.local_addr().unwrap();
@@ -3011,25 +3270,47 @@ for raw in sys.stdin:
             .unwrap();
         let profile_id = SessionStore::space_profile_id(&space.id);
 
-        let resolver: Arc<dyn SecretResolver> = Arc::new(
-            HttpBrokerResolver::new(
-                format!("http://{broker_addr}"),
-                SecretValue::new(broker_token),
-            )
-            .unwrap(),
-        );
-        let manager = McpManager::with_secret_resolver(store.clone(), Some(resolver));
+        let secrets = SecretManager::new(store.clone(), Arc::new(DbValueStore::new(store.clone())));
+        let manager = McpManager::with_secrets(store.clone(), Some(secrets.clone()));
+        let user = SecretActor::user();
 
-        // --- Case A: Unauthorized host is denied BEFORE calling broker or MCP ---
+        // --- Case 0: Not set -> structured issue, MCP never called ---
+        let unset_json = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "remote": {
+                    "url": format!("http://{mcp_addr}/mcp"),
+                    "headers": { "Authorization": "Bearer {{secret:api_token}}" }
+                }
+            }
+        }))
+        .unwrap();
         store
-            .upsert_secret_policy(&SecretPolicyUpsert {
-                alias: "api_token".to_string(),
-                description: "Test API token".to_string(),
-                allowed_spaces: vec![space.id.clone()],
-                allowed_hosts: vec!["api.allowed.example".to_string()],
-                allow_stdio_env: false,
-                backend: SecretBackend::Broker,
-            })
+            .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, &unset_json)
+            .unwrap();
+        assert!(manager.list_tools(&sess.id).await.is_empty());
+        assert_eq!(mcp_calls.load(Ordering::SeqCst), 0);
+        let snaps = manager
+            .scope_snapshots(&mcp_space_scope_id(&space.id), &store.space_plugins_dir(&space.id))
+            .await;
+        let issue = snaps[0].secret_issue.clone().expect("secret issue");
+        assert_eq!((issue.name.as_str(), issue.code.as_str()), ("api_token", "not_set"));
+        assert_eq!(issue.space_id, space.id);
+        assert!(matches!(snaps[0].status, McpServerStatus::Error(ref e) if e == "secret `api_token` not set"));
+
+        // --- Case A: A different origin is denied BEFORE calling MCP ---
+        secrets
+            .upsert(
+                &space.id,
+                "api_token",
+                SecretMetaPatch {
+                    origin: Some(Some("https://api.allowed.example".into())),
+                    ..Default::default()
+                },
+                &user,
+            )
+            .unwrap();
+        secrets
+            .set_value(&space.id, "api_token", SecretValue::new(raw_secret), &user)
             .unwrap();
 
         let mcp_json = serde_json::to_string_pretty(&json!({
@@ -3048,19 +3329,16 @@ for raw in sys.stdin:
         let tools_denied = manager.list_tools(&sess.id).await;
         assert!(tools_denied.is_empty());
         assert_eq!(
-            broker_calls.load(Ordering::SeqCst),
-            0,
-            "broker must NOT be called when host is not allowlisted"
-        );
-        assert_eq!(
             mcp_calls.load(Ordering::SeqCst),
             0,
-            "MCP server must NOT be called when host is not allowlisted"
+            "MCP server must NOT be called when the origin doesn't match"
         );
         let snaps = manager
             .scope_snapshots(&mcp_space_scope_id(&space.id), &store.space_plugins_dir(&space.id))
             .await;
-        assert!(matches!(snaps[0].status, McpServerStatus::Error(ref e) if e.contains("not allowlisted")));
+        assert!(matches!(snaps[0].status, McpServerStatus::Error(ref e) if e.contains("different origin")));
+        assert_eq!(snaps[0].secret_issue.as_ref().unwrap().code, "host_mismatch");
+        assert!(!format!("{snaps:?}").contains(raw_secret));
 
         // --- Case B: Malformed handle fails closed BEFORE calling broker or MCP ---
         let bad_mcp_json = serde_json::to_string_pretty(&json!({
@@ -3077,19 +3355,39 @@ for raw in sys.stdin:
             .unwrap();
         let tools_bad = manager.list_tools(&sess.id).await;
         assert!(tools_bad.is_empty());
-        assert_eq!(broker_calls.load(Ordering::SeqCst), 0);
         assert_eq!(mcp_calls.load(Ordering::SeqCst), 0);
 
-        // --- Case C: Authorized host receives real secret; output + errors are scrubbed ---
+        // --- Case B2: A handle in an unsupported field fails closed (never sent literally) ---
+        let url_handle_json = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "remote": { "url": format!("http://{mcp_addr}/mcp?key={{{{secret:api_token}}}}") }
+            }
+        }))
+        .unwrap();
         store
-            .upsert_secret_policy(&SecretPolicyUpsert {
-                alias: "api_token".to_string(),
-                description: "Test API token".to_string(),
-                allowed_spaces: vec![space.id.clone()],
-                allowed_hosts: vec!["127.0.0.1".to_string()],
-                allow_stdio_env: false,
-                backend: SecretBackend::Broker,
-            })
+            .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, &url_handle_json)
+            .unwrap();
+        assert!(manager.list_tools(&sess.id).await.is_empty());
+        assert_eq!(mcp_calls.load(Ordering::SeqCst), 0);
+        let snaps = manager
+            .scope_snapshots(&mcp_space_scope_id(&space.id), &store.space_plugins_dir(&space.id))
+            .await;
+        assert_eq!(
+            snaps[0].secret_issue.as_ref().unwrap().code,
+            "secret_handle_unsupported_field"
+        );
+
+        // --- Case C: The bound origin receives the real secret; output + errors are scrubbed ---
+        secrets
+            .upsert(
+                &space.id,
+                "api_token",
+                SecretMetaPatch {
+                    origin: Some(Some(format!("http://{mcp_addr}"))),
+                    ..Default::default()
+                },
+                &user,
+            )
             .unwrap();
         store
             .write_plugin_file(&profile_id, PLUGIN_KIND_CUSTOM, MCP_CONFIG_FILENAME, &mcp_json)
@@ -3097,7 +3395,10 @@ for raw in sys.stdin:
 
         let tools = manager.list_tools(&sess.id).await;
         assert_eq!(tools.len(), 2);
-        assert_eq!(broker_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.get_mcp_secret(&space.id, "api_token").unwrap().unwrap().state(),
+            "ok"
+        );
 
         // Real secret reached the authorized MCP server.
         let auth_headers = received_auth.lock().await.clone();
@@ -3232,6 +3533,17 @@ for raw in sys.stdin:
             }
         }))
         .unwrap();
+        secrets
+            .upsert(
+                &space.id,
+                "api_token",
+                SecretMetaPatch {
+                    origin: Some(Some(format!("http://{redirect_addr}"))),
+                    ..Default::default()
+                },
+                &user,
+            )
+            .unwrap();
         store
             .write_plugin_file(
                 &profile_id,
@@ -3254,7 +3566,6 @@ for raw in sys.stdin:
         assert!(matches!(redir_snaps[0].status, McpServerStatus::Error(ref e) if e.contains("302")));
 
         manager.stop_all().await;
-        broker_task.abort();
         mcp_task.abort();
         redirect_task.abort();
         target_task.abort();
@@ -3262,8 +3573,103 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
-    async fn stdio_mcp_secret_env_policy_and_output_scrubbing() {
-        use crate::secrets::{LocalSecretStore, SecretBackend, SecretPolicyUpsert};
+    async fn bot_scope_upstream_401_then_reconnect_after_value_change() {
+        use crate::mcp_secrets::{DbValueStore, SecretActor, SecretMetaPatch};
+        use horsie_core::ThinkingLevel;
+        use std::sync::atomic::AtomicUsize;
+
+        let good = "good-token-value-123456";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unauthorized = Arc::new(AtomicUsize::new(0));
+        let unauthorized_srv = unauthorized.clone();
+        let expected = format!("Bearer {good}");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (_line, headers, body) = read_http_request(&mut stream).await;
+                if headers.get("authorization") != Some(&expected) {
+                    unauthorized_srv.fetch_add(1, Ordering::SeqCst);
+                    write_http_response(&mut stream, "401 Unauthorized", &[], "missing Authorization Bearer token").await;
+                    continue;
+                }
+                let msg: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let Some(id) = msg.get("id").cloned() else {
+                    write_http_response(&mut stream, "200 OK", &[], "").await;
+                    continue;
+                };
+                let result = match msg["method"].as_str().unwrap_or("") {
+                    "initialize" => json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"m","version":"0"}}),
+                    "tools/list" => json!({"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}),
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                write_http_response(&mut stream, "200 OK", &[("Content-Type", "application/json")], &resp).await;
+            }
+        });
+
+        let data_dir = temp_dir("bot-secret-mcp");
+        let store = SessionStore::open(&data_dir).unwrap();
+        let space = store.create_space("BotSecretSpace").unwrap();
+        let bot = store.ensure_space_bot(&space.id, ThinkingLevel::Medium).unwrap();
+        let bot_profile = SessionStore::bot_profile_id(&bot.id);
+        store
+            .write_plugin_file(
+                &bot_profile,
+                PLUGIN_KIND_CUSTOM,
+                MCP_CONFIG_FILENAME,
+                &json!({"mcpServers":{"remote":{"url":format!("http://{addr}/mcp"),"headers":{"Authorization":"Bearer {{secret:remote.token}}"}}}}).to_string(),
+            )
+            .unwrap();
+        let secrets = SecretManager::new(store.clone(), Arc::new(DbValueStore::new(store.clone())));
+        let user = SecretActor::user();
+        // The secret lives in the bot's space.
+        secrets
+            .upsert(
+                &space.id,
+                "remote.token",
+                SecretMetaPatch { origin: Some(Some(format!("http://{addr}"))), ..Default::default() },
+                &user,
+            )
+            .unwrap();
+        secrets
+            .set_value(&space.id, "remote.token", SecretValue::new("wrong-token-value-999"), &user)
+            .unwrap();
+        let manager = McpManager::with_secrets(store.clone(), Some(secrets.clone()));
+        let scope = mcp_bot_scope_id(&bot.id);
+        let plugins = store.bot_plugins_dir(&bot.id);
+
+        let snaps = manager.ensure_scope_connected(&scope, &plugins).await;
+        assert!(matches!(snaps[0].status, McpServerStatus::Error(_)));
+        assert_eq!(snaps[0].secret_issue.as_ref().unwrap().code, "upstream_401");
+        assert_eq!(snaps[0].secret_issue.as_ref().unwrap().space_id, space.id);
+        assert_eq!(unauthorized.load(Ordering::SeqCst), 2, "one retry after a 401");
+        assert!(!format!("{snaps:?}").contains("wrong-token-value"));
+
+        // Changing the value reconnects the bot-scope server, which now connects.
+        secrets
+            .set_value(&space.id, "remote.token", SecretValue::new(good), &user)
+            .unwrap();
+        let snaps = manager.reconnect_secret_users(&space.id, "remote.token").await;
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].scope_id, scope);
+        assert_eq!(snaps[0].status, McpServerStatus::Connected);
+        assert_eq!(snaps[0].secret_issue, None);
+        assert_eq!(
+            manager.servers_referencing_secret(&space.id, "remote.token"),
+            vec![(scope.clone(), "remote".to_string(), Some(format!("http://{addr}/mcp")))]
+        );
+
+        manager.stop_all().await;
+        task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_secret_env_opt_in_and_output_scrubbing() {
+        use crate::mcp_secrets::{DbValueStore, SecretActor, SecretMetaPatch};
 
         let data_dir = temp_dir("stdio-secret-mcp");
         let store = SessionStore::open(&data_dir).unwrap();
@@ -3277,11 +3683,11 @@ for raw in sys.stdin:
         let script = write_mock_stdio_mcp_script(&plugins_dir, "stdio-sec");
 
         let raw_secret = "stdio_super_secret_token_98765";
-        let local_store = Arc::new(LocalSecretStore::new());
-        local_store
-            .set("stdio_tok", SecretValue::new(raw_secret))
+        let secrets = SecretManager::new(store.clone(), Arc::new(DbValueStore::new(store.clone())));
+        secrets
+            .set_value(&space.id, "stdio_tok", SecretValue::new(raw_secret), &SecretActor::user())
             .unwrap();
-        let manager = McpManager::with_secret_resolver(store.clone(), Some(local_store));
+        let manager = McpManager::with_secrets(store.clone(), Some(secrets.clone()));
 
         store
             .write_plugin_file(
@@ -3302,17 +3708,6 @@ for raw in sys.stdin:
             .unwrap();
 
         // 1. Blocked when allow_stdio_env == false.
-        store
-            .upsert_secret_policy(&SecretPolicyUpsert {
-                alias: "stdio_tok".to_string(),
-                description: "Stdio token".to_string(),
-                allowed_spaces: vec![space.id.clone()],
-                allowed_hosts: vec![],
-                allow_stdio_env: false,
-                backend: SecretBackend::Local,
-            })
-            .unwrap();
-
         let tools_blocked = manager.list_tools(&sess.id).await;
         assert!(
             tools_blocked.is_empty(),
@@ -3322,19 +3717,21 @@ for raw in sys.stdin:
             .scope_snapshots(&mcp_space_scope_id(&space.id), &plugins_dir)
             .await;
         assert!(
-            matches!(snaps[0].status, McpServerStatus::Error(ref e) if e.contains("stdio environment injection is disabled"))
+            matches!(snaps[0].status, McpServerStatus::Error(ref e) if e.contains("not allowed in stdio server env"))
         );
+        assert_eq!(snaps[0].secret_issue.as_ref().unwrap().code, "stdio_not_allowed");
 
         // 2. Allowed when allow_stdio_env == true, and echoed secret in tool output is scrubbed.
-        store
-            .upsert_secret_policy(&SecretPolicyUpsert {
-                alias: "stdio_tok".to_string(),
-                description: "Stdio token".to_string(),
-                allowed_spaces: vec![space.id.clone()],
-                allowed_hosts: vec![],
-                allow_stdio_env: true,
-                backend: SecretBackend::Local,
-            })
+        secrets
+            .upsert(
+                &space.id,
+                "stdio_tok",
+                SecretMetaPatch {
+                    allow_stdio_env: Some(true),
+                    ..Default::default()
+                },
+                &SecretActor::user(),
+            )
             .unwrap();
 
         let tools = manager.list_tools(&sess.id).await;

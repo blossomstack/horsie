@@ -459,7 +459,7 @@ impl Drop for BackgroundJobManager {
     }
 }
 
-async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+pub(crate) async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         let pgid_arg = format!("-{pid}");

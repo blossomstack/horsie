@@ -309,7 +309,7 @@ async fn default_confirm_mode_gates_root_bot_attended_and_unattended() {
     let calls = vec![
         make_call(
             "horsie_secrets",
-            json!({ "action": "upsert_policy", "alias": "gh.token", "allowed_hosts": ["api.github.com"] }),
+            json!({ "action": "set_command", "space_id": space.id, "name": "gh.token", "argv": ["/bin/echo", "x"] }),
         ),
         make_call(
             "horsie_bots",
@@ -408,13 +408,13 @@ async fn full_mode_bypasses_non_hard_stop_for_root_bot_and_emits_comms_audit() {
             make_call(
                 "horsie_secrets",
                 json!({
-                    "action": "upsert_policy",
-                    "alias": "api.token",
-                    "backend": "broker",
-                    "allowed_hosts": ["api.example.com"]
+                    "action": "set_command",
+                    "space_id": "space-x",
+                    "name": "api.token",
+                    "argv": ["/usr/bin/op", "read", "op://SUPER_SECRET_TOKEN"]
                 }),
             ),
-            "alias=api.token",
+            "name=api.token",
         ),
         (
             BUILTIN_HORSIE_SESSION_ID,
@@ -553,7 +553,7 @@ async fn full_mode_bypasses_non_hard_stop_for_root_bot_and_emits_comms_audit() {
     // Also verify LEGACY_TI_SESSION_ID is recognized by the confirmation-bypass gate directly.
     let legacy_call = make_call(
         "horsie_secrets",
-        json!({ "action": "delete_policy", "alias": "legacy.token" }),
+        json!({ "action": "set_command", "space_id": "space-x", "name": "legacy.token", "argv": ["/bin/echo"] }),
     );
     let legacy_tool = state
         .extensions
@@ -598,7 +598,7 @@ async fn full_mode_bypasses_non_hard_stop_for_root_bot_and_emits_comms_audit() {
         PermissionMode::FullAuto,
         make_call(
             "horsie_secrets",
-            json!({ "action": "delete_policy", "alias": "api.token" }),
+            json!({ "action": "set_command", "space_id": "space-x", "name": "api.token", "argv": ["/bin/echo"] }),
         ),
     )
     .await;
@@ -785,7 +785,7 @@ async fn full_mode_never_bypasses_maintainers_coding_sessions_subagents_or_plan_
         PermissionMode::Plan,
         make_call(
             "horsie_secrets",
-            json!({ "action": "upsert_policy", "alias": "plan.test", "allowed_hosts": ["api.example.com"] }),
+            json!({ "action": "set_command", "space_id": "space-x", "name": "plan.test", "argv": ["/bin/echo"] }),
         ),
     )
     .await;

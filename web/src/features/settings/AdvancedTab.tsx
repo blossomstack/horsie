@@ -1,12 +1,6 @@
-import { useEffect, useState } from "react";
-import { Lock } from "lucide-react";
+import { useState } from "react";
 import type { ProviderInfo } from "../../api";
-import {
-  listSecretPolicies,
-  updateSettings,
-  type FullSettings,
-  type SecretPolicy,
-} from "../../api/settings";
+import { updateSettings, type FullSettings } from "../../api/settings";
 import { useAppStore } from "../../state";
 import { useReportDirty } from "./dirtyState";
 import { buildAdvancedUpdate, createAdvancedDraft, type AdvancedDraft } from "./settingsLogic";
@@ -18,7 +12,6 @@ import {
   SELECT_CLASS,
   SettingsCard,
   SettingsPageHeader,
-  StatusBadge,
 } from "./shared";
 
 function ProviderModelFields({
@@ -96,7 +89,6 @@ export function AdvancedTab({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [secrets, setSecrets] = useState<SecretPolicy[] | null>(null);
 
   // Reset the draft when new settings arrive (e.g. after a save). Done during render, not in an
   // effect: an effect also ran after mount and could wipe an edit made right after the first
@@ -106,12 +98,6 @@ export function AdvancedTab({
     setDraftSettings(settings);
     setDraft(createAdvancedDraft(settings));
   }
-
-  useEffect(() => {
-    listSecretPolicies(api)
-      .then((r) => setSecrets(r.policies))
-      .catch(() => setSecrets([]));
-  }, [api]);
 
   const baseline = createAdvancedDraft(settings);
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
@@ -183,50 +169,6 @@ export function AdvancedTab({
         onSave={() => void onSave()}
         onRevert={() => setDraft(baseline)}
       />
-
-      <SettingsCard
-        title="Secrets"
-        description="Credential policies agents may use. Values never leave the secret store; manage them from the desktop app or the horsie_secrets tool."
-        badge={<Lock className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
-      >
-        {secrets === null ? (
-          <div className="text-[0.78125rem] text-[var(--text-muted)]">Loading…</div>
-        ) : secrets.length === 0 ? (
-          <div className="text-[0.78125rem] text-[var(--text-muted)]">No secrets configured.</div>
-        ) : (
-          <table className="w-full text-left text-[0.78125rem]">
-            <thead className="text-[0.71875rem] text-[var(--text-muted)]">
-              <tr>
-                <th className="py-1 pr-3 font-medium">Alias</th>
-                <th className="py-1 pr-3 font-medium">Backend</th>
-                <th className="py-1 pr-3 font-medium">Spaces</th>
-                <th className="py-1 font-medium">Hosts</th>
-              </tr>
-            </thead>
-            <tbody>
-              {secrets.map((s) => (
-                <tr key={s.alias} className="border-t border-[var(--border-subtle)]">
-                  <td className="py-1.5 pr-3">
-                    <div className="font-mono text-[var(--text-primary)]">{s.alias}</div>
-                    {s.description && (
-                      <div className="text-[0.71875rem] text-[var(--text-muted)]">{s.description}</div>
-                    )}
-                  </td>
-                  <td className="py-1.5 pr-3">
-                    <StatusBadge tone="neutral">{s.backend}</StatusBadge>
-                  </td>
-                  <td className="py-1.5 pr-3 text-[var(--text-secondary)]">
-                    {s.allowedSpaces.length === 0 ? "All" : s.allowedSpaces.join(", ")}
-                  </td>
-                  <td className="py-1.5 text-[var(--text-secondary)]">
-                    {s.allowedHosts.length === 0 ? "Any" : s.allowedHosts.join(", ")}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </SettingsCard>
     </div>
   );
 }

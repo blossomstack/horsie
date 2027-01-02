@@ -375,11 +375,28 @@ pub fn build_router(state: Arc<ServerState>, auth: Arc<AuthConfig>) -> Router {
             "/notifications/test",
             post(notifications::send_test_notification),
         )
-        // 10. Secret Policies (metadata only; values never traverse the API)
-        .route("/secrets/policies", get(secrets::list_secret_policies))
+        // 10. MCP secrets (#HorsieDev/262): user write path; values are never returned.
+        .route("/mcp-secrets", get(secrets::list_mcp_secrets))
+        .route("/mcp-secrets/audit", get(secrets::list_mcp_secret_audit))
         .route(
-            "/secrets/policies/{alias}",
-            put(secrets::upsert_secret_policy).delete(secrets::delete_secret_policy),
+            "/mcp-secrets/{space_id}/{name}",
+            put(secrets::upsert_mcp_secret).delete(secrets::delete_mcp_secret),
+        )
+        .route(
+            "/mcp-secrets/{space_id}/{name}/value",
+            put(secrets::set_mcp_secret_value),
+        )
+        .route(
+            "/mcp-secrets/{space_id}/{name}/command",
+            put(secrets::set_mcp_secret_command),
+        )
+        .route(
+            "/mcp-secrets/{space_id}/{name}/test",
+            post(secrets::test_mcp_secret),
+        )
+        .route(
+            "/mcp-secrets/{space_id}/{name}/source",
+            axum::routing::delete(secrets::clear_mcp_secret),
         )
         .route_layer(middleware::from_fn_with_state(auth, bearer_auth_middleware))
         .with_state(state);

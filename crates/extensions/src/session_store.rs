@@ -173,20 +173,6 @@ const USER_INBOX_SCHEMA: &str = "
         ON user_inbox_items(space_id, status);
 ";
 
-const SECRET_POLICIES_MIGRATION: &str = "secret_policies_schema";
-const SECRET_POLICIES_SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS secret_policies (
-        alias TEXT PRIMARY KEY,
-        description TEXT NOT NULL DEFAULT '',
-        allowed_spaces_json TEXT NOT NULL DEFAULT '[]',
-        allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
-        allow_stdio_env INTEGER NOT NULL DEFAULT 0,
-        backend TEXT NOT NULL DEFAULT 'broker',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    );
-";
-
 const INTER_SPACE_MESSAGES_MIGRATION: &str = "inter_space_messages_schema";
 const INTER_SPACE_MESSAGES_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS inter_space_messages (
@@ -1322,7 +1308,13 @@ impl SessionStore {
             crate::user_inbox::USER_INBOX_OPEN_DEDUP_UNIQUE_MIGRATION,
             crate::user_inbox::USER_INBOX_OPEN_DEDUP_UNIQUE_SCHEMA,
         )?;
-        run_schema_migration(&mut conn, SECRET_POLICIES_MIGRATION, SECRET_POLICIES_SCHEMA)?;
+        run_schema_migration(
+            &mut conn,
+            crate::mcp_secrets::MCP_SECRETS_SCHEMA_MIGRATION,
+            crate::mcp_secrets::MCP_SECRETS_SCHEMA,
+        )?;
+        // Moves rows of the removed `secret_policies` table (if any) into `mcp_secrets`.
+        crate::mcp_secrets::migrate_secret_policies(&mut conn)?;
         run_schema_migration(
             &mut conn,
             INTER_SPACE_MESSAGES_MIGRATION,
@@ -3592,6 +3584,11 @@ impl SessionStore {
             tx.execute("DELETE FROM issue_labels WHERE space_id = ?1", params![space_id])
                 .map_err(storage_err)?;
             tx.execute("DELETE FROM sessions WHERE space_id = ?1", params![space_id])
+                .map_err(storage_err)?;
+            // MCP secrets (keyring items are removed earlier by `SecretManager::purge_space`).
+            tx.execute("DELETE FROM mcp_secret_values WHERE space_id = ?1", params![space_id])
+                .map_err(storage_err)?;
+            tx.execute("DELETE FROM mcp_secrets WHERE space_id = ?1", params![space_id])
                 .map_err(storage_err)?;
             tx.execute("DELETE FROM spaces WHERE id = ?1", params![space_id])
                 .map_err(storage_err)?;

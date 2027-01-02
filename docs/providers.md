@@ -94,7 +94,7 @@ Configure each runtime's binary path and options in Settings. Make sure you can 
 - **Persisted configuration:** Provider settings and API keys configured in the UI are stored locally in the SQLite `server_settings` table inside `~/.horsie/horsie.db` (or `<data_dir>/horsie.db` when `--data-dir` / `HORSIE_DATA_DIR` is set).
 - **Legacy migration:** If an older `<data_dir>/settings.json` exists, Horsie imports it once into `server_settings` on startup and leaves the file on disk as a backup.
 - **Environment variables:** Provider defaults fall back to the environment variables listed above when no override is configured.
-- **Secret handle policies:** For MCP server configs and tools, prefer `{{secret:<alias>}}` handle references instead of embedding raw credentials.
+- **MCP credentials:** Reference credentials in MCP server configs as `{{secret:<name>}}` instead of embedding raw values. See [MCP secrets](mcp-secrets.md).
 
 Because `~/.horsie` holds your local settings and API keys, treat it like a sensitive user directory and never commit it or share it in bug reports.
 

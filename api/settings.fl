@@ -361,6 +361,16 @@ struct McpServerSnapshot {
     status: McpServerStatus,
     tool_count: u64,
     tool_names: Vec<String>,
+    /// Set when the server failed because of a `{{secret:<name>}}` handle (#HorsieDev/262).
+    #[skip_if_none]
+    secret_issue: Option<McpSecretIssue>,
+}
+
+struct McpSecretIssue {
+    space_id: String,
+    name: String,
+    /// e.g. `not_set`, `host_unset`, `host_mismatch`, `upstream_401`.
+    code: String,
 }
 
 struct McpServerListResponse {

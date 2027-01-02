@@ -697,6 +697,11 @@ pub fn from_api_mcp_snapshot(v: settings::McpServerSnapshot) -> McpServerSnapsho
         status,
         tool_count: v.tool_count as usize,
         tool_names: v.tool_names,
+        secret_issue: v.secret_issue.map(|i| horsie_extensions::McpSecretIssue {
+            space_id: i.space_id,
+            name: i.name,
+            code: i.code,
+        }),
     }
 }
 

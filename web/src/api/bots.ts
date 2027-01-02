@@ -91,6 +91,15 @@ export interface McpServerSnapshot {
   status: McpServerStatus;
   toolCount: number;
   toolNames: string[];
+  /** Set when the server failed because of a `{{secret:<name>}}` handle (#HorsieDev/262). */
+  secretIssue?: McpSecretIssue;
+}
+
+export interface McpSecretIssue {
+  spaceId: string;
+  name: string;
+  /** e.g. `not_set`, `host_unset`, `host_mismatch`, `upstream_401`. */
+  code: string;
 }
 
 export interface McpServerListResponse {

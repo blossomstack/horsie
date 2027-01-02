@@ -346,7 +346,6 @@ pub(crate) fn migrate_db_ti_to_horsie(
     let tbl_inbox_deliveries = table_exists(conn, "bot_inbox_deliveries");
     let tbl_wake_backoff = table_exists(conn, "bot_wake_backoff");
     let tbl_pages = table_exists(conn, "pages");
-    let tbl_secret_policies = table_exists(conn, "secret_policies");
     let tbl_inter_space = table_exists(conn, "inter_space_messages");
     let tbl_comms_feed = table_exists(conn, "comms_feed_items");
     let tbl_server_settings = table_exists(conn, "server_settings");
@@ -589,14 +588,14 @@ pub(crate) fn migrate_db_ti_to_horsie(
                 .map_err(|e| AgentError::Storage(format!("migrate pages session_id: {e}")))?;
             }
 
-            if tbl_secret_policies {
+            // `secret_policies` was replaced by `mcp_secrets` (#HorsieDev/262); its data
+            // migration canonicalizes the legacy root space id itself.
+            if table_exists(&tx, "mcp_secrets") {
                 tx.execute(
-                    "UPDATE secret_policies
-                     SET allowed_spaces_json = replace(allowed_spaces_json, ?1, ?2)
-                     WHERE instr(allowed_spaces_json, ?1) > 0",
+                    "UPDATE OR IGNORE mcp_secrets SET space_id = ?2 WHERE space_id = ?1",
                     params![LEGACY_ROOT_SPACE_ID, ROOT_SPACE_ID],
                 )
-                .map_err(|e| AgentError::Storage(format!("migrate secret_policies: {e}")))?;
+                .map_err(|e| AgentError::Storage(format!("migrate mcp_secrets: {e}")))?;
             }
 
             if tbl_inter_space {

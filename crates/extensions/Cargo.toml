@@ -24,6 +24,13 @@ uuid.workspace = true
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
 
+# OS keyring for MCP secret values (#HorsieDev/262). Linux / headless hosts use the DB store.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
 [dev-dependencies]
 futures.workspace = true
 horsie-providers = { path = "../providers" }
