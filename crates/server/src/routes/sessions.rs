@@ -199,7 +199,7 @@ pub async fn update_session(
         || updated.provider_id != existing.provider_id
         || updated.model_id != existing.model_id
     {
-        state.claude_code.discard_parked(&session_id).await;
+        state.discard_parked_session(&session_id).await;
     }
 
     state.emit_session_updated(&updated);

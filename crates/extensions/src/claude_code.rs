@@ -160,14 +160,23 @@ impl ClaudeCodeRuntime {
             .expect("parked handler lock poisoned") = Some(handler);
     }
 
+    /// Synchronously invalidates and claims the session's kept-alive CLI, if any, so callers
+    /// can atomically flip `is_parked(session_id)` to `false` and stop the parked watcher before
+    /// asynchronously killing the CLI via [`ParkedCliDiscard::kill`].
+    pub fn take_parked_for_discard(&self, session_id: &str) -> Option<ParkedCliDiscard> {
+        let slot = self.parked.invalidate(session_id)?;
+        // Cancel the watcher synchronously so it takes its `stop.cancelled()` branch instead of
+        // emitting a racing `Exited`/`TimedOut` event before `ParkedCliDiscard::kill` runs.
+        slot.value.stop.cancel();
+        Some(ParkedCliDiscard(slot.value))
+    }
+
     /// Kills the session's kept-alive CLI, if any (e.g. its target or model changed), and
     /// invalidates the session in the pool so a turn that is finishing right now can't park
     /// its CLI after this (see [`WarmPool::invalidate`]).
     pub async fn discard_parked(&self, session_id: &str) {
-        if let Some(slot) = self.parked.invalidate(session_id)
-            && let Some(cli) = slot.value.stop().await
-        {
-            cli.kill().await;
+        if let Some(discard) = self.take_parked_for_discard(session_id) {
+            discard.kill().await;
         }
     }
 
@@ -1558,6 +1567,19 @@ impl LiveCli {
             bridge.shutdown().await;
         }
         self._gate_plugin_dir.take();
+    }
+}
+
+/// An invalidated parked CLI slot claimed synchronously by
+/// [`ClaudeCodeRuntime::take_parked_for_discard`] for asynchronous shutdown.
+pub struct ParkedCliDiscard(ParkedCli);
+
+impl ParkedCliDiscard {
+    /// Awaits the cancelled parked watcher and kills the underlying CLI process.
+    pub async fn kill(self) {
+        if let Some(cli) = self.0.stop().await {
+            cli.kill().await;
+        }
     }
 }
 
