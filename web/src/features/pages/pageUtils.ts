@@ -7,6 +7,7 @@ import type {
   PageSection,
 } from "../../api/pages";
 import type { AppRoute } from "../../state";
+import { parseSettingsDeepLink } from "../../state/router";
 
 export type PageDraftMap = Record<string, PageBlockResponse>;
 
@@ -437,6 +438,11 @@ export function parseSafeLinkTarget(
       };
     }
     return null;
+  }
+
+  if (kind === "settings") {
+    const route = parseSettingsDeepLink(schemeMatch[2], fallbackSpaceId);
+    return route ? { kind: "route", route } : null;
   }
 
   if (kind === "space") {

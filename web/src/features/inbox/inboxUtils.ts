@@ -1,5 +1,6 @@
 import type { Space, UserInboxItem, UserInboxKind, UserInboxStatus, UserInboxUrgency } from "../../api";
 import type { AppRoute } from "../../state";
+import { isSecretsSettingsLink, parseSettingsDeepLink } from "../../state/router";
 
 export type InboxTab = "open" | "done" | "all";
 
@@ -143,6 +144,8 @@ export function linkButtonLabel(link: string): string {
   if (/^(horsie|ti):\/\/issue\//i.test(trimmed)) return "Open Issue";
   if (/^(horsie|ti):\/\/session\//i.test(trimmed)) return "Open Chat";
   if (/^(horsie|ti):\/\/space\//i.test(trimmed)) return "Open Space";
+  if (isSecretsSettingsLink(trimmed)) return "Open Secrets";
+  if (/^(horsie|ti):\/\/settings\//i.test(trimmed)) return "Open Settings";
   return "Open Link";
 }
 
@@ -152,6 +155,7 @@ export function linkButtonLabel(link: string): string {
  * - `horsie://issue/<Space>/<N>` -> `{ kind: "issues", spaceId, issueId }`
  * - `horsie://session/<id>` -> `{ kind: "session", spaceId, sessionId }`
  * - `horsie://space/<idOrName>` -> `{ kind: "maintainer", spaceId }` (or `horsie` for root)
+ * - `horsie://settings/<tab>[?space=&name=]` -> `{ kind: "settings", tab, ... }`
  */
 export function parseInboxDeepLink(
   link: string | undefined,
@@ -227,6 +231,11 @@ export function parseInboxDeepLink(
       type: "route",
       route: { kind: "session", spaceId, sessionId },
     };
+  }
+
+  if (kind === "settings") {
+    const route = parseSettingsDeepLink(schemeMatch[2], fallbackSpaceId);
+    return route ? { type: "route", route } : null;
   }
 
   if (kind === "space") {

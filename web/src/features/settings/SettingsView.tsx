@@ -6,6 +6,7 @@ import {
   Folder,
   KeyRound,
   Loader2,
+  LockKeyhole,
   Settings,
   SlidersHorizontal,
   SquareTerminal,
@@ -26,6 +27,7 @@ import {
 } from "./settingsLogic";
 import { confirmDiscard, SettingsDirtyProvider, useAnySettingsDirty } from "./dirtyState";
 import { BTN_SECONDARY, InlineBanner } from "./shared";
+import { SecretsTab } from "./SecretsTab";
 import { SpacesTab } from "./SpacesTab";
 import { StatsTab } from "./StatsTab";
 
@@ -38,6 +40,7 @@ const TAB_ICONS: Record<SettingsTabId, ComponentType<{ className?: string }>> = 
   spaces: Folder,
   bots: Bot,
   stats: BarChart3,
+  secrets: LockKeyhole,
   providers: KeyRound,
   "external-agents": SquareTerminal,
   advanced: SlidersHorizontal,
@@ -47,7 +50,15 @@ const TAB_ICONS: Record<SettingsTabId, ComponentType<{ className?: string }>> = 
  * Full-width two-column Settings view. `Esc` or `← Back` returns to the view that was open
  * before Settings.
  */
-export function SettingsView(props: { spaceId?: string; tab?: SettingsTabId }) {
+interface SettingsViewProps {
+  spaceId?: string;
+  tab?: SettingsTabId;
+  /** Secrets tab deep link. */
+  secretSpaceId?: string;
+  secretName?: string;
+}
+
+export function SettingsView(props: SettingsViewProps) {
   return (
     <SettingsDirtyProvider>
       <SettingsViewInner {...props} />
@@ -55,7 +66,7 @@ export function SettingsView(props: { spaceId?: string; tab?: SettingsTabId }) {
   );
 }
 
-function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsTabId }) {
+function SettingsViewInner({ spaceId, tab, secretSpaceId, secretName }: SettingsViewProps) {
   const { api, quickSwitcherOpen, setupWizardOpen, setSetupWizardOpen } = useAppStore();
   const { navigate, exitSettings: rawExitSettings } = useRouter();
   const anyDirty = useAnySettingsDirty();
@@ -246,6 +257,9 @@ function SettingsViewInner({ spaceId, tab }: { spaceId?: string; tab?: SettingsT
                     <AdvancedTab settings={settings} providers={providers} onSettingsSaved={setSettings} />
                   )}
                   {activeTab === "stats" && <StatsTab />}
+                  {activeTab === "secrets" && (
+                    <SecretsTab initialSpaceId={secretSpaceId ?? spaceId} initialName={secretName} />
+                  )}
                 </>
               )}
             </div>

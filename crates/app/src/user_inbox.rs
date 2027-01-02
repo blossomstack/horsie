@@ -916,6 +916,27 @@ pub fn status_label(status: &UserInboxStatus) -> &'static str {
     }
 }
 
+/// Length of the `horsie://settings/secrets` prefix (legacy `ti://` and any letter case accepted)
+/// when `link` is a Settings → Secrets deep link; `None` otherwise.
+pub fn secrets_settings_link_prefix_len(link: &str) -> Option<usize> {
+    let bytes = link.as_bytes();
+    ["horsie://settings/secrets", "ti://settings/secrets"]
+        .into_iter()
+        .find(|prefix| {
+            let len = prefix.len();
+            bytes
+                .get(..len)
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+                && matches!(bytes.get(len), None | Some(b'/' | b'?' | b'#'))
+        })
+        .map(str::len)
+}
+
+/// True for a Settings → Secrets deep link. Shared by the button label and the link router.
+pub fn is_secrets_settings_link(link: &str) -> bool {
+    secrets_settings_link_prefix_len(link.trim()).is_some()
+}
+
 pub fn link_button_label(link: &str) -> &'static str {
     let trimmed = link.trim();
     if trimmed.starts_with("horsie://page/") || trimmed.starts_with("ti://page/") {
@@ -926,6 +947,8 @@ pub fn link_button_label(link: &str) -> &'static str {
         "Open Chat"
     } else if trimmed.starts_with("horsie://space/") || trimmed.starts_with("ti://space/") {
         "Open Space"
+    } else if is_secrets_settings_link(trimmed) {
+        "Open Secrets"
     } else {
         "Open Link"
     }
@@ -1104,6 +1127,13 @@ mod tests {
         assert_eq!(link_button_label("horsie://issue/HorsieDev/120"), "Open Issue");
         assert_eq!(link_button_label("horsie://session/sess-1"), "Open Chat");
         assert_eq!(link_button_label("horsie://space/sp-1"), "Open Space");
+        assert_eq!(
+            link_button_label("horsie://settings/secrets?space=sp-1&name=github.token"),
+            "Open Secrets"
+        );
+        assert_eq!(link_button_label("ti://settings/secrets?name=a.b"), "Open Secrets");
+        assert_eq!(link_button_label("HORSIE://Settings/Secrets"), "Open Secrets");
+        assert_eq!(link_button_label("horsie://settings/secretsx"), "Open Link");
         // Legacy ti:// links also map cleanly
         assert_eq!(link_button_label("ti://page/abc-123"), "Open Page");
         assert_eq!(link_button_label("ti://issue/HorsieDev/120"), "Open Issue");
