@@ -674,3 +674,4 @@ async fn space_message_gate_matrix_loop_guard_and_comms_feed() {
 
     handle.shutdown().await.expect("shutdown");
 }
+

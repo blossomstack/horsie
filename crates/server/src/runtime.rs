@@ -299,10 +299,16 @@ fn format_coalesced_wakeup(
             if n == 1 { "" } else { "s" }
         )
     } else {
-        format!(
-            "[Bot Inbox Urgent Wake-Up: {n} notification{}]",
-            if n == 1 { "" } else { "s" }
-        )
+        // Only call it urgent when something in it is; routine comms get a neutral header.
+        let label = if shown
+            .iter()
+            .any(|e| e.0.severity == InboxSeverity::Urgent)
+        {
+            "Bot Inbox Urgent Wake-Up"
+        } else {
+            "Bot Inbox Wake-Up"
+        };
+        format!("[{label}: {n} notification{}]", if n == 1 { "" } else { "s" })
     };
 
     let mut lines = Vec::with_capacity(shown.len() + 5);
@@ -5158,6 +5164,17 @@ mod wake_tests {
     }
 
     #[test]
+    fn wake_header_is_neutral_without_urgent_events() {
+        let mut a = msg("space_message", "hi", 0);
+        a.severity = InboxSeverity::Info;
+        let (prompt, _) = format_coalesced_wakeup(&[&a], false, false);
+        assert!(prompt.starts_with("[Bot Inbox Wake-Up: 1 notification]"), "{prompt}");
+        let b = msg("session_failed", "boom", 10);
+        let (prompt, _) = format_coalesced_wakeup(&[&a, &b], false, false);
+        assert!(prompt.starts_with("[Bot Inbox Urgent Wake-Up: 2 notifications]"), "{prompt}");
+    }
+
+    #[test]
     fn unlabeled_schedules_stay_apart() {
         let mut a = msg("schedule_fired", "Scheduled task", 0);
         a.body = "rotate logs".into();
@@ -6419,6 +6436,67 @@ mod wake_tests {
             assert_eq!(prompts[0].matches(id.as_str()).count(), 1, "{id} once");
         }
         assert!(prompts[0].contains("Delivered again"));
+
+        state.graceful_shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Communication events wake a busy maintainer right away even with an `urgent` threshold
+    /// and a long digest, or none (pull-only), under a neutral header (#HorsieDev/260). Loop-guard
+    /// alerts and other non-urgent events still wait, and a mute still holds.
+    #[tokio::test]
+    async fn communication_events_wake_immediately_under_a_neutral_header() {
+        let (state, bot, dir) = backoff_fixture("comms");
+        let t = now_whole_second();
+        let enqueue = |event_type: &str, severity: InboxSeverity| {
+            state
+                .store
+                .enqueue_bot_inbox_message(&bot.id, "test", event_type, severity, event_type, "", "{}")
+                .unwrap()
+                .expect("enqueued");
+        };
+        for digest_secs in [3600u64, 0] {
+            state
+                .store
+                .update_bot_inbox_settings(&bot.id, Some(InboxSeverity::Urgent), Some(digest_secs), Some(Vec::new()), None)
+                .unwrap();
+            for (event_type, severity) in [
+                ("space_message_loop_blocked", InboxSeverity::Warning),
+                ("issue_moved", InboxSeverity::Info),
+            ] {
+                enqueue(event_type, severity);
+                state.process_bot_inbox_wakeups(t);
+                assert!(
+                    take_queued(&state, &bot).is_empty(),
+                    "{event_type} must wait (digest {digest_secs}s)"
+                );
+            }
+            for event_type in [
+                "space_message",
+                "delegated_task",
+                "delegation_finished",
+                "delegation_failed",
+                "escalation",
+                "maintainer_report",
+                "user_inbox_resolved",
+            ] {
+                enqueue(event_type, InboxSeverity::Info);
+                state.process_bot_inbox_wakeups(t);
+                let prompts = take_queued(&state, &bot);
+                assert_eq!(prompts.len(), 1, "{event_type} (digest {digest_secs}s): {prompts:?}");
+                assert!(prompts[0].starts_with("[Bot Inbox Wake-Up: "), "{}", prompts[0]);
+                assert!(prompts[0].contains(&format!("[INFO][{event_type}]")), "{}", prompts[0]);
+                state.settle_session_wakes_at(&bot.session_id, WakeSettle::Delivered { finished: true }, t);
+            }
+        }
+
+        state
+            .store
+            .update_bot_inbox_settings(&bot.id, None, None, Some(vec!["space_message".into()]), None)
+            .unwrap();
+        enqueue("space_message", InboxSeverity::Info);
+        state.process_bot_inbox_wakeups(t);
+        assert!(take_queued(&state, &bot).is_empty(), "a muted space_message must not wake");
 
         state.graceful_shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

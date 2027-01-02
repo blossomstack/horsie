@@ -322,7 +322,7 @@ export function AppShell() {
                   style={
                     userInboxUrgentCount > 0
                       ? {
-                          backgroundColor: "var(--status-danger)",
+                          backgroundColor: "var(--priority-urgent)",
                           color: "#ffffff",
                         }
                       : {

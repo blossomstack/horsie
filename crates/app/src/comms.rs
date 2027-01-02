@@ -771,15 +771,21 @@ pub fn is_elevated_comms_kind(kind: &str) -> bool {
     )
 }
 
+/// Violet (RGB hex) for urgent / high-priority items; red is reserved for errors (#HorsieDev/260).
+pub fn urgent_violet(is_light: bool) -> u32 {
+    if is_light { 0x7c3aed } else { 0x8b5cf6 }
+}
+
 /// Accent color (RGB hex) for a feed item kind pill string.
-pub fn comms_kind_color_str(kind: &str) -> u32 {
+pub fn comms_kind_color_str(kind: &str, is_light: bool) -> u32 {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "urgent" => 0xf85149,
+        "urgent" => urgent_violet(is_light),
         "warning" => 0xd29922,
         "request" => 0x58a6ff,
         "reply" => 0x3fb950,
         "info" => 0x8b949e,
-        "delegation" => 0xa371f7,
+        // Pink, so delegation pills don't read as the violet urgent ones.
+        "delegation" => 0xdb61a2,
         "escalation" => 0xd29922,
         "report" => 0x39c5cf,
         "direct" | "chat" => 0x58a6ff,
@@ -1334,7 +1340,9 @@ mod tests {
         assert!(is_elevated_comms_kind("escalation"));
         assert!(is_elevated_comms_kind("delegation"));
         assert!(is_elevated_comms_kind(" URGENT "));
-        assert_eq!(comms_kind_color_str("urgent"), 0xf85149);
-        assert_eq!(comms_kind_color_str("warning"), 0xd29922);
+        assert_eq!(comms_kind_color_str("urgent", false), 0x8b5cf6);
+        assert_eq!(comms_kind_color_str("urgent", true), 0x7c3aed);
+        assert_ne!(comms_kind_color_str("delegation", false), comms_kind_color_str("urgent", false));
+        assert_eq!(comms_kind_color_str("warning", false), 0xd29922);
     }
 }

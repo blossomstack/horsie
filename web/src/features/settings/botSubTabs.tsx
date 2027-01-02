@@ -1486,7 +1486,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
           <div className="space-y-4">
             <FieldLabel
               label="Immediate Wake Minimum Severity"
-              hint="Events at or above this level wake the bot right away"
+              hint="Events at or above this level wake the bot right away (communication events and finished sessions always wake immediately)"
               htmlFor={`bot-inbox-sev-${bot.id}`}
             >
               <div className="flex flex-wrap gap-1.5">
@@ -1510,7 +1510,7 @@ export function BotInboxSubTab({ bot }: { bot: Bot }) {
 
             <FieldLabel
               label="Digest Interval (seconds)"
-              hint="Lower-severity events are batched on this cadence"
+              hint="Lower-severity events are batched on this cadence (communication events and finished sessions are never batched; mute them to opt out)"
               htmlFor={`bot-inbox-digest-${bot.id}`}
             >
               <div className="space-y-2">

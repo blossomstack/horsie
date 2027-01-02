@@ -58,7 +58,7 @@ export interface InboxItemCardProps {
 function urgencyBadgeClass(urgency: UserInboxUrgency): string {
   switch (urgency) {
     case "Urgent":
-      return "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] font-semibold";
+      return "border-[var(--priority-urgent-border)] bg-[var(--priority-urgent-bg)] text-[var(--priority-urgent-text)] font-semibold";
     case "High":
       return "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-text)] font-semibold";
     case "Normal":
@@ -263,7 +263,7 @@ export function InboxItemCard({
 
   const accentBorderClass =
     isOpen && item.urgency === "Urgent"
-      ? "border-l-[3px] border-l-[var(--status-danger)]"
+      ? "border-l-[3px] border-l-[var(--priority-urgent)]"
       : isOpen && item.urgency === "High"
         ? "border-l-[3px] border-l-[var(--status-warning)]"
         : "";

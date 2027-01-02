@@ -537,7 +537,9 @@ impl Tool for SpaceMessageTool {
         ToolDefinition {
             name: SPACE_MESSAGE_TOOL_NAME.to_string(),
             description: "Peer message passing between Space Maintainer bots and the built-in Ti \
-                bot. Preserves strict workspace/data isolation: never exposes another space's \
+                bot. Messages are delivered immediately to the target bot's inbox regardless of \
+                kind (`request`, `reply`, or `info`) without waiting for periodic digests. \
+                Preserves strict workspace/data isolation: never exposes another space's \
                 files, memory, issues, or sessions. Supports `list_spaces`, `send`, and \
                 `list_thread`. Loop-guarded at 10 hops per thread (24 per space pair) within 30 minutes."
                 .to_string(),
@@ -577,7 +579,7 @@ impl Tool for SpaceMessageTool {
                     "severity": {
                         "type": "string",
                         "enum": ["info", "warning", "urgent"],
-                        "description": "Optional inbox severity override for `send` (default: `urgent` for `request`, `info` for `reply`/`info`)."
+                        "description": "Optional inbox severity override for `send` (default: `urgent` for `request`, `info` for `reply`/`info`). All `space_message` kinds wake the target bot immediately unless muted."
                     },
                     "limit": {
                         "type": "integer",

@@ -116,6 +116,10 @@ describe("parseEventNotification (port of crates/app/src/timeline.rs)", () => {
     expect(urgent?.kind).toBe("BotInboxUrgent");
     expect(urgent?.title).toBe("📬 Bot Inbox Urgent Wake-Up: 1 urgent event");
 
+    const routine = parseEventNotification("[Bot Inbox Wake-Up: 1 notification]\n1. [INFO][space_message] Hi (id: a, at: b)");
+    expect(routine?.kind).toBe("BotInboxOther");
+    expect(routine?.title).toBe("📬 Bot Inbox Wake-Up: 1 notification");
+
     const other = parseEventNotification("[Bot Inbox Alert: something]\nbody");
     expect(other?.kind).toBe("BotInboxOther");
     expect(other?.title).toBe("📬 Bot Inbox Alert: something");
@@ -750,8 +754,10 @@ describe("EventCard & EventGroup", () => {
   it("renders severity badges and expands/collapses details", () => {
     const event = parseEventNotification(DIGEST)!;
     renderWithRouter(<EventCard event={event} message={msg("e1", "User", [text(DIGEST)])} />);
-    const badges = screen.getAllByTestId("severity-badge").map((b) => b.textContent);
+    const badgeEls = screen.getAllByTestId("severity-badge");
+    const badges = badgeEls.map((b) => b.textContent);
     expect(badges).toEqual(["URGENT", "INFO", "LOW"]);
+    expect(badgeEls[0]).toHaveStyle({ color: "var(--priority-urgent-text)" });
     expect(screen.getByText("session failed")).toBeInTheDocument();
     expect(screen.getByText("#42 → review: Fix login")).toBeInTheDocument();
     expect(screen.queryByTestId("event-details")).not.toBeInTheDocument();
