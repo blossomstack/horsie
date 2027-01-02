@@ -18,6 +18,8 @@ const MIN_VALUE_LEN: usize = 8;
 const STATUS_REFETCH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Entries shown under "Recent changes".
 const RECENT_CHANGES: usize = 20;
+/// Entries shown in a secret's "History".
+const HISTORY_ENTRIES: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SecretSourceMode {
@@ -211,6 +213,29 @@ pub(super) fn suggest_origin(url: &str) -> Option<String> {
         _ => default_port,
     };
     Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// `KEY=secret.name` lines for the env editor, from `commandEnvRefs` (keys sorted; a key
+/// without a known reference is left as `KEY=` for the user to fill in).
+fn env_lines(secret: &McpSecret) -> String {
+    let refs = secret.command_env_refs.clone().unwrap_or_default();
+    let mut keys: Vec<String> = secret
+        .command_env_keys
+        .clone()
+        .unwrap_or_else(|| refs.keys().cloned().collect());
+    for k in refs.keys() {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.sort();
+    keys.into_iter()
+        .map(|k| {
+            let name = refs.get(&k).cloned().unwrap_or_default();
+            format!("{k}={name}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_argv(text: &str) -> Vec<String> {
@@ -435,7 +460,7 @@ impl TiApp {
         let fut = async move {
             let list = client.list_mcp_secrets(Some(&space_id)).await?;
             let audit = client
-                .list_mcp_secret_audit(Some(&space_id), None)
+                .list_mcp_secret_audit(Some(&space_id), None, Some(RECENT_CHANGES))
                 .await
                 .map(|a| a.entries)
                 .unwrap_or_default();
@@ -493,14 +518,7 @@ impl TiApp {
             SecretSourceMode::Value
         };
         let argv = secret.command_argv.clone().unwrap_or_default().join("\n");
-        let env = secret
-            .command_env_keys
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| format!("{k}="))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let env = env_lines(&secret);
         let timeout = secret
             .command_timeout_secs
             .map(|v| v.to_string())
@@ -866,7 +884,11 @@ impl TiApp {
         let (sid, name) = (secret.space_id, secret.name);
         let for_name = name.clone();
         self.secrets_request(
-            async move { client.list_mcp_secret_audit(Some(&sid), Some(&name)).await },
+            async move {
+                client
+                    .list_mcp_secret_audit(Some(&sid), Some(&name), Some(HISTORY_ENTRIES))
+                    .await
+            },
             window,
             cx,
             move |app, res, _, _| {
@@ -1435,7 +1457,9 @@ impl TiApp {
                     .when(replacing, |el| {
                         el.child(hint(format!(
                             "•••• set {} · stored in {}",
-                            format_ts(&secret.updated_at),
+                            format_ts(
+                                secret.source_set_at.as_deref().unwrap_or(&secret.updated_at)
+                            ),
                             value_store_label(secret.value_store.as_deref())
                         )))
                     })
@@ -1471,10 +1495,6 @@ impl TiApp {
                 } else {
                     format!("Available: {}", candidates.join(", "))
                 };
-                let has_env = secret
-                    .command_env_keys
-                    .as_ref()
-                    .is_some_and(|k| !k.is_empty());
                 div()
                     .flex()
                     .flex_col()
@@ -1487,12 +1507,6 @@ impl TiApp {
                     .child(Textarea::new(&page.argv_input).small())
                     .child(label("Environment"))
                     .child(hint(env_hint))
-                    .when(has_env, |el| {
-                        el.child(hint(
-                            "Existing references aren't shown; fill in the secret names again when saving."
-                                .to_string(),
-                        ))
-                    })
                     .child(Textarea::new(&page.env_input).small())
                     .child(
                         div()

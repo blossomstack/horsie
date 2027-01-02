@@ -26,6 +26,10 @@ export interface McpSecret {
   valueStore?: McpSecretValueStore;
   commandArgv?: string[];
   commandEnvKeys?: string[];
+  /** Command env key → referenced secret name (names only, never values). */
+  commandEnvRefs?: Record<string, string>;
+  /** When the current value or command was set. */
+  sourceSetAt?: string;
   commandTimeoutSecs?: number;
   commandTtlSecs?: number;
   state: McpSecretState;

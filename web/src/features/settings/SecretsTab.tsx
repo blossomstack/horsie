@@ -186,7 +186,7 @@ export function buildMetaUpdate(base: MetaDraft, draft: MetaDraft): UpsertMcpSec
 
 interface EnvRow {
   key: string;
-  /** Referenced value secret's name; empty until chosen (existing refs aren't returned). */
+  /** Referenced value secret's name; empty until chosen. */
   secretName: string;
 }
 
@@ -200,7 +200,10 @@ interface CommandDraft {
 function commandBaseline(secret: McpSecret): CommandDraft {
   return {
     argv: (secret.commandArgv ?? []).join("\n"),
-    env: (secret.commandEnvKeys ?? []).map((key) => ({ key, secretName: "" })),
+    env: (secret.commandEnvKeys ?? Object.keys(secret.commandEnvRefs ?? {})).map((key) => ({
+      key,
+      secretName: secret.commandEnvRefs?.[key] ?? "",
+    })),
     timeoutSecs: secret.commandTimeoutSecs !== undefined ? String(secret.commandTimeoutSecs) : "",
     ttlSecs: secret.commandTtlSecs !== undefined ? String(secret.commandTtlSecs) : "",
   };
@@ -507,7 +510,8 @@ function SecretEditor({
           <div className="space-y-2">
             {secret.sourceKind === "value" && (
               <p className="text-[0.75rem] text-[var(--text-secondary)]">
-                <span className="font-mono">••••</span> set {formatSecretTime(secret.updatedAt)} ·
+                <span className="font-mono">••••</span> set{" "}
+                {formatSecretTime(secret.sourceSetAt ?? secret.updatedAt)} ·
                 stored in {valueStoreLabel(secret.valueStore)}
               </p>
             )}
@@ -562,8 +566,6 @@ function SecretEditor({
               <div className="text-[0.75rem] font-medium text-[var(--text-primary)]">Environment</div>
               <p className="text-[0.6875rem] text-[var(--text-muted)]">
                 Only value secrets in this space with “Allow in stdio env” on can be passed.
-                {secret.commandEnvKeys && secret.commandEnvKeys.length > 0 &&
-                  " Existing references aren't shown; choose them again when saving."}
               </p>
               {cmdDraft.env.map((row, idx) => (
                 <div key={idx} className="flex items-center gap-2">
@@ -581,6 +583,9 @@ function SecretEditor({
                     onChange={(e) => updateEnvRow(idx, { secretName: e.target.value })}
                   >
                     <option value="">Choose secret…</option>
+                    {row.secretName && !envCandidates.includes(row.secretName) && (
+                      <option value={row.secretName}>{row.secretName} (not allowed)</option>
+                    )}
                     {envCandidates.map((n) => (
                       <option key={n} value={n}>
                         {n}
