@@ -58,6 +58,7 @@ import type { FullSettings } from "../../api/settings";
 import { BotAvatar } from "../../components/BotAvatar";
 import { useAppStore } from "../../state";
 import { pxToRem } from "../../utils/rem";
+import { SecretIssueNotice } from "./SecretIssueNotice";
 import {
   BTN_DANGER,
   BTN_PRIMARY,
@@ -1360,6 +1361,7 @@ export function BotPluginsMcpSubTab({ bot }: { bot: Bot }) {
                       {srv.status.value}
                     </p>
                   )}
+                  {srv.secretIssue && <SecretIssueNotice issue={srv.secretIssue} />}
                   {srv.toolNames.length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-1">
                       {srv.toolNames.slice(0, 12).map((t) => (

@@ -695,7 +695,12 @@ export function AppShell() {
         />
         <div className="min-h-0 flex-1">
           <LazyView>
-            <SettingsView spaceId={route.spaceId} tab={route.tab} />
+            <SettingsView
+              spaceId={route.spaceId}
+              tab={route.tab}
+              secretSpaceId={route.secretSpaceId}
+              secretName={route.secretName}
+            />
           </LazyView>
         </div>
         <CreateSpaceModal />

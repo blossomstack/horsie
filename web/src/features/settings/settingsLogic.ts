@@ -30,6 +30,7 @@ export const SETTINGS_TAB_META: SettingsTabMeta[] = [
   { id: "general", label: "General", description: "Default model, autonomy, appearance, and limits" },
   { id: "spaces", label: "Spaces", description: "Workspaces, tags, defaults, permissions" },
   { id: "bots", label: "Bots", description: "Maintainers, instructions, memory, schedules" },
+  { id: "secrets", label: "Secrets", description: "Credentials for MCP servers" },
   { id: "providers", label: "Native Providers", description: "API keys and models" },
   {
     id: "external-agents",
@@ -42,7 +43,7 @@ export const SETTINGS_TAB_META: SettingsTabMeta[] = [
 
 export const SETTINGS_NAV_GROUPS: SettingsNavGroupMeta[] = [
   { id: "general", label: "GENERAL", tabs: ["general"] },
-  { id: "workspace", label: "WORKSPACE", tabs: ["spaces", "bots"] },
+  { id: "workspace", label: "WORKSPACE", tabs: ["spaces", "bots", "secrets"] },
   { id: "insights", label: "INSIGHTS", tabs: ["stats"] },
   { id: "advanced", label: "ADVANCED", tabs: ["providers", "external-agents", "advanced"] },
 ];
